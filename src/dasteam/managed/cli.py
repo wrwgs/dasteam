@@ -21,7 +21,7 @@ from ..file_links import machine_name
 from ..offers import format_offers, parse_offers
 from ..util import EX_USAGE, Conflict, NotFound, UsageError, fmt_age, now_ts, validate_topic
 from ..platform import singleton
-from .bridge import DEFAULT_LISTEN, configured_listen, list_directories, read_for_bridge, serve_bridge
+from .bridge import DEFAULT_LISTEN, configured_listen, list_directories, read_for_bridge, serve_bridge, serve_chat
 from .bridge import lock_name as bridge_lock_name
 from .models import live_models
 from .team import DEFAULT_RESET_TEMPLATE, DEFAULT_RESUME_TEMPLATE, MOVE_WAIT_S, Managed
@@ -105,6 +105,10 @@ def add_parser(sub: Any) -> None:
                       ("transcript", "its transcript"), ("as-of", "the time of that text, `now` or `none`")):
         prd.add_argument(f"--{opt}", default="", help=text)
     prd.add_argument("path")
+    pch = ms.add_parser("chat", help="a member's chat view as JSON lines, from the transcript on this host, until the "
+                                     "caller closes it (what another host's bridge relays)")
+    pch.add_argument("name")
+    pch.add_argument("--team", required=True)
     pat = ms.add_parser("attach", help="attach this terminal to a member's session")
     pat.add_argument("name")
     _team_option(pat)
@@ -196,6 +200,8 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
                 print(f"dasteam managed: {e}", file=sys.stderr)
                 return EX_USAGE
             return 0
+        if cmd == "chat":
+            return serve_chat(store, config, validate_topic(args.team)[0], args.name)
         if cmd == "read":
             try:
                 author = {k: getattr(args, k) for k in ("cli", "session", "transcript", "as_of")} if args.as_of else None

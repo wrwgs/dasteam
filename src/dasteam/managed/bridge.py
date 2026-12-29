@@ -39,13 +39,15 @@ import termios
 import threading
 import time
 import pty
+import queue
+import select
 import urllib.parse
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..adapters.author_paths import AS_OF_RE, author_path, is_plain_relative
 from ..adapters.chat import (
@@ -56,6 +58,7 @@ from ..adapters.chat import (
     agy_read_full_checkpoint,
     get_chat_adapter,
 )
+from ..adapters.limits import kill_group
 from ..adapters.screen import RESET_MAX, ScreenState, classify_screen, sanitize_line
 from ..config import DasteamConfig, load_config
 from ..file_links import machine_name
@@ -88,6 +91,13 @@ CHAT_HISTORY_MAX = 80
 CHAT_HISTORY_BYTES_MAX = 8 * 1024 * 1024
 # Team mail in the chat view: the attached member's own mail, read while its chat view is open.
 CHAT_MAIL_POLL_S = 2.0
+# The chat relay of a member with an execution host (`RemoteChatTail`): the largest frame it takes (a
+# record of CHAT_LINE_MAX_BYTES with its bytes escaped), the frames it holds for a slow card, and the
+# wait before a lost connection is tried again, doubled up to the maximum.
+CHAT_RELAY_LINE_MAX_BYTES = 2 * CHAT_LINE_MAX_BYTES
+CHAT_RELAY_FRAMES = 64
+CHAT_RELAY_RETRY_S = 2.0
+CHAT_RELAY_RETRY_MAX_S = 30.0
 CHAT_MAIL_LIMIT = 40
 CHAT_MAIL_BODY_MAX = 4000
 _CHAT_SKIPPED_RECORD_EVENT: dict[str, Any] = {
@@ -972,6 +982,318 @@ def _update_pending_questions(pending: set[str], events: list[dict[str, Any]]) -
             pending.discard(str(ev["tool_use_id"]))
 
 
+def _session_of(store: Any, agent: str) -> tuple[str | None, str | None]:
+    """The session id and transcript path of `agent`'s session, each None when not known."""
+    try:
+        sess = store.get_session(agent=agent)
+    except Exception:
+        return None, None
+    if not isinstance(sess, dict):
+        return None, None
+    return (str(sess["session_id"]) if sess.get("session_id") else None,
+            str(sess["transcript_path"]) if sess.get("transcript_path") else None)
+
+
+class ChatTarget(NamedTuple):
+    """Whose transcript a card's chat view shows: here by its session, or (`remote`: the member's team
+    and execution host) on the machine that holds it, which finds the session itself."""
+    adapter: ChatAdapter
+    session_id: str | None
+    path: str | None
+    remote: tuple[str, str] | None = None
+
+
+class TranscriptTail:
+    """Reads a session's transcript JSONL on the machine that holds it, as frames of common events.
+
+    `session` looks the session up again while its id or path is not known."""
+
+    def __init__(self, adapter: ChatAdapter, session_id: str | None, known_path: str | None, *,
+                 show_notice: bool = True,
+                 session: Callable[[], tuple[str | None, str | None]] = lambda: (None, None)) -> None:
+        self.adapter = adapter
+        self.session_id = session_id
+        self.known_path = known_path
+        self.show_notice = show_notice
+        self._session = session
+        self._path: Path | None = None
+        self._pending_questions: set[str] = set()
+        self._question: bool | None = None  # as last told
+        self._context: dict[str, Any] | None = None  # as last told
+        self._refresh_at = 0.0
+        self._parser = adapter.make_parser()
+        self._meter = adapter.make_meter()
+        self._restart()
+
+    def _restart(self) -> None:
+        """The next read is a first one."""
+        self._key: tuple[int, int] | None = None
+        self._offset = 0
+        self._skipping_line = False
+        self._initialized = False
+
+    def _find(self) -> None:
+        if not self.session_id or not self.known_path:
+            sid, path = self._session()
+            self.session_id = sid or self.session_id
+            self.known_path = path or self.known_path
+        found = self.adapter.find_transcript(self.session_id, self.known_path)
+        if found != self._path:
+            self._path = found
+            self._restart()
+            self._pending_questions.clear()
+
+    def poll(self) -> list[dict[str, Any]]:
+        """What is new since the last call, at most one frame: `events` (with `reset`, the history from
+        its start), `context` (the header's context meter; None: no figure) and `question` (the CLI
+        waits for an answer to one), each only when it changed."""
+        now_m = time.monotonic()
+        if self._path is None or now_m >= self._refresh_at:
+            self._refresh_at = now_m + 2.0
+            self._find()
+        reset, events = self._read()
+        frame: dict[str, Any] = {}
+        if reset:
+            frame["reset"] = True
+        if events or reset:
+            frame["events"] = events
+        context = self._meter.value()
+        if reset or context != self._context:
+            frame["context"] = self._context = context
+        question = bool(self._pending_questions)
+        if question != self._question:
+            frame["question"] = self._question = question
+        return [frame] if frame else []
+
+    def _read(self) -> tuple[bool, list[dict[str, Any]]]:
+        """Whether the file is read from its start, and its new events."""
+        if self._path is None:
+            return False, []
+        try:
+            root_real = self.adapter.transcript_root().resolve(strict=True)
+        except (OSError, RuntimeError):
+            return False, []
+        reset = False
+        try:
+            # Detect rotation or truncation before reading.
+            st = os.stat(self._path)
+            stat_key = (st.st_dev, st.st_ino)
+            if not self._initialized or self._key != stat_key or st.st_size < self._offset:
+                reset = True
+                # Read again from the start: the parser's pairing state starts again too.
+                self._restart()
+                self._parser = self.adapter.make_parser()
+                self._meter = self.adapter.make_meter()
+                self._pending_questions.clear()
+                self._key = stat_key
+                self._initialized = True
+                # The history is counted in events, not bytes: records that are no chat
+                # event (request logs, some of 85 kB) can fill the last 256 kB alone. The
+                # first read doubles its window until it holds the history or the limit.
+                tail = CHAT_TAIL_BYTES
+                while True:
+                    new_key, self._offset, data, skipped, self._skipping_line = _read_transcript_slice(
+                        self._path, root_real, 0, initial=True, tail_bytes=tail,
+                    )
+                    if new_key is None or tail >= st.st_size or tail >= CHAT_HISTORY_BYTES_MAX:
+                        break
+                    if len(_parse_chat_lines(self.adapter.make_parser(), data)) + skipped >= CHAT_HISTORY_MAX:
+                        break
+                    tail = min(tail * 2, CHAT_HISTORY_BYTES_MAX)
+            else:
+                new_key, self._offset, data, skipped, self._skipping_line = _read_transcript_slice(
+                    self._path, root_real, self._offset, initial=False, skipping=self._skipping_line,
+                )
+            if new_key is None:
+                self._path = None
+                self._restart()
+                return reset, []
+            events = _parse_chat_lines(self._parser, data, self._meter) if data else []
+            events = _filter_and_enrich_compaction(
+                events, cli=self.adapter.cli, show_notice=self.show_notice, current_path=self._path, root_real=root_real,
+            )
+            events += [dict(_CHAT_SKIPPED_RECORD_EVENT) for _ in range(skipped)]
+            if reset:
+                events = events[-CHAT_HISTORY_MAX:]
+            _update_pending_questions(self._pending_questions, events)
+            return reset, events
+        except OSError:
+            self._path = None
+            self._restart()
+            return reset, []
+
+    def close(self) -> None:
+        """Nothing is held between two calls."""
+
+
+def _relay_frame(line: bytes) -> dict[str, Any] | None:
+    """The frame in one line of `dasteam managed chat`, or None: it is another machine's output."""
+    if not line.endswith(b"\n") or len(line) > CHAT_RELAY_LINE_MAX_BYTES:
+        return None
+    try:
+        frame = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(frame, dict):
+        return None
+    shape = {"available": bool, "reset": bool, "question": bool, "events": list, "context": (dict, type(None))}
+    kept = {k: frame[k] for k in shape if k in frame}
+    if not all(isinstance(v, shape[k]) for k, v in kept.items()) or not all(isinstance(e, dict) for e in kept.get("events", [])):
+        return None
+    return kept
+
+
+class RemoteChatTail:
+    """The frames of a member's `TranscriptTail` on its execution host: `dasteam managed chat` there
+    (`serve_chat`), over one ssh process that lives as long as the card is attached.
+
+    The first frame is `available`. A lost connection is tried again, waiting longer each time, and
+    starts over with the history. A host that cannot serve it (older code, no dasteam) or answers
+    something else is not asked again: `available` false, if it was offered."""
+
+    def __init__(self, argv: Callable[[], list[str]], say: Callable[[str], None]) -> None:
+        self._argv = argv
+        self._say = say
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._reader: threading.Thread | None = None
+        self._frames: queue.Queue[dict[str, Any] | str] = queue.Queue(maxsize=CHAT_RELAY_FRAMES)
+        self._closed = threading.Event()
+        self._gave_up = False
+        self._offered = False
+        self._started_at = self._retry_at = 0.0
+        self._wait_s = CHAT_RELAY_RETRY_S
+
+    def poll(self) -> list[dict[str, Any]]:
+        if self._proc is None and not self._gave_up and time.monotonic() >= self._retry_at:
+            try:
+                self._start()
+            except (UsageError, OSError) as e:
+                return self._give_up(str(e))
+        frames: list[dict[str, Any]] = []
+        while True:
+            try:
+                item = self._frames.get_nowait()
+            except queue.Empty:
+                return frames
+            if isinstance(item, dict):
+                self._offered = self._offered or item.get("available") is True
+                frames.append(item)
+                continue
+            rc = self._end(0.0 if item == "other" else 1.0)
+            if item == "other" or rc in (2, 64, 127):
+                why = ("answered `managed chat` with something else" if item == "other" else "no dasteam on its PATH"
+                       if rc == 127 else "older dasteam code there: it has no `managed chat` (update it)")
+                return frames + self._give_up(why)
+            now_m = time.monotonic()
+            if now_m - self._started_at > CHAT_RELAY_RETRY_MAX_S:  # it worked for a while
+                self._wait_s = CHAT_RELAY_RETRY_S
+            self._retry_at = now_m + self._wait_s
+            self._wait_s = min(self._wait_s * 2, CHAT_RELAY_RETRY_MAX_S)
+            return frames
+
+    def _give_up(self, why: str) -> list[dict[str, Any]]:
+        self._gave_up = True
+        self._say(why)
+        return [{"available": False}] if self._offered else []
+
+    def _start(self) -> None:
+        self._started_at = time.monotonic()
+        # Its stdin is held open and never written: however this process ends, the other end reads
+        # the end of it and stops (an idle ssh would not notice that its output is not read).
+        self._proc = subprocess.Popen(self._argv(), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, start_new_session=True)
+        self._reader = threading.Thread(target=self._read, args=(self._proc,), name="chat-relay", daemon=True)
+        self._reader.start()
+
+    def _read(self, proc: subprocess.Popen[bytes]) -> None:
+        assert proc.stdout is not None
+        while True:
+            try:
+                line = proc.stdout.readline(CHAT_RELAY_LINE_MAX_BYTES + 1)
+            except (OSError, ValueError):
+                line = b""
+            frame = _relay_frame(line)
+            item: dict[str, Any] | str = "end" if not line else "other" if frame is None else frame
+            while not self._closed.is_set():
+                try:
+                    self._frames.put(item, timeout=0.2)
+                    break
+                except queue.Full:
+                    continue
+            if self._closed.is_set() or isinstance(item, str):
+                return
+
+    def _end(self, wait_s: float = 1.0) -> int:
+        """End the ssh process, which has `wait_s` to exit by itself; its exit code."""
+        proc, self._proc = self._proc, None
+        assert proc is not None and proc.stdin is not None and proc.stdout is not None
+        proc.stdin.close()
+        try:
+            rc = proc.wait(wait_s)
+        except subprocess.TimeoutExpired:
+            kill_group(proc)
+            rc = proc.wait()
+        if self._reader is not None:
+            self._reader.join(2)
+        proc.stdout.close()
+        return rc
+
+    def close(self) -> None:
+        self._closed.set()
+        self._gave_up = True
+        if self._proc is not None:
+            kill_group(self._proc)
+            self._end()
+
+
+def _reader_gone(stdin: int, stdout: int, wait_s: float) -> bool:
+    """Whether, within `wait_s`, `stdin` ended or no one reads `stdout` any more."""
+    if select.select([stdin], [], [], wait_s)[0] and not os.read(stdin, 4096):
+        return True
+    poller = select.poll()
+    poller.register(stdout, select.POLLOUT)
+    return any(ev & (select.POLLERR | select.POLLHUP | select.POLLNVAL) for _, ev in poller.poll(0))
+
+
+def _compaction_notice(config: Any, cli: str) -> bool:
+    """`[compaction] notice` for `cli`: whether the chat view shows its compactions."""
+    comp_cfg = getattr(config, "compaction", None)
+    return bool(comp_cfg.for_cli(cli).notice) if comp_cfg is not None else True
+
+
+def serve_chat(store: Any, config: Any, topic: str, name: str, *, stdin: int = 0, stdout: int = 1,
+               poll_s: float = CHAT_POLL_S) -> int:
+    """`dasteam managed chat NAME --team T` on a member's execution host: its chat view's frames, one
+    JSON object per line, for the bridge of the team's host (`RemoteChatTail`). The caller names the
+    member only; which session and transcript that is, this host's store says. It ends with its
+    caller: when `stdin` ends or `stdout` is closed."""
+    member = store.managed_member(topic=topic, name=name)
+    if member is None:
+        raise UsageError(f"{name} is not a member of managed team {topic}")
+    adapter = get_chat_adapter(str(member.get("cli") or ""))
+    if adapter is None:
+        raise UsageError(f"{name}'s CLI has no chat view")
+    session = lambda: _session_of(store, str(member["name"]))
+    tail = TranscriptTail(adapter, *session(), show_notice=_compaction_notice(config, adapter.cli), session=session)
+    frames: list[dict[str, Any]] = [{"available": True}]
+    try:
+        with open(stdout, "wb", closefd=False) as out:
+            while True:
+                for frame in frames:
+                    out.write(json.dumps(frame).encode() + b"\n")
+                out.flush()
+                if _reader_gone(stdin, stdout, poll_s):
+                    return 0
+                frames = tail.poll()
+    except BrokenPipeError:
+        return 0
+
+
+def _chat_offer(adapter: ChatAdapter) -> dict[str, Any]:
+    """The frame that tells the page a card has a chat view, and what its CLI's input box does."""
+    return {"available": True, "cli": adapter.cli, "input": dict(adapter.input)}
+
+
 class Bridge:
     """What the host's bridge does for one managed team: the one `managed` is on."""
 
@@ -1617,26 +1939,15 @@ class Bridge:
         another machine's file, or none. The member's transcript is there too (`as_of`)."""
         author = None
         if as_of is not None and is_plain_relative(path):
-            session_id, transcript = self._session_of(str(member["name"]))
+            session_id, transcript = _session_of(self.store, str(member["name"]))
             author = {"cli": str(member.get("cli") or ""), "session": session_id or "", "transcript": transcript or "", "as-of": as_of}
         return self.mg.remote_read(member["topic"], member["host"], kind, member["cwd"], path, author)
-
-    def _session_of(self, agent: str) -> tuple[str | None, str | None]:
-        """The session id and transcript path of `agent`'s session, each None when not known."""
-        try:
-            sess = self.store.get_session(agent=agent)
-        except Exception:
-            return None, None
-        if not isinstance(sess, dict):
-            return None, None
-        return (str(sess["session_id"]) if sess.get("session_id") else None,
-                str(sess["transcript_path"]) if sess.get("transcript_path") else None)
 
     def _linked_path(self, member: dict[str, Any], path: str, as_of: str | None) -> Path:
         """The file that a link to `path` in local `member`'s chat view or terminal means (`linked_path`)."""
         if as_of is None or not is_plain_relative(path):
             return self._member_path(Path(member["cwd"]), path)
-        session_id, transcript = self._session_of(str(member["name"]))
+        session_id, transcript = _session_of(self.store, str(member["name"]))
         return linked_path(str(member.get("cli") or ""), session_id, transcript, str(member["cwd"]), path, as_of,
                            (self.mg.host, machine_name(self.config)))
 
@@ -2060,20 +2371,20 @@ class Bridge:
         """Host-level directory listing for `/host/list`, confined to `_host_read_roots()`."""
         return _host_list(self.config, self._host_read_roots(), path, host_label=self.mg.host)
 
-    def _chat_target(self, member_name: str | None) -> tuple[ChatAdapter, str | None, str | None] | None:
-        """Resolve `(adapter, session_id, transcript_path)` for a local managed member, or None."""
+    def _chat_target(self, member_name: str | None) -> ChatTarget | None:
+        """Where the transcript of managed member `member_name` is read, or None: it has no chat view."""
         if not member_name:
             return None
         try:
             member = self.mg.member(member_name)
         except Exception:
             return None
-        if member.get("host"):
-            return None
         adapter = get_chat_adapter(str(member.get("cli") or ""))
         if adapter is None:
             return None
-        return adapter, *self._session_of(str(member["name"]))
+        if member.get("host"):
+            return ChatTarget(adapter, None, None, (str(member["topic"]), str(member["host"])))
+        return ChatTarget(adapter, *_session_of(self.store, str(member["name"])))
 
     def _chat_pane_waiting(self, member_name: str) -> bool:
         """True when the bridge's pane-watch tracker already sees `permission` for `member_name`."""
@@ -2120,146 +2431,43 @@ class Bridge:
         session_id: str | None,
         known_path: str | None,
         *,
+        remote: tuple[str, str] | None = None,
         poll_s: float = CHAT_POLL_S,
     ) -> None:
-        """Tail the attached member's transcript JSONL and push safe common events over `ws`."""
-        current_path: Path | None = None
-        current_key: tuple[int, int] | None = None
-        offset = 0
-        skipping_line = False
-        pending_questions: set[str] = set()
-        last_waiting: tuple[bool, str | None] | None = None
-        initialized = False
-        parser = adapter.make_parser()
-        meter = adapter.make_meter()
-        last_context: dict[str, Any] | None = None
-        refresh_at = 0.0
-
-        def send_chat(payload: dict[str, Any]) -> bool:
-            try:
-                ws.send_text(json.dumps({"chat": payload}))
-                return True
-            except OSError:
-                return False
-
-        def compute_waiting() -> tuple[bool, str | None]:
-            if self._chat_pane_waiting(member_name):
-                return True, "permission"
-            if pending_questions:
-                return True, "question"
-            return False, None
-
-        while not stop.is_set() and not ws.ended.is_set():
-            now_m = time.monotonic()
-            if current_path is None or now_m >= refresh_at:
-                refresh_at = now_m + 2.0
-                if not session_id or not known_path:
-                    updated = self._chat_target(member_name)
-                    if updated is not None:
-                        _, sid, tpath = updated
-                        if sid:
-                            session_id = sid
-                        if tpath:
-                            known_path = tpath
-                found = adapter.find_transcript(session_id, known_path)
-                if found != current_path:
-                    current_path = found
-                    current_key = None
-                    offset = 0
-                    skipping_line = False
-                    pending_questions.clear()
-                    initialized = False
-
-            events: list[dict[str, Any]] = []
-            reset = False
-            if current_path is not None:
-                try:
-                    root_real = adapter.transcript_root().resolve(strict=True)
-                except (OSError, RuntimeError):
-                    root_real = None
-                if root_real is not None:
-                    # Detect rotation or truncation before reading.
-                    try:
-                        st = os.stat(current_path)
-                        stat_key = (st.st_dev, st.st_ino)
-                        if not initialized or current_key != stat_key or st.st_size < offset:
-                            reset = True
-                            # Read again from the start: the parser's pairing state starts again too.
-                            parser = adapter.make_parser()
-                            meter = adapter.make_meter()
-                            pending_questions.clear()
-                            offset = 0
-                            skipping_line = False
-                            current_key = stat_key
-                            initialized = True
-                            # The history is counted in events, not bytes: records that are no chat
-                            # event (request logs, some of 85 kB) can fill the last 256 kB alone. The
-                            # first read doubles its window until it holds the history or the limit.
-                            tail = CHAT_TAIL_BYTES
-                            while True:
-                                new_key, offset, data, skipped, skipping_line = _read_transcript_slice(
-                                    current_path, root_real, 0, initial=True, tail_bytes=tail,
-                                )
-                                if new_key is None or tail >= st.st_size or tail >= CHAT_HISTORY_BYTES_MAX:
-                                    break
-                                if len(_parse_chat_lines(adapter.make_parser(), data)) + skipped >= CHAT_HISTORY_MAX:
-                                    break
-                                tail = min(tail * 2, CHAT_HISTORY_BYTES_MAX)
-                        else:
-                            new_key, offset, data, skipped, skipping_line = _read_transcript_slice(
-                                current_path, root_real, offset, initial=False, skipping=skipping_line,
-                            )
-                        if new_key is None:
-                            current_path = None
-                            current_key = None
-                            offset = 0
-                            skipping_line = False
-                            initialized = False
-                        elif data or skipped:
-                            if data:
-                                events = _parse_chat_lines(parser, data, meter)
-                            cfg = getattr(self, "config", None)
-                            comp_cfg = getattr(cfg, "compaction", None)
-                            show_notice = bool(comp_cfg.for_cli(adapter.cli).notice) if comp_cfg is not None else True
-                            events = _filter_and_enrich_compaction(
-                                events,
-                                cli=adapter.cli,
-                                show_notice=show_notice,
-                                current_path=current_path,
-                                root_real=root_real,
-                            )
-                            for _ in range(skipped):
-                                events.append(dict(_CHAT_SKIPPED_RECORD_EVENT))
-                            if reset and len(events) > CHAT_HISTORY_MAX:
-                                events = events[-CHAT_HISTORY_MAX:]
-                            _update_pending_questions(pending_questions, events)
-                    except OSError:
-                        current_path = None
-                        current_key = None
-                        offset = 0
-                        skipping_line = False
-                        initialized = False
-
-            waiting_pair = compute_waiting()
-            context = meter.value()
-            if reset or events or waiting_pair != last_waiting or context != last_context:
-                waiting, wait_reason = waiting_pair
-                payload: dict[str, Any] = {
-                    "waiting": waiting,
-                    "wait_reason": wait_reason,
-                }
-                if reset:
-                    payload["reset"] = True
-                if events or reset:
-                    payload["events"] = events
-                if reset or context != last_context:
-                    payload["context"] = context  # the header's context meter; None: no figure
-                if not send_chat(payload):
-                    return
-                last_waiting = waiting_pair
-                last_context = context
-
-            stop.wait(poll_s)
+        """Tail the attached member's transcript, here or (`remote`: its team and execution host) on
+        its host, and push safe common events over `ws`."""
+        tail: TranscriptTail | RemoteChatTail
+        if remote is not None:
+            topic, host = remote
+            tail = RemoteChatTail(
+                lambda: self.mg.chat_argv(topic, host, member_name),
+                lambda why: print(f"dasteam managed serve: no chat view of {member_name} on {host}: {why}",
+                                  file=sys.stderr, flush=True))
+        else:
+            tail = TranscriptTail(adapter, session_id, known_path, session=lambda: _session_of(self.store, member_name),
+                                  show_notice=_compaction_notice(getattr(self, "config", None), adapter.cli))
+        offered = remote is None  # `attach` has offered a local member's already
+        question = False
+        last_waiting: tuple[bool, str | None] | None = None if offered else (False, None)
+        try:
+            while not stop.is_set() and not ws.ended.is_set():
+                for frame in tail.poll() or [{}]:
+                    if "available" in frame:
+                        offered = frame["available"]
+                        ws.send_text(json.dumps({"chat": _chat_offer(adapter) if offered else {"available": False}}))
+                        continue
+                    question = frame.pop("question", question)
+                    # What the pane shows is seen here, on the team's host, for every member.
+                    waiting = ((True, "permission") if self._chat_pane_waiting(member_name)
+                               else (True, "question") if question else (False, None))
+                    if offered and (frame or waiting != last_waiting):
+                        ws.send_text(json.dumps({"chat": {"waiting": waiting[0], "wait_reason": waiting[1], **frame}}))
+                        last_waiting = waiting
+                stop.wait(poll_s)
+        except OSError:
+            pass  # the card is gone
+        finally:
+            tail.close()
 
     def attach(
         self,
@@ -2350,14 +2558,16 @@ class Bridge:
         chat_thread: threading.Thread | None = None
         mail_thread: threading.Thread | None = None
         if chat_target is not None:
-            adapter, sid, tpath = chat_target
-            try:
-                ws.send_text(json.dumps({"chat": {"available": True, "cli": adapter.cli, "input": dict(adapter.input)}}))
-            except OSError:
-                pass
+            adapter, sid, tpath, remote = chat_target
+            if remote is None:  # else once its host has answered (`_tail_chat`)
+                try:
+                    ws.send_text(json.dumps({"chat": _chat_offer(adapter)}))
+                except OSError:
+                    pass
             chat_thread = threading.Thread(
                 target=self._tail_chat,
                 args=(ws, chat_stop, str(member_name), adapter, sid, tpath),
+                kwargs={"remote": remote},
                 name=f"chat-{session}",
                 daemon=True,
             )

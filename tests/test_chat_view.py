@@ -956,13 +956,17 @@ class TestBridgeChatTailing(unittest.TestCase):
         self.assertEqual(target[0].cli, "claude")
         self.assertEqual(target[1], "s1")
 
-        # Codex and agy have an adapter too; a CLI without one, a remote host and None return None.
+        # Codex and agy have an adapter too; a CLI without one and None return None.
         for name, cli in (("B", "codex"), ("C", "agy")):
             got = self._bare_bridge({"name": name, "cli": cli, "host": None}, None)._chat_target(name)
             assert got is not None
             self.assertEqual((got[0].cli, got[1], got[2]), (cli, None, None))
         self.assertIsNone(self._bare_bridge({"name": "E", "cli": "grok", "host": None}, None)._chat_target("E"))
-        self.assertIsNone(self._bare_bridge({"name": "D", "cli": "claude", "host": "remote"}, None)._chat_target("D"))
+        # A member on another host: its transcript is there, so its host is told, and no path of it here.
+        far = {"name": "D", "topic": "alpha", "cli": "claude", "host": "box"}
+        got = self._bare_bridge(far, {"session_id": "s1", "transcript_path": "/x/s1.jsonl"})._chat_target("D")
+        self.assertEqual(got, (CLAUDE_CHAT_ADAPTER, None, None, ("alpha", "box")))
+        self.assertIsNone(self._bare_bridge({**far, "cli": "grok"}, None)._chat_target("D"))
         self.assertIsNone(b_claude._chat_target(None))
 
     def test_read_transcript_slice_partial_and_symlink(self) -> None:
