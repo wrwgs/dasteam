@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import difflib
 import functools
 import hashlib
 import json
@@ -546,14 +547,15 @@ def normalize_cmd_keys(
 REMOTE_IGNORED = "remote/per_host/host_tree/--local-only are ignored: placement is the queue's"
 # The manifest fields of placement that the queue accepts and ignores
 PLACEMENT_FIELDS = ("remote", "per_host", "host_tree")
-# Derived keys written into normalized manifests by `validate_manifest` / `size_inputs`,
-# so `queue graph --print | queue validate -` round-trips cleanly.
+# Derived keys written into normalized manifests by `validate_manifest` / `size_inputs` /
+# `graph.carry_project_env`, so printed manifests round-trip cleanly.
 NORMALIZED_SHARD_KEYS = frozenset({
     "key_exact",
     "key_family",
     "key_workload",
     "outputs_defaulted",
     "inputs_size",
+    "unset_env",
 })
 # Shard keys accepted by `validate_manifest` (on a shard or in top-level `defaults`).
 # `writes` is a synonym for `outputs`; `mem_cap` is a synonym for `mem_cap_gib`.
@@ -887,7 +889,20 @@ def validate_manifest(
         if unknown_keys:
             names = ", ".join(repr(k) for k in unknown_keys)
             word = "key" if len(unknown_keys) == 1 else "keys"
-            raise UsageError(f"shard {sid}: unknown {word} {names}")
+            hint = ""
+            if len(unknown_keys) == 1:
+                close = difflib.get_close_matches(unknown_keys[0], SHARD_KEYS, n=1, cutoff=0.6)
+                if close:
+                    hint = f"; did you mean {close[0]!r}?"
+            else:
+                parts = []
+                for k in unknown_keys:
+                    close = difflib.get_close_matches(k, SHARD_KEYS, n=1, cutoff=0.6)
+                    if close:
+                        parts.append(f"{close[0]!r} for {k!r}")
+                if parts:
+                    hint = f"; did you mean {', '.join(parts)}?"
+            raise UsageError(f"shard {sid}: unknown {word} {names}{hint}")
 
         cmd = merged.get("cmd")
         if isinstance(cmd, list):

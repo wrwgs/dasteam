@@ -411,13 +411,13 @@ generator = "tests"
             }, check_paths=True)
 
     def test_manifest_refuses_unknown_shard_keys(self) -> None:
-        with self.assertRaisesRegex(UsageError, r"s1.*'writs'"):
+        with self.assertRaisesRegex(UsageError, r"s1.*'writs'.*did you mean 'writes'\?"):
             validate_manifest({
                 "workspace": str(self.ws),
                 "shards": [{"id": "s1", "kind": "build", "cmd": ["true"], "writs": ["out"]}],
             }, check_paths=True)
 
-        with self.assertRaisesRegex(UsageError, r"s2.*'bogus_key'.*'writs'"):
+        with self.assertRaisesRegex(UsageError, r"s2.*'bogus_key'.*'writs'.*did you mean 'writes' for 'writs'\?"):
             validate_manifest({
                 "workspace": str(self.ws),
                 "shards": [{"id": "s2", "cmd": ["true"], "after": [], "writs": ["out"], "bogus_key": 1}],
@@ -429,6 +429,13 @@ generator = "tests"
                 "defaults": {"unknown_default": True},
                 "shards": [{"id": "s3", "cmd": ["true"], "after": []}],
             }, check_paths=True)
+
+        # 'unset_env' written by carry_project_env is accepted without refusal
+        norm_unset, _ = validate_manifest({
+            "workspace": str(self.ws),
+            "shards": [{"id": "s4", "cmd": ["true"], "after": [], "unset_env": ["FOO_BAR"]}],
+        }, check_paths=True)
+        self.assertEqual(validate_manifest(norm_unset, check_paths=True)[0], norm_unset)
 
 
 class TestDeclaredMemoryAndSubmitter(unittest.TestCase):
