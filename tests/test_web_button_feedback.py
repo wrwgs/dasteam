@@ -46,6 +46,7 @@ EXPECTED_WIRED_FUNCS = frozenset({
     "termRefFetch",
     "openMdMenu",
     "fileCopyEdit",
+    "fanSetProfile",
 })
 
 

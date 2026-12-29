@@ -11,7 +11,8 @@ tests.test_x`) does two things, here and nowhere else:
   `XDG_DATA_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME` and `DASTEAM_HOME` name directories of a
   temporary directory of its own, as does `TMUX_TMPDIR`, and no `TMUX` reaches it: the tmux server
   of the host's managed team is not the one a test addresses. No other `DASTEAM_` variable reaches it but the
-  `DASTEAM_TEST_*` inputs of test tools; its environment is restored after it. A host's
+  `DASTEAM_TEST_*` inputs of test tools and `DASTEAM_FAN_SOCKET`, which names no socket: a fan service of
+  the host is never asked; its environment is restored after it. A host's
   `~/.config/dasteam/config.toml` (a `[machine] remote`, a `url`) never reaches a test.
 - This directory is on `sys.path`, where the tests import their helpers by name (`cluster`, ...).
 """
@@ -50,6 +51,7 @@ def isolated_environment() -> Iterator[Path]:
             for name in ISOLATED:
                 (root / name.lower()).mkdir()
                 os.environ[name] = str(root / name.lower())
+            os.environ["DASTEAM_FAN_SOCKET"] = str(root / "no-fan-service.sock")
             yield root
     finally:
         os.environ.clear()

@@ -21,6 +21,7 @@ from ..adapters.screen import RESET_MAX, sanitize_line
 from ..adapters.subagent_hook import keyed_by_subagent_id
 from ..adapters.transcript import session_outage
 from ..config import DasteamConfig
+from ..fans.install import START as FAN_SERVICE_START
 from ..levels import format_free, normalize_free
 from ..managed.limits import LIMITS_KEPT_S, account_limits, account_of, reset_text
 from ..managed.team import published_state
@@ -38,6 +39,7 @@ from ..util import (
     CAPACITY_EXEMPT_ROLES,
     StoreBusy,
     StoreUnavailable,
+    UnknownMethod,
     UsageError,
     fmt_age,
     fmt_ts,
@@ -77,6 +79,15 @@ PANE_ALERT_KINDS = frozenset({
     "managed_pane_unresponsive",
 })
 PANE_QUESTION_STATES = frozenset({"permission", "limit", "login"})
+
+# The fans of the machines (`_fans`, docs/fans.md): a safety rule in effect, by the fan service's word
+# for it, and a service that does not run where its config is. A worker that has not reported for
+# `FAN_STALE_S` says nothing about now; a restart of the service takes less than `FAN_DOWN_GRACE_S`.
+FAN_SAFETY_KIND = "fan_safety"
+FAN_DOWN_KIND = "fan_service_down"
+FAN_RULES = {"hot": "too hot", "blind": "no temperature", "stall": "stalled", "write": "cannot be set"}
+FAN_STALE_S = 30.0
+FAN_DOWN_GRACE_S = 60.0
 
 # An account's limit alerts from this percentage of a window used (`_account_limits`), once: managers
 # get no reminder, since nothing but the reset clears it.
@@ -791,6 +802,7 @@ class TeamMonitor:
         pane_keys, unknown_pane_teams = self._managed_panes(fired, everyone)
         limit_keys = self._account_limits(fired, ts)
         store_unreachable_keys = self._check_daemon_health(fired, sorted(active_teams))
+        fan_keys, fans_unknown = self._fans(fired, ts)
         bridge_collision_keys = {
             f"bridge_name_collision:{svc['name'][len('bridge_collision:'):]}"
             for svc in self.store.current_services(prefix="bridge_collision:")
@@ -834,6 +846,9 @@ class TeamMonitor:
                 if self.disk_alert_gib == 0 or (disk and disk.free >= self.disk_alert_gib * GIB):
                     self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "bridge_name_collision" and open_a.get("dedup_key") not in bridge_collision_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif (akind in (FAN_SAFETY_KIND, FAN_DOWN_KIND) and open_a.get("dedup_key") not in fan_keys
+                  and str(open_a.get("dedup_key")).split(":")[1] not in fans_unknown):
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == storewatch.KIND and open_a.get("dedup_key") not in store_unreachable_keys:
                 self.store.resolve_alert(alert_id=open_a["id"])
@@ -1210,6 +1225,43 @@ class TeamMonitor:
                 except Exception as e:
                     print(f"dasteam monitor: could not withdraw question #{q['id']}: {e}", file=sys.stderr, flush=True)
 
+        return keys, unknown
+
+    def _fans(self, fired: list[dict[str, Any]], ts: float) -> tuple[set[str], set[str]]:
+        """The machine-wide alerts about fans, from what each machine's worker reports: the keys of
+        those that hold, and the machines of which nothing is known now, whose open alerts stay. A
+        machine without a report any more has none that hold."""
+        keys: set[str] = set()
+        unknown: set[str] = set()
+        try:
+            states = self.store.fan_states()
+        except UnknownMethod:  # a store server older than this monitor, until its restart
+            states = []
+        for state in states:
+            name, fans = state["machine"], state["fans"]
+            if ts - state["t"] >= FAN_STALE_S or (fans and fans["running"] is None):
+                unknown.add(name)
+            elif fans and not fans["running"]:
+                key = f"{FAN_DOWN_KIND}:{name}"
+                keys.add(key)
+                if ts - fans["since"] >= FAN_DOWN_GRACE_S:
+                    fired.append(self._emit_alert(
+                        kind=FAN_DOWN_KIND, dedup_key=key,
+                        detail=(f"{name}: the fan service does not run, but its config is there; read "
+                                f"`journalctl -u dasteam-fand` there, then start it with `{FAN_SERVICE_START}`"),
+                    ))
+            elif fans:
+                for a in fans["alerts"]:
+                    if a["kind"] not in FAN_RULES:
+                        continue
+                    where = f"fan {a['channel']} " if a["channel"] else ""
+                    key = f"{FAN_SAFETY_KIND}:{name}:{a['kind']}" + (f":{a['channel']}" if a["channel"] else "")
+                    keys.add(key)
+                    fired.append(self._emit_alert(
+                        kind=FAN_SAFETY_KIND, dedup_key=key,
+                        detail=(f"{name}: {where}{FAN_RULES[a['kind']]}: {a['detail']} "
+                                f"(`dasteam fans --host {name} status`; docs/fans.md, Safety rules)"),
+                    ))
         return keys, unknown
 
     def _store_target(self) -> str:

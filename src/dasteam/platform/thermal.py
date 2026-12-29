@@ -216,7 +216,8 @@ class _WindowBuffer:
             self._ring.append((self._cur_step, bucket))
         self._cur = {}
 
-    def add(self, now: float, cpu: int | None, gpu: int | None, fans: dict[str, int], load_pct: int | None) -> None:
+    def add(self, now: float, cpu: int | None, gpu: int | None, fans: dict[str, int], load_pct: int | None,
+            duty: dict[str, float] | None = None) -> None:
         step = int(now // self.step_s)
         if self._cur_step is None:
             self._cur_step = step
@@ -234,6 +235,8 @@ class _WindowBuffer:
             self._accumulate("load", float(max(0, min(100, load_pct))))
         for name, rpm in fans.items():
             self._accumulate(f"fan:{name}", float(rpm))
+        for name, pct in (duty or {}).items():
+            self._accumulate(f"duty:{name}", float(pct))
 
     def snapshot(self, now: float) -> dict[str, Any] | None:
         """Return compact columnar JSON dict for this window, or ``None`` if empty."""
@@ -271,6 +274,9 @@ class _WindowBuffer:
             key=_natural_key,
         )
 
+        # A channel of the fan service keeps its curve at 0 %, which is a fan told to stand still.
+        channels = sorted({k[5:] for _, b in buckets for k in b if k.startswith("duty:")}, key=_natural_key)
+
         if not has_cpu and not has_gpu and not spinning_fans:
             return None
 
@@ -286,6 +292,11 @@ class _WindowBuffer:
             out["fans"] = {
                 name: [by_step.get(s, {}).get(f"fan:{name}") for s in steps]
                 for name in spinning_fans
+            }
+        if channels:
+            out["duty"] = {
+                name: [by_step.get(s, {}).get(f"duty:{name}") for s in steps]
+                for name in channels
             }
         if has_load:
             out["load"] = [by_step.get(s, {}).get("load") for s in steps]
@@ -319,7 +330,7 @@ class _WindowBuffer:
         cpu_vals: list[int | None] | None = None
         gpu_vals: list[int | None] | None = None
         load_vals: list[int | None] | None = None
-        fans_map: dict[str, list[int | None]] | None = None
+        named: dict[str, dict[str, list[int | None]]] = {}  # by the prefix of the bucket's keys
 
         if "cpu" in data and data["cpu"] is not None:
             cpu_vals = _valid_series(data["cpu"])
@@ -336,18 +347,20 @@ class _WindowBuffer:
             if load_vals is None:
                 return False
             series_lengths.add(len(load_vals))
-        if "fans" in data and data["fans"] is not None:
-            raw_fans = data["fans"]
-            if not isinstance(raw_fans, dict):
+        for key, prefix in (("fans", "fan"), ("duty", "duty")):
+            raw = data.get(key)
+            if raw is None:
+                continue
+            if not isinstance(raw, dict):
                 return False
-            fans_map = {}
-            for name, vals in raw_fans.items():
+            named[prefix] = {}
+            for name, vals in raw.items():
                 if not isinstance(name, str) or not name:
                     return False
                 parsed = _valid_series(vals)
                 if parsed is None:
                     return False
-                fans_map[name] = parsed
+                named[prefix][name] = parsed
                 series_lengths.add(len(parsed))
 
         if len(series_lengths) != 1:
@@ -372,10 +385,10 @@ class _WindowBuffer:
                 bucket["gpu"] = gpu_vals[i]
             if load_vals is not None and load_vals[i] is not None:
                 bucket["load"] = max(0, min(100, load_vals[i]))
-            if fans_map is not None:
-                for name, vals in fans_map.items():
+            for prefix, series in named.items():
+                for name, vals in series.items():
                     if vals[i] is not None:
-                        bucket[f"fan:{name}"] = vals[i]
+                        bucket[f"{prefix}:{name}"] = vals[i]
             if bucket:
                 loaded.append((s, bucket))
 
@@ -461,9 +474,11 @@ class ThermalHistory:
         now: float | None = None,
         load_pct: float | None = None,
         sample: dict[str, Any] | None = None,
+        duty: dict[str, float] | None = None,
     ) -> dict[str, Any] | None:
         """Sample sensors (rate-limited) and return compact JSON state, or ``None``.
 
+        ``duty`` is each fan channel's duty in percent now, from the fan service where one runs.
         Callers can pass an explicit ``sample`` for testing.
         """
         ts = time.time() if now is None else float(now)
@@ -483,8 +498,8 @@ class ThermalHistory:
         load_int = None if load_pct is None else int(round(max(0.0, min(100.0, float(load_pct)))))
 
         self._has_sensors = True
-        self._h1.add(ts, cpu, gpu, fans, load_int)
-        self._h24.add(ts, cpu, gpu, fans, load_int)
+        self._h1.add(ts, cpu, gpu, fans, load_int, duty)
+        self._h24.add(ts, cpu, gpu, fans, load_int, duty)
 
         h1 = self._h1.snapshot(ts)
         h24 = self._h24.snapshot(ts)

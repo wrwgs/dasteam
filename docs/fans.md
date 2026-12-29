@@ -15,7 +15,32 @@ dasteam fans curve quiet 45:35 65:40 80:55 84:78 87:100
 dasteam fans hold fan1 60 5m                 # a fixed duty for a time, then the curve again; 0 ends it
 ```
 
-`firmware` hands the fans back to the board. A profile or curve set this way lasts until the service restarts; to keep it, write it in the config. `dasteam --json fans status` prints the whole state.
+`firmware` hands the fans back to the board. A profile or curve set this way lasts until the service restarts; to keep it, write it in the config, or set it [from another machine](#from-other-machines). `dasteam --json fans status` prints the whole state. When the service does not run, each command says so and how to start it: `sudo systemctl enable --now dasteam-fand`.
+
+If the service's config names another socket, set `DASTEAM_FAN_SOCKET` to it for the worker and the command.
+
+## From other machines
+
+A machine that runs a queue worker shows its fans to the team and takes a setting from it. The service itself is still reached only through its socket: the worker, an ordinary user in the socket's group, reads and writes there.
+
+```bash
+dasteam fans --host box status                 # as box's worker last reported it
+dasteam fans --host box profile quiet          # for good: also after a restart of the service
+dasteam fans --host box curve quiet 45:35 65:40 80:55 84:78 87:100
+```
+
+- **The setting** is one value per machine in the store: a profile, and points for any of its profiles. The store refuses a machine without the service or one that only monitors, a profile the machine does not have, and points that are no curve. The machine's own limits stay with its service, which clamps to them.
+- **The worker applies it** on its next heartbeat, when it differs from what the service reports, and again after the service restarted. So once the team has set a profile, `dasteam fans profile` on the machine itself changes it for a few seconds only. What the service refuses is in the status as "not in effect", with the reason.
+- **`hold` and `probe`** work on the machine itself only.
+- **The state** the worker publishes with its own (`fans`): the service's status with the names of the profiles, `wanted` (the set profile), `curves` (the points in effect of the curves set) and `refused`. A machine whose config exists but whose service does not run has `{"running": false}`; one without the service has none, and nothing else there changes.
+
+### Dashboard
+
+The [machine's details](dashboard.md#the-machines-card) draw the duty of each fan under its speed, on the same time axis. Below are the profiles, with the set one marked; with `[web] as` set, a click on another sets it, and a line says so until the service has it. Alerts in effect are in red; when none is, the last safety event is shown with its age.
+
+### Alerts
+
+The monitor raises two [alerts](monitor.md#alerts), once each until the condition is over: `fan_safety` for a [safety rule](#safety-rules) in effect (hot, blind, stall, a duty that cannot be set) and `fan_service_down` when the config is there and the service has not run for a minute. A machine whose worker does not report keeps its open alerts as they are.
 
 ## Install
 
@@ -67,7 +92,7 @@ quiet = [[45, 35], [65, 40], [80, 55], [84, 78], [87, 100]]
 ```
 
 - **`floor`** is the lowest duty at which the fan surely turns. No profile, curve or hold goes below it.
-- **`firmware_mode`** matters when the fan is already in manual mode (`pwmN_enable` is 1) when the service first starts: the board's mode cannot be read then. Without it such a fan stays at full speed when the service ends, and the `firmware` profile is refused.
+- **`firmware_mode`** matters when the fan is already in manual mode (`pwmN_enable` is 1) when the service first starts: the board's mode cannot be read then. Without it such a fan stays at full speed when the service ends, and the `firmware` profile is refused. To find the value, look at the same chip's other outputs: the `pwmN_enable` of one that is still under the board's control shows the board's mode.
 
 ## How the duty is chosen
 

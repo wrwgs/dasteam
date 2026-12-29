@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import DasteamConfig, QueueConfig
+from ..fans.client import FanLink, duties
 from ..platform import singleton
 from ..platform.keepawake import KeepAwake
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
@@ -224,6 +225,7 @@ class QueueWorker:
 
         self.sampler = HostSampler()
         self.thermal = self._load_thermal_history()
+        self.fans = FanLink(log=lambda text: print(f"queue worker {self.name}: fans: {text}", file=sys.stderr, flush=True))
         self._lock_fh: Any = None
         self._runner_procs: dict[subprocess.Popen[Any], int | None] = {}
         # token -> its runner, for a unit this worker started: the attempt runs while it does, since
@@ -1182,7 +1184,10 @@ class QueueWorker:
         speed = self._speed.result()
         if speed is not None:  # its timeout factor's input (`speed.py`); absent until measured
             state["bench_s"], state["bench_at"], state["bench_identity"] = speed
-        thermal = self.thermal.record(now, load_pct=metrics.cpu_busy_pct)
+        fans = self.fans.poll(now, lambda: self.store.fan_setting(machine=self.name))
+        if fans is not None:  # absent on a machine without the fan service (docs/fans.md)
+            state["fans"] = fans
+        thermal = self.thermal.record(now, load_pct=metrics.cpu_busy_pct, duty=duties(fans))
         if thermal is not None:
             state["thermal"] = thermal
         self._receipts_published.intersection_update(self._receipts)

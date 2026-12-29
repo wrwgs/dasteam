@@ -23,6 +23,7 @@ PROGRAM = Path("/usr/local/sbin/dasteam-fand")
 UNIT = Path("/etc/systemd/system/dasteam-fand.service")
 PYTHON = "/usr/bin/python3"  # root's own; never an interpreter that a user can replace
 MIN_PYTHON = (3, 11)  # tomllib
+START = "sudo systemctl enable --now dasteam-fand"  # what starts the service, now and at boot
 
 # WatchdogSec: the service reports after each control step (every 2 s), so 10 s is a hung loop.
 # ExecStopPost also runs after a crash, a watchdog kill and a refused start.
@@ -61,7 +62,7 @@ NEXT_STEPS = [
     "then, on the machine itself:",
     "  dasteam fans probe                          # audible: finds each pwm's fan, writes the config",
     f"  sudoedit {fand.DEFAULT_CONFIG}               # read it: the floors and hot_c are the limits",
-    "  sudo systemctl enable --now dasteam-fand",
+    f"  {START}",
     "after an upgrade: sudo systemctl restart dasteam-fand",
 ]
 
