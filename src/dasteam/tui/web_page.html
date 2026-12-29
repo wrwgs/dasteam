@@ -5661,16 +5661,34 @@ function fileViewHideClosed() {
   const note = document.getElementById("file-view-closed");
   if (note) note.hidden = true;
 }
+function fileCardMachine(fc) {
+  if (!fc || !fc.card || fc.card.artifact) return "";
+  if (fc.card.machine) return fc.card.machine;
+  if (!fc.card.topic || !fc.card.name || !fc.res) return "";
+  const teams = typeof term !== "undefined" && term && Array.isArray(term.teams) ? term.teams : [];
+  const topic = String(fc.card.topic).toLowerCase();
+  const name = String(fc.card.name).toLowerCase();
+  const team = teams.find(t => t && String(t.topic || "").toLowerCase() === topic);
+  if (!team) return "";
+  const member = Array.isArray(team.members) ? team.members.find(m => m && String(m.name || "").toLowerCase() === name) : null;
+  const machine = (member && member.host) || fc.card.runHost || team.host || "";
+  if (!machine) return "";
+  const reachable = teams.some(t => t && t.host === machine && t.online !== false);
+  return reachable ? machine : "";
+}
 function fileCardTabHref(fc) {
   if (!fc || !fc.card) return "";
-  const path = fc.path || fc.rawPath || "";
   const base = (typeof location !== "undefined" && location.pathname ? location.pathname : "/") + "?view=file";
   if (fc.card.artifact) {
+    const path = fc.path || fc.rawPath || "";
     const hash = typeof formatArtifactHash === "function" ? formatArtifactHash(fc.card.artifactId, path) : "";
     return hash ? base + hash : "";
   }
-  if (fc.card.machine && path.startsWith("/") && !path.startsWith("//") && !/[\0\r\n]/.test(path)) {
-    return base + formatFileHash(fc.card.machine, path, fc.at || null);
+  const rawPath = fc.card.machine ? (fc.path || fc.rawPath || "") : ((fc.res && fc.res.path) || fc.path || "");
+  const path = fc.card.machine ? rawPath : (rawPath.startsWith("//") ? rawPath : fileNormalizePath(rawPath));
+  const machine = fileCardMachine(fc);
+  if (machine && path.startsWith("/") && !path.startsWith("//") && !/[\0\r\n]/.test(path)) {
+    return base + formatFileHash(machine, path, fc.at || null);
   }
   return "";
 }
