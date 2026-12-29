@@ -3776,9 +3776,10 @@ function memberHover(r, c, s) {
   ];
 }
 // The limits of the CLI account a managed member uses (`limits`, per window: `used_percent`, `window`,
-// `scope`, `resets`): the figure is the weekly window (the most used of them, else the most used of
-// any), as `week 82 % · resets Tue Jan 1 09:00`; it is amber from 80 %, red from 95 %, by the window
-// most used, which it then also names. Null when nothing is known. All windows are its tooltip.
+// `scope`, `resets`): the header shows only percentages (`8%`, or `8% (Fable 5%)` with scoped weeklies,
+// or `<window> N%` when there is no week window). It is amber from 80 %, red from 95 %, by the most-used
+// window, adding `▲ <window> N%` when that window is not already shown. Null when nothing is known.
+// All windows (with `resets ...`, one per line) are its tooltip.
 function limitClass(l) {
   return l.used_percent >= 95 ? "red" : l.used_percent >= 80 ? "yellow" : "";
 }
@@ -3794,12 +3795,25 @@ function limitTop(limits) {
 function limitFigure(limits, ageS = null, stale = false) {
   const top = limitTop(limits);
   if (!top) return null;
-  const l = limitTop(limits.filter(w => w.window === "week")) || top, cls = limitClass(top);
+  const pct = w => `${Math.floor(w.used_percent)}%`;
+  const tag = w => `${w.window}${w.scope ? ` (${w.scope})` : ""} ${pct(w)}`;
+  const weeks = limits.filter(w => w.window === "week");
+  const main = limitTop(weeks.filter(w => !w.scope));
+  const scoped = weeks.filter(w => w.scope);
+  const shown = weeks.length ? (main ? [main, ...scoped] : scoped) : [top];
+  let body;
+  if (!weeks.length) body = tag(top);
+  else if (main) body = pct(main) + (scoped.length ? ` (${scoped.map(w => `${w.scope} ${pct(w)}`).join(", ")})` : "");
+  else {
+    const first = limitTop(scoped), rest = scoped.filter(w => w !== first);
+    body = `${first.scope} ${pct(first)}` + (rest.length ? ` (${rest.map(w => `${w.scope} ${pct(w)}`).join(", ")})` : "");
+  }
+  const cls = limitClass(top);
   const ageText = stale ? (ageS != null ? age(ageS) : "?") : "";
-  const body = limitText(l) + (cls && top !== l ? ` · ▲ ${limitName(top)}` : "");
+  if (cls && !shown.includes(top)) body += ` · ▲ ${tag(top)}`;
   return el("span", {
     class: stale ? "limit stale" : ("limit " + cls).trim(),
-    title: (stale ? `account limits (stale, ${ageText} old): ` : "account limits: ") + limits.map(limitText).join("; "),
+    title: (stale ? `account limits (stale, ${ageText} old):\n` : "account limits:\n") + limits.map(limitText).join("\n"),
     text: stale ? `${body} (${ageText} old)` : body,
   });
 }
