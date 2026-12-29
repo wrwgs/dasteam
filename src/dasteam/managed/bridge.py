@@ -92,6 +92,8 @@ CHAT_HISTORY_BYTES_MAX = 8 * 1024 * 1024
 CHAT_PROMPT_BYTES_MAX = 32 * 1024 * 1024
 # Team mail in the chat view: the attached member's own mail, read while its chat view is open.
 CHAT_MAIL_POLL_S = 2.0
+# Pause after each Enter that advances a multi-question dialog so the CLI can redraw.
+CHAT_ANSWER_REDRAW_DELAY_S = 0.3
 # The chat relay of a member with an execution host (`RemoteChatTail`): the largest frame it takes (a
 # record of CHAT_LINE_MAX_BYTES with its bytes escaped), the frames it holds for a slow card, and the
 # wait before a lost connection is tried again, doubled up to the maximum.
@@ -1018,6 +1020,38 @@ def _update_pending_questions(
             pending.discard(tid)
             if asks is not None:
                 asks.pop(tid, None)
+
+
+def _check_question_screen(
+    screen: str | None,
+    question: Any,
+    markers: tuple[str, ...],
+    ticked_markers: tuple[str, ...],
+) -> str | None:
+    """Return a refusal reason if `question`'s dialog is not ready at option 1 on `screen`, else None."""
+    first_opts = question.get("options") if isinstance(question, dict) else None
+    first_label = (
+        first_opts[0].get("label")
+        if isinstance(first_opts, list) and first_opts and isinstance(first_opts[0], dict)
+        else ""
+    )
+    if not isinstance(screen, str) or not first_label or first_label not in screen:
+        return "question dialog is not on screen"
+    stripped_lines = [ln.lstrip() for ln in screen.splitlines()]
+    candidate_idxs = [i for i, s in enumerate(stripped_lines) if first_label in s]
+    if not candidate_idxs:
+        return "question dialog is not on screen"
+    opt1_idxs = [
+        i for i in candidate_idxs
+        if (markers and stripped_lines[i].startswith(markers)) or re.match(r"^1\.\s", stripped_lines[i])
+    ]
+    first_idx = opt1_idxs[-1] if opt1_idxs else candidate_idxs[-1]
+    if markers and not stripped_lines[first_idx].startswith(markers):
+        return "the dialog was moved: answer in the terminal"
+    if question.get("multi") and ticked_markers:
+        if any(tm in ln for ln in stripped_lines[first_idx:] for tm in ticked_markers):
+            return "the dialog was moved: answer in the terminal"
+    return None
 
 
 def _session_of(store: Any, agent: str) -> tuple[str | None, str | None]:
@@ -2500,30 +2534,42 @@ class Bridge:
         if keys is None:
             return refuse("unsupported question shape")
         screen = self.mg.tmux.screen(session)
-        first_opts = ask[0].get("options") if isinstance(ask[0], dict) else None
-        first_label = first_opts[0].get("label") if isinstance(first_opts, list) and first_opts and isinstance(first_opts[0], dict) else ""
-        if not isinstance(screen, str) or not first_label or first_label not in screen:
-            return refuse("question dialog is not on screen")
         spec = adapter.ask_key_spec or {}
         markers = tuple(spec.get("selection_markers") or ())
         ticked_markers = tuple(spec.get("ticked_markers") or ())
-        stripped_lines = [ln.lstrip() for ln in screen.splitlines()]
-        candidate_idxs = [i for i, s in enumerate(stripped_lines) if first_label in s]
-        if not candidate_idxs:
-            return refuse("question dialog is not on screen")
-        opt1_idxs = [
-            i for i in candidate_idxs
-            if (markers and stripped_lines[i].startswith(markers)) or re.match(r"^1\.\s", stripped_lines[i])
-        ]
-        first_idx = opt1_idxs[-1] if opt1_idxs else candidate_idxs[-1]
-        if markers and not stripped_lines[first_idx].startswith(markers):
-            return refuse("the dialog was moved: answer in the terminal")
-        if ask[0].get("multi") and ticked_markers:
-            if any(tm in ln for ln in stripped_lines[first_idx:] for tm in ticked_markers):
-                return refuse("the dialog was moved: answer in the terminal")
+        err = _check_question_screen(screen, ask[0], markers, ticked_markers)
+        if err is not None:
+            return refuse(err)
+        if len(ask) == 1:
+            self.mg.tmux.leave_copy_mode(session)
+            if not self.mg.tmux.send_answer_keys(session, keys):
+                return refuse("failed to send keys to pane")
+            return True
+        # Multi-question: send each question as a step so we pause after each Enter that moves
+        # to the next question and verify its first option is shown before sending more keys.
+        steps: list[list[str]] = []
+        cur: list[str] = []
+        for k in keys:
+            cur.append(k)
+            if k == "Enter":
+                steps.append(cur)
+                cur = []
+        if cur:
+            steps.append(cur)
+        if len(steps) < len(ask):
+            return refuse("unsupported question shape")
         self.mg.tmux.leave_copy_mode(session)
-        if not self.mg.tmux.send_answer_keys(session, keys):
-            return refuse("failed to send keys to pane")
+        for i, q in enumerate(ask):
+            if i > 0:
+                time.sleep(CHAT_ANSWER_REDRAW_DELAY_S)
+                err = _check_question_screen(self.mg.tmux.screen(session), q, markers, ticked_markers)
+                if err is not None:
+                    return refuse(err)
+            if not self.mg.tmux.send_answer_keys(session, steps[i]):
+                return refuse("failed to send keys to pane")
+        for extra in steps[len(ask):]:
+            if not self.mg.tmux.send_answer_keys(session, extra):
+                return refuse("failed to send keys to pane")
         return True
 
     def _tail_chat(

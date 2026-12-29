@@ -371,6 +371,60 @@ class TestBridgeAnswerGuard(unittest.TestCase):
         self.assertNotIn("q1", pending)
         self.assertNotIn("q1", asks)
 
+    def test_single_question_does_not_sleep(self) -> None:
+        b, tmux = self._bridge("❯ 1. Red\n  2. Blue\n")
+        ws = FakeWS()
+        pending_asks = {"q1": _single_ask(["Red", "Blue"])}
+        with mock.patch("dasteam.managed.bridge.time.sleep") as sleep_mock:
+            ok = b._handle_chat_answer(ws, "sess", CLAUDE_CHAT_ADAPTER, pending_asks, threading.Lock(), {"id": "q1", "answers": [1]})
+        self.assertTrue(ok)
+        sleep_mock.assert_not_called()
+        tmux.send_answer_keys.assert_called_once_with("sess", ["Down", "Enter"])
+
+    def test_multi_question_waits_and_checks_next_screen_before_continuing(self) -> None:
+        ask_mq = [
+            _single_ask(["One", "Two"], header="Q1", question="First")[0],
+            _single_ask(["Yes", "No"], header="Q2", question="Second")[0],
+        ]
+        for adapter, expected_calls in (
+            (CLAUDE_CHAT_ADAPTER, [mock.call("sess", ["Down", "Enter"]), mock.call("sess", ["Enter"]), mock.call("sess", ["Enter"])]),
+            (AGY_CHAT_ADAPTER, [mock.call("sess", ["Down", "Enter"]), mock.call("sess", ["Enter"])]),
+        ):
+            b, tmux = self._bridge(None)
+            tmux.screen.side_effect = [
+                "❯ 1. One\n  2. Two\n",
+                "❯ 1. Yes\n  2. No\n",
+            ]
+            ws = FakeWS()
+            pending_asks = {"q1": ask_mq}
+            with mock.patch("dasteam.managed.bridge.time.sleep") as sleep_mock:
+                ok = b._handle_chat_answer(ws, "sess", adapter, pending_asks, threading.Lock(), {"id": "q1", "answers": [1, 0]})
+            self.assertTrue(ok)
+            sleep_mock.assert_called_once_with(0.3)
+            tmux.leave_copy_mode.assert_called_once_with("sess")
+            self.assertEqual(tmux.send_answer_keys.call_args_list, expected_calls)
+            self.assertEqual(ws.answer_frames, [])
+
+    def test_multi_question_stops_and_refuses_when_next_question_not_shown(self) -> None:
+        ask_mq = [
+            _single_ask(["One", "Two"], header="Q1", question="First")[0],
+            _single_ask(["Yes", "No"], header="Q2", question="Second")[0],
+        ]
+        for second_screen, expected_reason in (
+            ("❯ 1. One\n  2. Two\n", "question dialog is not on screen"),
+            ("  1. Yes\n❯ 2. No\n", "the dialog was moved: answer in the terminal"),
+        ):
+            b, tmux = self._bridge(None)
+            tmux.screen.side_effect = ["❯ 1. One\n  2. Two\n", second_screen]
+            ws = FakeWS()
+            pending_asks = {"q1": ask_mq}
+            with mock.patch("dasteam.managed.bridge.time.sleep") as sleep_mock:
+                ok = b._handle_chat_answer(ws, "sess", CLAUDE_CHAT_ADAPTER, pending_asks, threading.Lock(), {"id": "q1", "answers": [1, 0]})
+            self.assertFalse(ok)
+            sleep_mock.assert_called_once_with(0.3)
+            tmux.send_answer_keys.assert_called_once_with("sess", ["Down", "Enter"])
+            self.assertEqual(ws.answer_frames, [{"id": "q1", "refused": expected_reason}])
+
 
 class TestHostedRelayQuestionCard(unittest.TestCase):
     def test_hosted_member_ask_relays_and_answers_on_team_host(self) -> None:
