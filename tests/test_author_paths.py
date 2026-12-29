@@ -38,9 +38,19 @@ class TestLinkedPath(unittest.TestCase):
         self.addCleanup(env.stop)
         self.member = {"name": "Artemis", "topic": "exa", "cli": "claude", "cwd": str(self.cwd), "host": None}
         self.bridge = Bridge.__new__(Bridge)
+        self.bridge.team = None
+        self.bridge.file_only = False
         self.bridge.mg = SimpleNamespace(member=lambda name: self.member, host="dev3")
-        self.bridge.store = SimpleNamespace(get_session=lambda agent: {"session_id": "s1", "transcript_path": None})
-        self.bridge.config = SimpleNamespace(scratch_root=self.root / "scratch", machine=SimpleNamespace(name="box-3"))
+        self.bridge.store = SimpleNamespace(
+            get_session=lambda agent: {"session_id": "s1", "transcript_path": None},
+            list_managed_teams=lambda: [],
+            list_managed_members=lambda topic: [],
+        )
+        self.bridge.config = SimpleNamespace(
+            scratch_root=self.root / "scratch",
+            machine=SimpleNamespace(name="box-3", checkouts=None),
+            files={},
+        )
         self.lines: list[dict] = []
 
     def copy(self, tree: str, text: str, *, age: float = 0) -> Path:
@@ -174,7 +184,11 @@ class TestLinkedPath(unittest.TestCase):
     def test_codex_calls(self) -> None:
         self.member["cli"] = "codex"
         sid = "0199aaaa-bbbb-7ccc-8ddd-eeeeffff0000"
-        self.bridge.store = SimpleNamespace(get_session=lambda agent: {"session_id": sid, "transcript_path": None})
+        self.bridge.store = SimpleNamespace(
+            get_session=lambda agent: {"session_id": sid, "transcript_path": None},
+            list_managed_teams=lambda: [],
+            list_managed_members=lambda topic: [],
+        )
         rollout = self.root / "codex" / "sessions" / "2026" / "12" / "28" / f"rollout-2026-12-28T10-00-00-{sid}.jsonl"
         rollout.parent.mkdir(parents=True)
         at = datetime.fromtimestamp(T0, timezone.utc).isoformat()

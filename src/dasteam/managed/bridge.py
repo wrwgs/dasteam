@@ -2410,7 +2410,8 @@ class Bridge:
         """Resolved real directories readable via host-level `/host/file` and `/host/raw`:
         local managed members' cwds across all managed teams on this host, `[scratch] root`,
         `[machine] checkouts`, and `[files] roots`."""
-        extra = (str(self.team["topic"]),) if self.team is not None else ()
+        team = getattr(self, "team", None)
+        extra = (str(team["topic"]),) if team is not None else ()
         return _collect_host_read_roots(
             self.store, self.config, self.mg.host, file_only=self.file_only, extra_topics=extra,
         )
