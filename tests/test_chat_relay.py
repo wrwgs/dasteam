@@ -176,6 +176,14 @@ class TestRelay(RelayCase):
             local = TranscriptTail(CLAUDE_CHAT_ADAPTER, "sess1", str(self.transcript)).poll()
         self.assertEqual([e["text"] for e in local[0]["events"]], ws.texts())
 
+    def test_the_last_typed_prompt_comes_with_a_long_turn(self) -> None:
+        self.transcript.write_text(user("do it all") + "".join(
+            json.dumps({"type": "assistant", "message": {"content": f"r{i}"}}) + "\n" for i in range(CHAT_HISTORY_MAX + 20)),
+            encoding="utf-8")
+        ws, _ = self.card()
+        self.assertTrue(wait_until(lambda: ws.texts()), ws.frames)
+        self.assertEqual(ws.texts(), ["do it all"] + [f"r{i}" for i in range(20, CHAT_HISTORY_MAX + 20)])
+
     def test_a_detached_card_leaves_no_process(self) -> None:
         self.transcript.write_text(user("first"), encoding="utf-8")
         ws, detach = self.card()

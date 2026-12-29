@@ -37,6 +37,7 @@ from dasteam.managed.bridge import (
     CHAT_TAIL_BYTES,
     _chat_mail_rows,
     _filter_and_enrich_compaction,
+    _last_prompt,
     _parse_chat_lines,
     _read_transcript_slice,
     _update_pending_questions,
@@ -1338,7 +1339,82 @@ class TestBridgeChatTailing(unittest.TestCase):
             with mock.patch("dasteam.managed.bridge._read_transcript_slice", wraps=_read_transcript_slice) as reads:
                 events = self._first_frame(tfile, cfg_dir)
             self.assertEqual([e["text"] for e in events], [f"reply {i}" for i in range(4920, 5000)])
-            self.assertEqual(sum(1 for c in reads.call_args_list if c.kwargs.get("initial")), 1)
+            self.assertEqual(sum(1 for c in reads.call_args_list
+                                 if c.kwargs.get("initial") and c.kwargs.get("tail_bytes") == CHAT_TAIL_BYTES), 1)
+
+    def test_history_keeps_the_last_typed_prompt(self) -> None:
+        # A long turn writes more events than the history holds: the prompt it answers comes with it
+        # still, or the page has neither its bubble nor the pinned bar.
+        def reply(i: int) -> str:
+            return json.dumps({"type": "assistant", "timestamp": f"2026-01-01T01:{i // 60:02}:{i % 60:02}Z",
+                               "message": {"content": f"reply {i}"}}) + "\n"
+
+        def prompt(text: str, at: str, **more) -> str:
+            return json.dumps({"type": "user", "timestamp": at, "message": {"content": text}, **more}) + "\n"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "claude"
+            proj = cfg_dir / "projects" / "p"
+            proj.mkdir(parents=True)
+            tfile = proj / "sess_turn.jsonl"
+            tfile.write_text(prompt("an older one", "2026-01-01T00:00:00Z") + prompt("do it all", "2026-01-01T00:00:01Z")
+                             + "".join(reply(i) for i in range(200)), encoding="utf-8")
+            events = self._first_frame(tfile, cfg_dir)
+            self.assertEqual([(e["kind"], e.get("text") or e.get("label")) for e in events[:3]],
+                             [("user", "do it all"), ("notice", "Earlier steps not shown"), ("assistant", "reply 120")])
+            self.assertEqual(len(events), 82)
+
+            # A prompt within the history is shown where it is, once.
+            tfile = proj / "sess_near.jsonl"
+            tfile.write_text("".join(reply(i) for i in range(200)) + prompt("just now", "2026-01-01T02:00:00Z"),
+                             encoding="utf-8")
+            events = self._first_frame(tfile, cfg_dir)
+            self.assertEqual([e["text"] for e in events if e["kind"] == "user"], ["just now"])
+            self.assertEqual(len(events), 80)
+
+            # A compaction's summary is a user record that nobody typed: the prompt before it is the last.
+            tfile = proj / "sess_compact.jsonl"
+            tfile.write_text(prompt("do it all", "2026-01-01T00:00:01Z") + "".join(reply(i) for i in range(100))
+                             + prompt("This session is being continued.", "2026-01-01T01:02:00Z", isCompactSummary=True)
+                             + "".join(reply(i) for i in range(130, 150)), encoding="utf-8")
+            events = self._first_frame(tfile, cfg_dir)
+            self.assertEqual([e["text"] for e in events if e["kind"] == "user"], ["do it all"])
+            self.assertEqual([e.get("notice_kind") for e in events if e["kind"] == "notice" and e.get("notice_kind")],
+                             ["compaction"])
+
+    def test_the_look_back_for_the_last_prompt_has_a_limit(self) -> None:
+        def prompt(text: str) -> str:
+            return json.dumps({"type": "user", "message": {"content": text}}) + "\n"
+
+        noise = json.dumps({"type": "api-request-blob", "blob": "x" * 1_000_000}) + "\n"
+        reply = json.dumps({"type": "assistant", "message": {"content": "reply"}}) + "\n"
+        limit = 32 * 1024 * 1024
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "claude"
+            proj = cfg_dir / "projects" / "p"
+            proj.mkdir(parents=True)
+            # Further back than the history is read, and within the limit.
+            tfile = proj / "sess_within.jsonl"
+            tfile.write_text(prompt("found") + noise * (limit // len(noise) - 1) + reply, encoding="utf-8")
+            self.assertTrue(CHAT_HISTORY_BYTES_MAX < tfile.stat().st_size < limit)
+            self.assertEqual([e.get("text") for e in self._first_frame(tfile, cfg_dir)], ["found", None, "reply"])
+            tfile = proj / "sess_beyond.jsonl"
+            tfile.write_text(prompt("too far") + noise * (limit // len(noise) + 1) + reply, encoding="utf-8")
+            self.assertGreater(tfile.stat().st_size, limit)
+            self.assertEqual([e.get("text") for e in self._first_frame(tfile, cfg_dir)], ["reply"])
+
+    def test_the_look_back_stays_inside_the_transcript_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "projects"
+            root.mkdir()
+            outside = root.parent / "outside.jsonl"
+            outside.write_text(json.dumps({"type": "user", "message": {"content": "secret"}}) + "\n", encoding="utf-8")
+            (root / "link.jsonl").symlink_to(outside)
+            inside = root / "inside.jsonl"
+            inside.write_text(json.dumps({"type": "user", "message": {"content": "mine"}}) + "\n", encoding="utf-8")
+            self.assertEqual((_last_prompt(CLAUDE_CHAT_ADAPTER, inside, root) or {}).get("text"), "mine")
+            for target in (outside, root / "link.jsonl"):
+                self.assertIsNone(_last_prompt(CLAUDE_CHAT_ADAPTER, target, root))
 
     def test_chat_mail_rows(self) -> None:
         def msg(mid: int, sender: str, to: list[str], *, thread: int | None = None, acks: list[str] = (), cc: list[str] = (),

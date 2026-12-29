@@ -89,6 +89,8 @@ CHAT_LINE_MAX_BYTES = 16 * 1024 * 1024
 CHAT_HISTORY_MAX = 80
 # How far back the first read of a transcript may go to find that many events.
 CHAT_HISTORY_BYTES_MAX = 8 * 1024 * 1024
+# How far back it may go for the last typed prompt when that history holds none.
+CHAT_PROMPT_BYTES_MAX = 32 * 1024 * 1024
 # Team mail in the chat view: the attached member's own mail, read while its chat view is open.
 CHAT_MAIL_POLL_S = 2.0
 # The chat relay of a member with an execution host (`RemoteChatTail`): the largest frame it takes (a
@@ -791,6 +793,30 @@ def _parse_chat_lines(parser: ChatParser, data: bytes, meter: ContextMeter | Non
     return events
 
 
+def _last_prompt(adapter: ChatAdapter, target: Path, root_real: Path) -> dict[str, Any] | None:
+    """The latest `user` event of the last CHAT_PROMPT_BYTES_MAX of the transcript, or None."""
+    _, _, data, _, _ = _read_transcript_slice(
+        target, root_real, 0, initial=True, tail_bytes=CHAT_PROMPT_BYTES_MAX,
+    )
+    for line in reversed(data.splitlines()):
+        for ev in reversed(_parse_chat_lines(adapter.make_parser(), line)):
+            if ev.get("kind") == "user":
+                return ev
+    return None
+
+
+def _with_last_prompt(events: list[dict[str, Any]], prompt: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """The history with the last typed prompt ahead of it, when it lies further back than the history:
+    a long turn would else leave the page without the message it answers."""
+    if prompt is None:
+        return events
+    # A prompt as new as the history's start was written after it was read: the next poll brings it.
+    first = next((ev["ts"] for ev in events if ev.get("ts") is not None), None)
+    if first is not None and prompt.get("ts") is not None and prompt["ts"] >= first:
+        return events
+    return [prompt, {"kind": "notice", "label": "Earlier steps not shown", "ts": None}, *events]
+
+
 def _read_transcript_slice(
     target: Path,
     root_real: Path,
@@ -1116,6 +1142,8 @@ class TranscriptTail:
             if reset:
                 events = events[-CHAT_HISTORY_MAX:]
             _update_pending_questions(self._pending_questions, events)
+            if reset and not any(ev.get("kind") == "user" for ev in events):
+                events = _with_last_prompt(events, _last_prompt(self.adapter, self._path, root_real))
             return reset, events
         except OSError:
             self._path = None
