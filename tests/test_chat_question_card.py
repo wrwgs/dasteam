@@ -293,13 +293,46 @@ class TestBridgeAnswerGuard(unittest.TestCase):
         return b, tmux
 
     def test_sends_keys_when_pending_and_on_screen(self) -> None:
-        b, tmux = self._bridge("1. Red\n2. Blue\n3. Green\n")
+        b, tmux = self._bridge("❯ 1. Red\n  2. Blue\n  3. Green\n")
         ws = FakeWS()
         pending_asks = {"q1": _single_ask(["Red", "Blue", "Green"])}
         ok = b._handle_chat_answer(ws, "sess", CLAUDE_CHAT_ADAPTER, pending_asks, threading.Lock(), {"id": "q1", "answers": [1]})
         self.assertTrue(ok)
         tmux.leave_copy_mode.assert_called_once_with("sess")
         tmux.send_answer_keys.assert_called_once_with("sess", ["Down", "Enter"])
+        self.assertEqual(ws.answer_frames, [])
+
+    def test_refuses_when_cursor_moved_to_option_2(self) -> None:
+        for adapter in (CLAUDE_CHAT_ADAPTER, AGY_CHAT_ADAPTER):
+            b, tmux = self._bridge("  1. Red\n❯ 2. Blue\n  3. Green\n")
+            ws = FakeWS()
+            pending_asks = {"q1": _single_ask(["Red", "Blue", "Green"])}
+            ok = b._handle_chat_answer(ws, "sess", adapter, pending_asks, threading.Lock(), {"id": "q1", "answers": [1]})
+            self.assertFalse(ok)
+            tmux.send_answer_keys.assert_not_called()
+            self.assertEqual(ws.answer_frames, [{"id": "q1", "refused": "the dialog was moved: answer in the terminal"}])
+
+    def test_refuses_when_multi_select_has_ticked_box(self) -> None:
+        for screen in (
+            "❯ 1. [x] Alpha\n  2. [ ] Beta\n  3. [ ] Gamma\n",
+            "❯ 1. [ ] Alpha\n  2. [✓] Beta\n  3. [ ] Gamma\n",
+        ):
+            for adapter in (CLAUDE_CHAT_ADAPTER, AGY_CHAT_ADAPTER):
+                b, tmux = self._bridge(screen)
+                ws = FakeWS()
+                pending_asks = {"q1": _single_ask(["Alpha", "Beta", "Gamma"], multi=True)}
+                ok = b._handle_chat_answer(ws, "sess", adapter, pending_asks, threading.Lock(), {"id": "q1", "answers": [[0, 2]]})
+                self.assertFalse(ok)
+                tmux.send_answer_keys.assert_not_called()
+                self.assertEqual(ws.answer_frames, [{"id": "q1", "refused": "the dialog was moved: answer in the terminal"}])
+
+    def test_sends_keys_for_unticked_multi_select_ignoring_scrollback(self) -> None:
+        b, tmux = self._bridge("previous line [x] done\n❯ 1. [ ] Alpha\n  2. [ ] Beta\n  3. [ ] Gamma\n")
+        ws = FakeWS()
+        pending_asks = {"q1": _single_ask(["Alpha", "Beta", "Gamma"], multi=True)}
+        ok = b._handle_chat_answer(ws, "sess", CLAUDE_CHAT_ADAPTER, pending_asks, threading.Lock(), {"id": "q1", "answers": [[0, 2]]})
+        self.assertTrue(ok)
+        tmux.send_answer_keys.assert_called_once_with("sess", ["Space", "Down", "Down", "Space", "Down", "Down", "Enter"])
         self.assertEqual(ws.answer_frames, [])
 
     def test_refuses_when_not_pending(self) -> None:
@@ -379,7 +412,7 @@ class TestHostedRelayQuestionCard(unittest.TestCase):
         self.addCleanup(env.stop)
 
         tmux = mock.Mock(socket="dasteam")
-        tmux.screen.return_value = "1. Alpha\n2. Beta\n"
+        tmux.screen.return_value = "❯ 1. Alpha\n  2. Beta\n"
         tmux.send_answer_keys.return_value = True
         b = object.__new__(Bridge)
         b.store, b.config, b._screens = store, config, {}

@@ -2474,9 +2474,10 @@ class Bridge:
     ) -> bool:
         """Turn a page's `{"chat_answer": {"id": ..., "answers": [...]}}` into pane keys when safe.
 
-        Sends keys only if (a) the tool id is still pending in the transcript at this moment and
-        (b) the pane's current screen shows the first option's label. Otherwise sends nothing and
-        replies `{"chat_answer": {"id": ..., "refused": "<why>"}}`.
+        Sends keys only if (a) the tool id is still pending in the transcript at this moment,
+        (b) the pane's current screen shows the first option's label with the CLI's selection
+        marker on that line, and (c) for multi-select questions, no checkbox is ticked yet on the
+        dialog. Otherwise sends nothing and replies `{"chat_answer": {"id": ..., "refused": "<why>"}}`.
         """
         if not isinstance(payload, dict):
             return False
@@ -2504,6 +2505,23 @@ class Bridge:
         first_label = first_opts[0].get("label") if isinstance(first_opts, list) and first_opts and isinstance(first_opts[0], dict) else ""
         if not isinstance(screen, str) or not first_label or first_label not in screen:
             return refuse("question dialog is not on screen")
+        spec = adapter.ask_key_spec or {}
+        markers = tuple(spec.get("selection_markers") or ())
+        ticked_markers = tuple(spec.get("ticked_markers") or ())
+        stripped_lines = [ln.lstrip() for ln in screen.splitlines()]
+        candidate_idxs = [i for i, s in enumerate(stripped_lines) if first_label in s]
+        if not candidate_idxs:
+            return refuse("question dialog is not on screen")
+        opt1_idxs = [
+            i for i in candidate_idxs
+            if (markers and stripped_lines[i].startswith(markers)) or re.match(r"^1\.\s", stripped_lines[i])
+        ]
+        first_idx = opt1_idxs[-1] if opt1_idxs else candidate_idxs[-1]
+        if markers and not stripped_lines[first_idx].startswith(markers):
+            return refuse("the dialog was moved: answer in the terminal")
+        if ask[0].get("multi") and ticked_markers:
+            if any(tm in ln for ln in stripped_lines[first_idx:] for tm in ticked_markers):
+                return refuse("the dialog was moved: answer in the terminal")
         self.mg.tmux.leave_copy_mode(session)
         if not self.mg.tmux.send_answer_keys(session, keys):
             return refuse("failed to send keys to pane")

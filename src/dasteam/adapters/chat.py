@@ -592,15 +592,21 @@ def _build_ask_keys(spec: Mapping[str, Any], ask: Any, answers: Any) -> list[str
 # - Claude Code v2.1.358 (`AskUserQuestion`)
 # - agy v1.5.18 (`ask_question`)
 # Codex: 0 calls in 3 real rollout files; left out (returns None).
+# `selection_markers` and `ticked_markers` guard `Bridge._handle_chat_answer`: keys count Down from
+# option 1, so answering is refused when the cursor moved or a multi-select box is already ticked.
 _CLAUDE_ASK_KEYS: dict[str, Any] = {
     "free_text_enter_before": False,
     "multi_has_submit_row": True,
     "multi_q_confirm_enter": True,
+    "selection_markers": ("❯", ">", "›"),
+    "ticked_markers": ("[x]", "[X]", "[✓]", "[✔]"),
 }
 _AGY_ASK_KEYS: dict[str, Any] = {
     "free_text_enter_before": True,
     "multi_has_submit_row": False,
     "multi_q_confirm_enter": False,
+    "selection_markers": ("❯", ">", "›"),
+    "ticked_markers": ("[x]", "[X]", "[✓]", "[✔]"),
 }
 
 
