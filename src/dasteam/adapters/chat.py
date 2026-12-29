@@ -45,6 +45,15 @@ TOOL_INPUT_MAX = 8192
 TOOL_RESULT_MAX = 16384
 COMPACTION_DETAIL_MAX = 65536
 SUMMARY_MAX = 120
+# Bounds on interactive user-question cards (`ask` field of waiting tool_call events).
+ASK_MAX_QUESTIONS = 4
+ASK_MAX_OPTIONS = 8
+ASK_HEADER_MAX = 80
+ASK_LABEL_MAX = 120
+ASK_QUESTION_MAX = 512
+ASK_DESC_MAX = 512
+ASK_FREE_TEXT_MAX = 1024
+_TMUX_KEY_NAMES = frozenset({"Down", "Up", "Enter", "Space"})
 _COMPACTION_RESTORE_MARKER = "Your context was compacted; this is your state from the store."
 
 _SESSION_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -410,6 +419,218 @@ def _truncate(text: str, limit: int) -> str:
     return text
 
 
+def _clean_ask_text(value: Any, max_len: int) -> str:
+    """Sanitize a question-card string: strip ANSI, collapse whitespace, drop control chars, cap length."""
+    if not isinstance(value, str):
+        return ""
+    s = strip_ansi(value)
+    s = "".join(ch if ch == " " or ch == "\t" or (ord(ch) >= 32 and ord(ch) != 127) else " " for ch in s)
+    return _one_line(s, max_len=max_len)
+
+
+def _parse_ask(inp: Any, *, cli: str) -> list[dict[str, Any]]:
+    """Extract the common `ask` question list from a CLI's question tool input.
+
+    Shape: list of `{header, question, multi, options: [{label, description}]}`,
+    at most `ASK_MAX_QUESTIONS` questions and `ASK_MAX_OPTIONS` options each;
+    every string is sanitized and capped, and everything else is dropped.
+    """
+    if not isinstance(inp, Mapping):
+        return []
+    raw_questions = inp.get("questions")
+    if not isinstance(raw_questions, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for raw_q in raw_questions:
+        if len(out) >= ASK_MAX_QUESTIONS:
+            break
+        if not isinstance(raw_q, Mapping):
+            continue
+        question = _clean_ask_text(raw_q.get("question"), ASK_QUESTION_MAX)
+        if not question:
+            continue
+        if cli == "claude":
+            header = _clean_ask_text(raw_q.get("header"), ASK_HEADER_MAX)
+            multi = bool(raw_q.get("multiSelect", False))
+        elif cli == "agy":
+            header = ""
+            multi = bool(raw_q.get("is_multi_select", False))
+        else:
+            continue
+        raw_opts = raw_q.get("options")
+        options: list[dict[str, str]] = []
+        if isinstance(raw_opts, list):
+            for raw_opt in raw_opts:
+                if len(options) >= ASK_MAX_OPTIONS:
+                    break
+                if cli == "claude" and isinstance(raw_opt, Mapping):
+                    label = _clean_ask_text(raw_opt.get("label"), ASK_LABEL_MAX)
+                    desc = _clean_ask_text(raw_opt.get("description"), ASK_DESC_MAX)
+                elif cli == "agy" and isinstance(raw_opt, str):
+                    label = _clean_ask_text(raw_opt, ASK_LABEL_MAX)
+                    desc = ""
+                else:
+                    continue
+                if label:
+                    options.append({"label": label, "description": desc})
+        if not options:
+            continue
+        out.append({
+            "header": header,
+            "question": question,
+            "multi": multi,
+            "options": options,
+        })
+    return out
+
+
+def _no_answer_keys(_ask: Any, _answers: Any) -> list[str] | None:
+    """Default adapter handler: no verified key table for this CLI."""
+    return None
+
+
+def _is_valid_index(value: Any, count: int) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < count
+
+
+def _clean_free_answer(value: Any) -> str | None:
+    """Validate a free-text answer before sending it as literal tmux keys."""
+    if not isinstance(value, str):
+        return None
+    if not value.strip() or len(value) > ASK_FREE_TEXT_MAX:
+        return None
+    # Reject control chars (including CR/LF/NUL/ESC) and exact tmux key names to avoid ambiguity.
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        return None
+    text = value.strip()
+    if text in _TMUX_KEY_NAMES:
+        return None
+    return text
+
+
+def _ask_shape_supported(ask: Any, *, key_spec: Mapping[str, Any] | None) -> bool:
+    """True when `ask` matches a shape whose key sequence is verified for the CLI."""
+    if key_spec is None or not isinstance(ask, list) or not (1 <= len(ask) <= ASK_MAX_QUESTIONS):
+        return False
+    for q in ask:
+        if not isinstance(q, Mapping):
+            return False
+        opts = q.get("options")
+        if not isinstance(opts, list) or not (1 <= len(opts) <= ASK_MAX_OPTIONS):
+            return False
+    if len(ask) == 1:
+        return True
+    # Multi-question: only all-single-select was probed.
+    return all(not bool(q.get("multi")) for q in ask)
+
+
+def _build_ask_keys(spec: Mapping[str, Any], ask: Any, answers: Any) -> list[str] | None:
+    """Convert structured `answers` into a verified tmux key sequence using CLI key-table `spec`.
+
+    Returns `None` for any unprobed, unsupported, or invalid shape/input.
+    """
+    if not _ask_shape_supported(ask, key_spec=spec):
+        return None
+    if not isinstance(answers, list) or len(answers) != len(ask):
+        return None
+
+    # Single question
+    if len(ask) == 1:
+        q = ask[0]
+        n = len(q["options"])
+        ans = answers[0]
+        if q.get("multi"):
+            # Probed shape: non-empty list of unique 0-based option indices (no free text).
+            if not isinstance(ans, list) or not ans:
+                return None
+            if not all(_is_valid_index(i, n) for i in ans):
+                return None
+            indices = sorted(set(ans))
+            if len(indices) != len(ans):
+                return None
+            keys: list[str] = []
+            cur = 0
+            for idx in indices:
+                keys.extend(["Down"] * (idx - cur))
+                keys.append("Space")
+                cur = idx
+            if spec["multi_has_submit_row"]:
+                keys.extend(["Down"] * (n + 1 - cur))
+            keys.append("Enter")
+            return keys
+        # Single-select: either int index `k` or single-element list `[k]`.
+        if isinstance(ans, str):
+            text = _clean_free_answer(ans)
+            if text is None:
+                return None
+            keys = ["Down"] * n
+            if spec["free_text_enter_before"]:
+                keys.append("Enter")
+            keys.append(text)
+            keys.append("Enter")
+            return keys
+        idx_val: Any = ans[0] if isinstance(ans, list) and len(ans) == 1 else ans
+        if not _is_valid_index(idx_val, n):
+            return None
+        return ["Down"] * idx_val + ["Enter"]
+
+    # Multi-question (all single-select, option index per question).
+    keys = []
+    for q, ans in zip(ask, answers):
+        n = len(q["options"])
+        idx_val = ans[0] if isinstance(ans, list) and len(ans) == 1 else ans
+        if not _is_valid_index(idx_val, n):
+            return None
+        keys.extend(["Down"] * idx_val)
+        keys.append("Enter")
+    if spec["multi_q_confirm_enter"]:
+        keys.append("Enter")
+    return keys
+
+
+# Verified in private tmux server probe (`probe-11458.md`, 2026-12-29):
+# - Claude Code v2.1.358 (`AskUserQuestion`)
+# - agy v1.5.18 (`ask_question`)
+# Codex: 0 calls in 3 real rollout files; left out (returns None).
+_CLAUDE_ASK_KEYS: dict[str, Any] = {
+    "free_text_enter_before": False,
+    "multi_has_submit_row": True,
+    "multi_q_confirm_enter": True,
+}
+_AGY_ASK_KEYS: dict[str, Any] = {
+    "free_text_enter_before": True,
+    "multi_has_submit_row": False,
+    "multi_q_confirm_enter": False,
+}
+
+
+def claude_answer_keys(ask: Any, answers: Any) -> list[str] | None:
+    """Verified tmux key sequence for Claude Code v2.1.358 `AskUserQuestion`, or None."""
+    return _build_ask_keys(_CLAUDE_ASK_KEYS, ask, answers)
+
+
+def agy_answer_keys(ask: Any, answers: Any) -> list[str] | None:
+    """Verified tmux key sequence for agy v1.5.18 `ask_question`, or None."""
+    return _build_ask_keys(_AGY_ASK_KEYS, ask, answers)
+
+
+def _format_claude_tool_use_result(rec: Mapping[str, Any]) -> str:
+    """Recover answer text from top-level `toolUseResult.answers` when `tool_result.content` is empty."""
+    tur = rec.get("toolUseResult")
+    if not isinstance(tur, Mapping):
+        return ""
+    answers = tur.get("answers")
+    if not isinstance(answers, Mapping) or not answers:
+        return ""
+    parts: list[str] = []
+    for k, v in answers.items():
+        ks = _clean_ask_text(str(k), ASK_QUESTION_MAX)
+        vs = _clean_ask_text(str(v), ASK_FREE_TEXT_MAX)
+        if ks or vs:
+            parts.append(f'"{ks}"="{vs}"')
+    return ", ".join(parts)
+
+
 def _extract_text_content(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -510,6 +731,12 @@ class ChatAdapter:
     input: Mapping[str, Any]
     make_meter: Callable[[], ContextMeter]
     make_usage: Callable[[str | None, str | None], UsageReader]
+    answer_keys: Callable[[Any, Any], list[str] | None] = _no_answer_keys
+    ask_key_spec: Mapping[str, Any] | None = None
+
+    def supports_ask(self, ask: Any) -> bool:
+        """True when `ask` has a verified key sequence for this CLI."""
+        return _ask_shape_supported(ask, key_spec=self.ask_key_spec)
 
 
 def _count(value: Any) -> int | None:
@@ -734,6 +961,10 @@ def claude_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
                     if not tuid:
                         continue
                     body = _truncate(_extract_text_content(block.get("content")), TOOL_RESULT_MAX)
+                    if not body:
+                        recovered = _format_claude_tool_use_result(rec)
+                        if recovered:
+                            body = _truncate(recovered, TOOL_RESULT_MAX)
                     failed = bool(block.get("is_error"))
                     events.append({
                         "kind": "tool_result",
@@ -761,7 +992,7 @@ def claude_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
                     tid = str(block.get("id") or "")
                     name = str(block.get("name") or "tool")
                     inp = block.get("input")
-                    events.append({
+                    ev: dict[str, Any] = {
                         "kind": "tool_call",
                         "id": tid,
                         "name": name,
@@ -769,7 +1000,12 @@ def claude_parse_record(rec: dict[str, Any]) -> list[dict[str, Any]]:
                         "input": _format_tool_input(inp),
                         "ts": ts,
                         "waiting": name == "AskUserQuestion",
-                    })
+                    }
+                    if name == "AskUserQuestion":
+                        ask = _parse_ask(inp, cli="claude")
+                        if ask:
+                            ev["ask"] = ask
+                    events.append(ev)
     return events
 
 
@@ -879,6 +1115,8 @@ CLAUDE_CHAT_ADAPTER = ChatAdapter(
     },
     make_meter=ClaudeContextMeter,
     make_usage=ClaudeUsageReader,
+    answer_keys=claude_answer_keys,
+    ask_key_spec=_CLAUDE_ASK_KEYS,
 )
 
 
@@ -1362,7 +1600,7 @@ class AgyChatParser:
                 args = {str(k): _agy_arg(v) for k, v in raw.items()} if isinstance(raw, dict) else raw
                 # The argument names differ by tool: the first text argument says what the call is about.
                 texts = [v for v in args.values() if isinstance(v, str) and v.strip()] if isinstance(args, dict) else []
-                events.append({
+                ev = {
                     "kind": "tool_call",
                     "id": f"agy-{step}-{i}",
                     "name": name,
@@ -1370,7 +1608,12 @@ class AgyChatParser:
                     "input": _truncate(texts[0], TOOL_INPUT_MAX) if len(texts) == 1 == len(args or ()) else _format_tool_input(args),
                     "ts": ts,
                     "waiting": name == "ask_question",
-                })
+                }
+                if name == "ask_question":
+                    ask = _parse_ask(args, cli="agy")
+                    if ask:
+                        ev["ask"] = ask
+                events.append(ev)
         elif not calls:
             # A reply that calls no tool is the last step of its turn: the transcript has no other mark.
             events.append({"kind": "turn", "state": "end", "ts": ts})
@@ -1444,6 +1687,8 @@ AGY_CHAT_ADAPTER = ChatAdapter(
     },
     make_meter=AgyContextMeter,
     make_usage=AgyUsageReader,
+    answer_keys=agy_answer_keys,
+    ask_key_spec=_AGY_ASK_KEYS,
 )
 
 CHAT_ADAPTERS: dict[str, ChatAdapter] = {
@@ -1470,8 +1715,10 @@ __all__ = [
     "ChatParser",
     "ContextMeter",
     "agy_find_transcript",
+    "agy_answer_keys",
     "agy_read_full_checkpoint",
     "agy_transcript_root",
+    "claude_answer_keys",
     "claude_find_transcript",
     "claude_parse_record",
     "claude_transcript_root",

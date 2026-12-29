@@ -1458,6 +1458,34 @@ body.file-view main section.fcard > .hgrip { display: none !important; }
 .tchat button.tchat-wait-open { flex: none; border: 1px solid var(--tchat-edge); background: var(--panel); color: var(--text); border-radius: 6px;
   font: inherit; font-size: 12px; font-weight: 600; padding: 2px 10px; min-height: 24px; cursor: pointer; }
 .tchat button.tchat-wait-open:hover { border-color: var(--accent); }
+/* Interactive user-question card rendered inline in the chat transcript. */
+.tchat-ask { display: flex; flex-direction: column; gap: 8px; margin: 6px 0; padding: 10px 12px; border: 1px solid var(--yellow);
+  border-left-width: 4px; border-radius: 8px; background: color-mix(in srgb, var(--yellow) 10%, var(--panel)); }
+.tchat-ask.is-inert { border-color: var(--line); border-left-width: 3px; background: var(--tchat-well); }
+.tchat-ask-q { display: flex; flex-direction: column; gap: 5px; }
+.tchat-ask-head { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.tchat-ask-text { font-size: 13px; font-weight: 600; color: var(--text); }
+.tchat-ask-opts { display: flex; flex-direction: column; gap: 4px; }
+.tchat-ask button.tchat-ask-opt { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; text-align: left;
+  border: 1px solid var(--tchat-edge); background: var(--panel); color: var(--text); border-radius: 6px;
+  padding: 6px 10px; font: inherit; font-size: 12.5px; cursor: pointer; }
+.tchat-ask button.tchat-ask-opt:hover { border-color: var(--accent); }
+.tchat-ask button.tchat-ask-opt.is-picked { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, var(--panel)); }
+.tchat-ask label.tchat-ask-check { display: flex; align-items: flex-start; gap: 8px; padding: 5px 8px; border: 1px solid var(--tchat-edge);
+  border-radius: 6px; background: var(--panel); font-size: 12.5px; cursor: pointer; }
+.tchat-ask-opt-label { font-weight: 600; color: var(--text); }
+.tchat-ask-opt-desc { font-size: 11.5px; color: var(--muted); }
+.tchat-ask-opt-ro { display: flex; flex-direction: column; gap: 1px; padding: 4px 8px; border: 1px solid var(--line);
+  border-radius: 6px; font-size: 12px; color: var(--muted); }
+.tchat-ask-actions { display: flex; align-items: center; gap: 6px; }
+.tchat-ask-free { flex: 1 1 auto; min-width: 0; border: 1px solid var(--tchat-edge); background: var(--panel); color: var(--text);
+  border-radius: 6px; padding: 5px 8px; font: inherit; font-size: 12.5px; }
+.tchat-ask button.tchat-ask-submit { flex: none; border: 1px solid var(--accent); background: var(--accent); color: var(--bg);
+  border-radius: 6px; padding: 5px 12px; font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
+.tchat-ask button.tchat-ask-submit:disabled { opacity: 0.5; cursor: default; }
+.tchat-ask-note { font-size: 11.5px; color: var(--muted); }
+.tchat-ask-refused { font-size: 12px; font-weight: 600; color: var(--red); }
+.tchat-ask-answer { font-size: 12.5px; color: var(--text); white-space: pre-wrap; word-break: break-word; }
 /* A card that may open in its chat view shows no terminal until the bridge has said which (termHold). */
 .tterm.hold { opacity: 0; }
 .tbtns { margin-left: auto; display: flex; gap: 6px; align-items: center; }
@@ -9185,6 +9213,7 @@ function termChatCtxGo(c) {
 function termChatRenderAll(c) {
   if (!c.chatFlow) return;
   c.chatCalls = Object.create(null);
+  c.chatAskNodes = Object.create(null);
   c.chatGroups = [];
   c.chatToolGroup = null;
   c.chatLastCommand = null;
@@ -9232,6 +9261,13 @@ function termChatAppendNode(c, ev, idx) {
     if (termChatCarriesMail(c, ev)) return null;
     c.chatLastCommand = null;
     c.chatLastCompaction = null;
+    if (ev.waiting && Array.isArray(ev.ask) && ev.ask.length) {
+      c.chatToolGroup = null;
+      if (!c.chatAskNodes) c.chatAskNodes = Object.create(null);
+      const node = termChatAskNode(c, ev);
+      if (ev.id) c.chatAskNodes[ev.id] = { ev, node };
+      return node;
+    }
     if (!c.chatCalls) c.chatCalls = Object.create(null);
     if (!c.chatGroups) c.chatGroups = [];
     let group = c.chatToolGroup;
@@ -9252,6 +9288,12 @@ function termChatAppendNode(c, ev, idx) {
     if (!id) return null;
     if (!c.chatResults) c.chatResults = Object.create(null);
     c.chatResults[id] = ev;
+    const askEntry = c.chatAskNodes && c.chatAskNodes[id];
+    if (askEntry) {
+      if (c.chatAskRefused) delete c.chatAskRefused[id];
+      if (c.chatAskDraft) delete c.chatAskDraft[id];
+      termChatAskFill(c, askEntry.ev, askEntry.node);
+    }
     const entry = c.chatCalls && c.chatCalls[id];
     if (entry) {
       // The call turned out to carry a mail that has its own row: the next render leaves it out.
@@ -9475,10 +9517,150 @@ function termChatDismiss(c, q) {
   if (i >= 0) c.chatQueued.splice(i, 1);
   termChatQueueChanged(c);
 }
+function termChatAskSend(c, id, answers) {
+  if (!id || !Array.isArray(answers)) return false;
+  if (!c.ws || c.ws.readyState !== 1) return false;
+  c.ws.send(JSON.stringify({ chat_answer: { id, answers } }));
+  return true;
+}
+function termChatAskRefusedApply(c, msg) {
+  if (!msg || typeof msg !== "object" || typeof msg.id !== "string" || typeof msg.refused !== "string") return;
+  if (!c.chatAskRefused) c.chatAskRefused = Object.create(null);
+  c.chatAskRefused[msg.id] = msg.refused;
+  const entry = c.chatAskNodes && c.chatAskNodes[msg.id];
+  if (entry) termChatAskFill(c, entry.ev, entry.node);
+}
+function termChatAskNode(c, ev) {
+  const node = el("div", { class: "tchat-ask", role: "group", "aria-label": "Question" });
+  termChatAskFill(c, ev, node);
+  return node;
+}
+function termChatAskFill(c, ev, node) {
+  const ask = Array.isArray(ev.ask) ? ev.ask : [];
+  const id = ev.id || "";
+  const res = id && c.chatResults ? c.chatResults[id] : null;
+  const refused = id && c.chatAskRefused ? c.chatAskRefused[id] : "";
+  const interactive = !res && ev.ask_ok === true;
+  const kids = [];
+  if (res) {
+    node.className = "tchat-ask is-inert";
+    node.setAttribute("data-state", "answered");
+    for (const q of ask) {
+      const qKids = [];
+      if (q.header) qKids.push(el("div", { class: "tchat-ask-head", text: String(q.header) }));
+      qKids.push(el("div", { class: "tchat-ask-text", text: String(q.question || "") }));
+      kids.push(el("div", { class: "tchat-ask-q" }, ...qKids));
+    }
+    const ansText = String(res.content || "").trim();
+    kids.push(el("div", { class: "tchat-ask-answer", text: ansText || (res.is_error ? "Cancelled" : "Answered") }));
+    node.replaceChildren(...kids);
+    return;
+  }
+  node.className = "tchat-ask";
+  node.setAttribute("data-state", interactive ? "pending" : "readonly");
+  if (!interactive) {
+    for (const q of ask) {
+      const qKids = [];
+      if (q.header) qKids.push(el("div", { class: "tchat-ask-head", text: String(q.header) }));
+      qKids.push(el("div", { class: "tchat-ask-text", text: String(q.question || "") }));
+      const opts = Array.isArray(q.options) ? q.options : [];
+      if (opts.length) {
+        const optKids = opts.map(o => el("div", { class: "tchat-ask-opt-ro" },
+          el("span", { class: "tchat-ask-opt-label", text: String(o.label || "") }),
+          o.description ? el("span", { class: "tchat-ask-opt-desc", text: String(o.description) }) : null));
+        qKids.push(el("div", { class: "tchat-ask-opts" }, ...optKids));
+      }
+      kids.push(el("div", { class: "tchat-ask-q" }, ...qKids));
+    }
+    kids.push(el("div", { class: "tchat-ask-note", text: "Answer this question in the terminal." }));
+  } else if (ask.length === 1) {
+    const q = ask[0];
+    const opts = Array.isArray(q.options) ? q.options : [];
+    const qKids = [];
+    if (q.header) qKids.push(el("div", { class: "tchat-ask-head", text: String(q.header) }));
+    qKids.push(el("div", { class: "tchat-ask-text", text: String(q.question || "") }));
+    if (q.multi) {
+      if (!c.chatAskDraft) c.chatAskDraft = Object.create(null);
+      const picked = c.chatAskDraft[id] instanceof Set ? c.chatAskDraft[id] : new Set();
+      c.chatAskDraft[id] = picked;
+      const submit = el("button", { type: "button", class: "tchat-ask-submit", text: "Submit", disabled: picked.size === 0,
+        onclick: () => {
+          const indices = Array.from(picked).sort((a, b) => a - b);
+          if (indices.length) termChatAskSend(c, id, [indices]);
+        } });
+      const optKids = opts.map((o, i) => {
+        const cb = el("input", { type: "checkbox", checked: picked.has(i),
+          onchange: () => {
+            if (cb.checked) picked.add(i); else picked.delete(i);
+            submit.disabled = picked.size === 0;
+          } });
+        return el("label", { class: "tchat-ask-check" }, cb,
+          el("span", {}, el("span", { class: "tchat-ask-opt-label", text: String(o.label || "") }),
+            o.description ? el("span", { class: "tchat-ask-opt-desc", text: " — " + String(o.description) }) : null));
+      });
+      qKids.push(el("div", { class: "tchat-ask-opts" }, ...optKids));
+      qKids.push(el("div", { class: "tchat-ask-actions" }, submit));
+    } else {
+      const optKids = opts.map((o, i) => el("button", { type: "button", class: "tchat-ask-opt",
+        onclick: () => termChatAskSend(c, id, [i]) },
+        el("span", { class: "tchat-ask-opt-label", text: String(o.label || "") }),
+        o.description ? el("span", { class: "tchat-ask-opt-desc", text: String(o.description) }) : null));
+      qKids.push(el("div", { class: "tchat-ask-opts" }, ...optKids));
+      const free = el("input", { type: "text", class: "tchat-ask-free", placeholder: "Or type an answer…" });
+      const submitFree = el("button", { type: "button", class: "tchat-ask-submit", text: "Send",
+        onclick: () => {
+          const val = String(free.value || "").trim();
+          if (val) termChatAskSend(c, id, [val]);
+        } });
+      free.onkeydown = ev => {
+        if (ev.key === "Enter" && !ev.isComposing) {
+          ev.preventDefault();
+          const val = String(free.value || "").trim();
+          if (val) termChatAskSend(c, id, [val]);
+        }
+      };
+      qKids.push(el("div", { class: "tchat-ask-actions" }, free, submitFree));
+    }
+    kids.push(el("div", { class: "tchat-ask-q" }, ...qKids));
+  } else {
+    if (!c.chatAskDraft) c.chatAskDraft = Object.create(null);
+    const picked = Array.isArray(c.chatAskDraft[id]) && c.chatAskDraft[id].length === ask.length
+      ? c.chatAskDraft[id] : new Array(ask.length).fill(null);
+    c.chatAskDraft[id] = picked;
+    const submit = el("button", { type: "button", class: "tchat-ask-submit", text: "Submit",
+      disabled: picked.some(v => typeof v !== "number"),
+      onclick: () => {
+        if (picked.every(v => typeof v === "number")) termChatAskSend(c, id, picked.slice());
+      } });
+    ask.forEach((q, qi) => {
+      const opts = Array.isArray(q.options) ? q.options : [];
+      const qKids = [];
+      if (q.header) qKids.push(el("div", { class: "tchat-ask-head", text: String(q.header) }));
+      qKids.push(el("div", { class: "tchat-ask-text", text: String(q.question || "") }));
+      const optBtns = opts.map((o, oi) => el("button", { type: "button",
+        class: "tchat-ask-opt" + (picked[qi] === oi ? " is-picked" : ""),
+        onclick: () => {
+          picked[qi] = oi;
+          optBtns.forEach((b, bi) => { b.className = "tchat-ask-opt" + (bi === oi ? " is-picked" : ""); });
+          submit.disabled = picked.some(v => typeof v !== "number");
+        } },
+        el("span", { class: "tchat-ask-opt-label", text: String(o.label || "") }),
+        o.description ? el("span", { class: "tchat-ask-opt-desc", text: String(o.description) }) : null));
+      qKids.push(el("div", { class: "tchat-ask-opts" }, ...optBtns));
+      kids.push(el("div", { class: "tchat-ask-q" }, ...qKids));
+    });
+    kids.push(el("div", { class: "tchat-ask-actions" }, submit));
+  }
+  if (refused) kids.push(el("div", { class: "tchat-ask-refused", role: "alert", text: "Refused: " + refused }));
+  node.replaceChildren(...kids);
+}
 function termChatReset(c) {
   c.chatEvents = [];
   c.chatResults = Object.create(null);
   c.chatCalls = Object.create(null);
+  c.chatAskNodes = Object.create(null);
+  c.chatAskRefused = Object.create(null);
+  c.chatAskDraft = Object.create(null);
   c.chatGroups = [];
   c.chatToolGroup = null;
   c.chatLastCommand = null;
@@ -9799,9 +9981,14 @@ function termChatApply(c, msg) {
   if (typeof msg.waiting === "boolean") {
     const wasWaiting = Boolean(c.chatWaiting);
     c.chatWaiting = msg.waiting;
-    termChatWaitShow(c, msg.waiting);
-    if (msg.waiting && !wasWaiting) termNote(c, CHAT_WAIT_TEXT, true);
-    else if (!msg.waiting && wasWaiting && c.note && c.note.textContent === CHAT_WAIT_TEXT) termNote(c, "");
+    c.chatWaitReason = msg.wait_reason || null;
+    const hasInteractiveAsk = msg.waiting && msg.wait_reason === "question" && Object.keys(c.chatAskNodes || {}).some(
+      id => !(c.chatResults && c.chatResults[id]) && c.chatAskNodes[id].ev.ask_ok === true,
+    );
+    const showBar = msg.waiting && !hasInteractiveAsk;
+    termChatWaitShow(c, showBar);
+    if (showBar && !wasWaiting) termNote(c, CHAT_WAIT_TEXT, true);
+    else if (!showBar && c.note && c.note.textContent === CHAT_WAIT_TEXT) termNote(c, "");
     if (typeof termDot === "function") termDot(c);
     termChatUpdateWork(c);
   }
@@ -10532,6 +10719,10 @@ function termChatClear(c) {
   if (c.row && typeof termHeaderLine === "function") termHeaderLine(c, c.row);
   if (compactPop.card === c) compactClose(false);
   c.chatWaiting = false;
+  c.chatWaitReason = null;
+  c.chatAskNodes = Object.create(null);
+  c.chatAskRefused = Object.create(null);
+  c.chatAskDraft = Object.create(null);
   if (c.mic) c.mic.hidden = false;
   if (c.speech && c.speech.box) speechStop(c);
   if (c.viewSwitch) c.viewSwitch.hidden = true;
@@ -10965,6 +11156,9 @@ function termConnect(c) {
           }
           if (ctl && ctl.chat && typeof ctl.chat === "object" && typeof termChatApply === "function") {
             termChatApply(c, ctl.chat);
+          }
+          if (ctl && ctl.chat_answer && typeof ctl.chat_answer === "object" && typeof termChatAskRefusedApply === "function") {
+            termChatAskRefusedApply(c, ctl.chat_answer);
           }
         } catch (_err) {}
       }

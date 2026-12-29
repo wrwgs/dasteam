@@ -325,6 +325,24 @@ class Tmux:
         self.run("send-keys", "-t", f"={name}:", "-X", "cancel", check=False)
         return True
 
+    def send_answer_keys(self, name: str, keys: list[str]) -> bool:
+        """Send a question-card key sequence to session `name`'s pane.
+
+        Special tmux key names (`Down`, `Up`, `Enter`, `Space`) are sent as keys;
+        every other string is sent literally (`-l --`) so free text is never parsed as flags or keys.
+        Returns True when every step succeeded.
+        """
+        special = {"Down", "Up", "Enter", "Space"}
+        target = f"={name}:"
+        for key in keys:
+            if key in special:
+                p = self.run("send-keys", "-t", target, key, check=False)
+            else:
+                p = self.run("send-keys", "-t", target, "-l", "--", key, check=False)
+            if p.returncode != 0:
+                return False
+        return True
+
     def scroll(self, name: str, lines: int) -> bool:
         """Scroll session `name`'s pane by `lines` (negative = up into history, positive = down
         toward live output) using `copy-mode -e` so scrolling back to the bottom exits copy mode.
