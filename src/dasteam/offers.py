@@ -143,6 +143,17 @@ def find_offer_key(offers: Mapping[str, int], model: str | None) -> str | None:
     return max(matches, key=len)
 
 
+# A sub-agent that ended without leaving stays `active` in the store; without a sign of life for this long
+# it no longer counts against its parent's allowance.
+LIVE_SUBAGENT_S = 3600.0
+
+
+def running_models(rows: Iterable[Mapping[str, Any]], now: float) -> list[str | None]:
+    """The models of those of `rows` (`subagent_sessions`) heard from within LIVE_SUBAGENT_S."""
+    return [r.get("model") for r in rows
+            if r.get("heartbeat_at") is None or now - float(r["heartbeat_at"]) <= LIVE_SUBAGENT_S]
+
+
 def count_running_by_offer(offers: Mapping[str, int], running_models: Iterable[str | None]) -> dict[str, int]:
     """Count running sub-agents matched to each offer key."""
     used: dict[str, int] = {}

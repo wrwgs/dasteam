@@ -21,7 +21,7 @@ from ..levels import (
     normalize_free,
     session_level,
 )
-from ..offers import computed_free_from_offers, load_offers, offers_by
+from ..offers import LIVE_SUBAGENT_S, computed_free_from_offers, load_offers, offers_by
 from ..util import (
     host_name,
     CAPACITY_EXEMPT_ROLES,
@@ -1205,7 +1205,7 @@ class SessionsMixin:
         parent_key, _ = validate_agent(parent)
         with self._tx(write=False) as conn:
             rows = conn.execute(
-                "SELECT session_id, agent_disp AS agent, cli, model, effort, joined_at, parent_session FROM sessions "
+                "SELECT session_id, agent_disp AS agent, cli, model, effort, joined_at, parent_session, heartbeat_at FROM sessions "
                 "WHERE parent_agent = ? AND state = 'active'",
                 (parent_key,),
             ).fetchall()
@@ -1616,7 +1616,8 @@ class SessionsMixin:
             sub_models_by_parent: dict[str, list[str | None]] = {}
             if offers_by_agent:
                 for r in conn.execute(
-                    "SELECT parent_agent, model FROM sessions WHERE parent_agent IS NOT NULL AND state = 'active'"
+                    "SELECT parent_agent, model FROM sessions WHERE parent_agent IS NOT NULL AND state = 'active' "
+                    "AND heartbeat_at >= ?", (ts - LIVE_SUBAGENT_S,)
                 ).fetchall():
                     sub_models_by_parent.setdefault(str(r["parent_agent"]).lower(), []).append(r["model"])
 

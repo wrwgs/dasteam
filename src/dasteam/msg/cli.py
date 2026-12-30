@@ -43,7 +43,7 @@ from ..store.questions import normalize_owner_text, validate_owner_paragraphs
 from ..subagents import unserved
 from .. import identity
 from ..cli_common import StrictParser, run
-from ..offers import allowance_text, count_running_by_offer, has_recorded_offers, parse_offers
+from ..offers import allowance_text, count_running_by_offer, has_recorded_offers, parse_offers, running_models
 from ..util import (
     host_name,
     NotFound,
@@ -1177,7 +1177,7 @@ def cmd_offers(*, args, cmd, config, store, tz) -> int | None:
         done = store.set_managed_member_offers(topic=info["topic"], name=info["name"], offers=offers, by=agent)
         info = {k: done[k] for k in info}
     offers = info["offers"]
-    models = [s.get("model") for s in store.subagent_sessions(parent=parent)]
+    models = running_models(store.subagent_sessions(parent=parent), time.time())
     running = count_running_by_offer(offers or {}, models)
     if args.json:
         _emit_json({**info, "running": running, "running_total": len(models)})
