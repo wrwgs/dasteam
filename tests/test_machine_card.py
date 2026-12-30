@@ -386,7 +386,7 @@ const dot = r => r.all().find(n => (n.className || "").startsWith("mdot"));
 assert.equal(dot(rows[1]).className, "mdot");
 assert.equal(dot(rows[1]).attrs["aria-label"], "online");
 assert.equal(dot(rows[1]).attrs.role, "img");
-assert.deepEqual(cells(rows[1]).slice(2, 5).map(text), ["4/20c", "30G", "412g"], "the queue's cores over its budget, free memory, free disk");
+assert.deepEqual(cells(rows[1]).slice(2, 5).map(text), ["4/20c 25%", "30G", "412g"], "the queue's cores over its budget, the machine's own load, free memory, free disk");
 assert.equal(cells(rows[1])[2].attrs.title, "queue shards: 4.2 of 20.0 cores measured · 5.0 counted · machine load 25%");
 assert.equal(cells(rows[0])[2].attrs.title, "queue shards: 1.0 of 4.0 cores measured · machine load 25%");
 const cpuCell = w => text(cells(machineRow(w))[2]) + "|" + cells(machineRow(w))[2].attrs.title;
@@ -396,7 +396,7 @@ assert.equal(cpuCell({ name: "x", queue: "q", cpu_busy_pct: 40 }), "|", "no queu
 assert.equal(cells(rows[1])[3].attrs.title, "room 18G", "no total on a worker that sent none");
 assert.equal(cells(rows[0])[3].attrs.title, "of 64G", "the dashboard's own total");
 assert.equal(cells(rows[1])[4].attrs.title, "free of 1.8t: the filesystem containing this machine's work");
-assert.deepEqual(cells(rows[0]).slice(2, 5).map(text), ["1/4c", "24G", "100g"], "from disk_summary when no byte counts");
+assert.deepEqual(cells(rows[0]).slice(2, 5).map(text), ["1/4c 25%", "24G", "100g"], "from disk_summary when no byte counts");
 assert.equal(cells(rows[0])[4].attrs.title, "free of 500g: the filesystem containing this machine's work");
 assert.equal(rows.every(r => !/online|offline|CPU|used|running|free/i.test(cells(r).slice(2).map(text).join(" "))), true, "no repeated labels");
 snap.queue.workers.push({ name: "gone", queue: "default", online: false, seen_t: snap.t - 600.0, commit: "fedcba98765", running: 3, mem_used_gib: 9, mem_avail_gib: 7, cpu_busy_pct: 50, disk_free_bytes: 2**30 });

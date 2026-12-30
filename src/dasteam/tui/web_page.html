@@ -348,10 +348,10 @@ table.mtable td.mlast { line-height: 0; font-size: 0; padding-top: 3px; padding-
 .mchart { display: block; height: 16px; line-height: 0; }
 .mchart .wspark { width: 120px; height: 16px; vertical-align: top; }
 @container (max-width: 520px) { .mchart .wspark { width: 72px; } }
-/* A card too narrow for a row's name, figures and chart on one line gives up the chart: at 410 px a
+/* A card too narrow for a row's name, figures and chart on one line gives up the chart: at 440 px a
    name of eight characters begins to be cut. The figures keep their width; the chart is in the
    machine's hover card (workerChipMeasures). The card's own width decides, not the page's. */
-@container (max-width: 410px) { table.mtable :is(th, td):nth-child(6) { display: none; } }
+@container (max-width: 440px) { table.mtable :is(th, td):nth-child(6) { display: none; } }
 table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .mdot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
 .mdot.off { background: var(--red); }
@@ -2980,14 +2980,15 @@ function machineAvailTitle(w) {
 }
 
 // The CPU cell: the queue's share, as `queue workers` prints it: measured cores over the worker's CPU
-// budget ("4/20c", whole cores; "4c" without a budget). The title has one decimal, what the queue counts
-// and the machine's own load.
+// budget ("4/20c", whole cores; "4c" without a budget), then how busy the whole machine is (" 25%"). The
+// title has one decimal and what the queue counts.
 function machineCpuCell(w) {
   if (w.cpu_meas == null) return [null, null];
   const budget = w.cpu_budget > 0 ? w.cpu_budget : null, pct = machineCPU(w);
   const title = "queue shards: " + (budget != null ? `${w.cpu_meas.toFixed(1)} of ${budget.toFixed(1)} cores measured` : `${w.cpu_meas.toFixed(1)} cores measured`)
     + (w.cpu_used != null ? ` · ${w.cpu_used.toFixed(1)} counted` : "") + (pct != null ? ` · machine load ${pct.toFixed(0)}%` : "");
-  return [budget != null ? `${Math.round(w.cpu_meas)}/${Math.round(budget)}c` : `${Math.round(w.cpu_meas)}c`, title];
+  return [(budget != null ? `${Math.round(w.cpu_meas)}/${Math.round(budget)}c` : `${Math.round(w.cpu_meas)}c`)
+          + (pct != null ? ` ${pct.toFixed(0)}%` : ""), title];
 }
 
 // The chart of a row's "Last hour" cell: the cores the queue's shards use, from 0 to the worker's CPU
