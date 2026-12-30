@@ -218,6 +218,7 @@ class TestInstallService(unittest.TestCase):
                 bin_dir=None,
                 editable=True,
                 dry_run=True,
+                force=False,
             )
             self.assertIn("cli-editable", out)
 
