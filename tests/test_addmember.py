@@ -67,7 +67,7 @@ const localStorage = {
 const snap = { token: "page-secret-not-for-storage" };
 let activePopup = "addmember";
 const setPopup = x => { activePopup = x; };
-eval(fn("el") + "\n" + ["addRead", "addSaved", "addWrite", "addCard", "addOffersField", "addOfferRow", "addOfferDrop", "addOffers", "addOffersNote", "offersText", "offersSet", "offerModel", "addPromptNote", "addSync", "submitAdd", "addBrowse", "addForgetBrowse", "termGet", "termPost"].map(fn).join("\n"));
+eval(fn("el") + "\n" + ["addRead", "addSaved", "addWrite", "addCard", "offersEditor", "addOffersField", "addOfferRow", "addOfferDrop", "addOffers", "addOffersNote", "offersText", "offersSet", "offerModel", "addPromptNote", "addSync", "submitAdd", "addBrowse", "addForgetBrowse", "termGet", "termPost"].map(fn).join("\n"));
 const team = (topic, template) => ({ topic, host: "host", clis: ["claude"], proxies: [], proxy_clis: ["claude"], ssh_hosts: ["box"], prompt_template: template });
 const calls = [], posted = [];
 const listings = {

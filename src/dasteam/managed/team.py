@@ -248,6 +248,28 @@ def external_member(member: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in member.items() if key != "start_token"}
 
 
+def record_offers(store: Any, topic: str, name: str, offers: Mapping[str, int] | None, *,
+                  actor: str | None = None) -> dict[str, Any]:
+    """Record the sub-agent `offers` of member `name` of managed team `topic` (of any host) as set by
+    `actor`, else the owner, and mail the change to the member once."""
+    sender = (actor or "").strip() or "owner"
+    updated = store.set_managed_member_offers(topic=topic, name=name, offers=normalize_offers(offers), by=sender)
+    text = format_offers(updated.get("offers")) or "none"
+    msg = store.send_message(
+        topic=topic,
+        sender=sender,
+        to=[updated["name"]],
+        kind="notice",
+        subject=f"Sub-agent allowance updated: {text}",
+        body=(
+            f"Your sub-agent allowance in {topic} is now: {text}.\n"
+            "These numbers replace any in your creation message. Query: `msg offers`."
+        ),
+        priority="normal",
+    )
+    return {**updated, "notified_message_id": msg.get("id")}
+
+
 def dasteam_argv() -> list[str]:
     """How to run this dasteam: the checkout's launcher, else the installed command."""
     launcher = Path(__file__).resolve().parents[3] / "bin" / "dasteam"
@@ -479,27 +501,7 @@ class Managed:
 
     def set_offers(self, name: str, offers: dict[str, int] | None, *, actor: str | None = None) -> dict[str, Any]:
         """Update a managed member's sub-agent `offers` and mail the change to the member once."""
-        team = self.team()
-        member = self.member(name)
-        norm = normalize_offers(offers)
-        sender = (actor or "").strip() or "owner"
-        updated = self.store.set_managed_member_offers(
-            topic=team["topic"], name=member["name"], offers=norm, by=sender
-        )
-        offers_text = format_offers(updated.get("offers")) if updated.get("offers") is not None else "none"
-        msg = self.store.send_message(
-            topic=team["topic"],
-            sender=sender,
-            to=[updated["name"]],
-            kind="notice",
-            subject=f"Sub-agent allowance updated: {offers_text}",
-            body=(
-                f"Your sub-agent allowance in {team['topic']} is now: {offers_text}.\n"
-                "These numbers replace any in your creation message. Query: `msg offers`."
-            ),
-            priority="normal",
-        )
-        return {**updated, "notified_message_id": msg.get("id")}
+        return record_offers(self.store, self.team()["topic"], self.member(name)["name"], offers, actor=actor)
 
     def first_prompt(self, team: dict[str, Any], member: dict[str, Any]) -> str:
         if member.get("prompt"):

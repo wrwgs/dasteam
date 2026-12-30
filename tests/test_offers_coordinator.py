@@ -6,11 +6,15 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import io
+import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -33,6 +37,7 @@ from dasteam.offers import (
     parse_offers,
 )
 from dasteam.store.db import LocalStore, SCHEMA_VERSION
+from dasteam.tui.web import Dashboard, make_handler as make_web_handler
 from dasteam.util import VALID_ROLES, UsageError, normalize_role
 
 
@@ -399,6 +404,42 @@ class TestOffersStoreAndMigration(unittest.TestCase):
         self.assertIn("restarted", self.prompt_of(mg))
         self.store.set_managed_member_offers(topic="team", name="Atlas", offers={})
         self.assertEqual(self.prompt_of(mg).splitlines()[-1], "Sub-agent allowance: no sub-agents (query: `msg offers`).")
+
+    # -- the button on a member's row --
+
+    def test_dashboard_sets_the_allowance_of_a_member_on_another_host(self) -> None:
+        (self.home / "config.toml").write_text('[web]\nas = "Boss"\n', encoding="utf-8")
+        self.store.create_managed_team(host="elsewhere", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(topic="team", name="Atlas", cli="claude", role="developer", cwd=str(self.home))
+        dash = Dashboard(self.store, load_config(home=self.home, allow_unsafe_fs=True))
+        self.addCleanup(dash.close)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_web_handler(dash, {"127.0.0.1"}))
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def post(name: str, body: object, token: str = dash.token) -> tuple[int, dict]:
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+            try:
+                conn.request("POST", f"/term/team/{name}/offers", json.dumps(body),
+                             {"Content-Type": "application/json", "X-Dasteam-Token": token})
+                res = conn.getresponse()
+                return res.status, json.loads(res.read())
+            finally:
+                conn.close()
+
+        code, res = post("Atlas", {"offers": {"astra": 2, "Sol": 4}})
+        self.assertEqual((code, res["offers"], res["offers_by"]), (200, {"astra": 2, "sol": 4}, "Boss"))
+        msgs = self.store.recent_messages(topics=["team"], limit=10)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("astra=2, sol=4", msgs[0]["body"])
+        for body in ({}, {"offers": None}, {"offers": "0"}, {"offers": {"opus": ""}}):
+            self.assertEqual(post("Atlas", body)[0], 400, body)
+        self.assertEqual(post("Atlas", {"offers": {}}, token="wrong")[0], 403)
+        self.assertEqual(post("Nobody", {"offers": {}})[0], 404)
+        self.assertEqual(self.store.member_offers(agent="Atlas")["offers"], {"astra": 2, "sol": 4})
+        self.assertEqual(post("Atlas", {"offers": {}})[0], 200)
+        self.assertEqual(self.store.member_offers(agent="Atlas")["offers"], {})
 
     # -- the Add member request --
 

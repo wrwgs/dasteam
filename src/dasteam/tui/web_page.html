@@ -465,7 +465,7 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .member .mfree { font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 8px; white-space: nowrap; color: color-mix(in srgb, var(--green) 50%, var(--text));
   border: 1px solid color-mix(in srgb, var(--green) 55%, var(--line)); }
 .member .mfree .tbtn-ico { display: inline-block; width: 9px; height: 9px; margin-right: 3px; }
-.tree:has(.topen) span.mopen { width: 26px; }
+.tree:has(.topen) span.mopen { width: 56px; }  /* both buttons and the gap between them */
 .limit.stale { color: var(--muted); opacity: 0.7; }
 .limitmark { margin-left: 3px; font-size: 9px; }
 .limitmark.stale { color: var(--muted); opacity: 0.7; }
@@ -494,6 +494,11 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 :root[data-palette="contrast"] .topen.on { box-shadow: inset 0 -2px 0 var(--accent); }
 .topen:hover, .topen.on:hover { border-color: var(--accent); color: var(--accent); }
 .topen .tbtn-ico { display: block; width: 15px; height: 15px; flex: none; }
+/* The allowance button beside it: quieter, as the terminal's is the row's main one. */
+.mallow { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; margin-right: -4px; box-sizing: border-box;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--muted); cursor: pointer; }
+.mallow:hover { border-color: var(--accent); color: var(--accent); }
+.mallow .tbtn-ico { display: block; width: 14px; height: 14px; flex: none; }
 .tree .member .age { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
 .warm { color: var(--green); } .cold { color: var(--faint); }
 .topic { font-size: 11px; color: var(--muted); }
@@ -952,11 +957,12 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .team { font-size: 13px; padding: 4px 0 6px; }
   .tree .member > .line { min-height: 44px; } .tree .kids .kids .member > .line { min-height: 26px; }
   .member .name { font-size: 16.5px; }
-  .tree .member .age, .member .mfree { font-size: 13px; } .member :is(.mphrase, .mstatus) { font-size: 14px; } .tree:has(.topen) span.mopen { width: 44px; }
+  .tree .member .age, .member .mfree { font-size: 13px; } .member :is(.mphrase, .mstatus) { font-size: 14px; } .tree:has(.topen) span.mopen { width: 84px; }
   .member .fold { min-height: 44px; padding: 5px 12px; font-size: 14px; }
   .state i { width: 10px; height: 10px; }
   .tree .member > .msub .fold { font-size: 14px; }
   .topen { width: 44px; height: 44px; border-radius: 8px; } .topen .tbtn-ico { width: 20px; height: 20px; }
+  .mallow { width: 36px; height: 44px; border-radius: 8px; } .mallow .tbtn-ico { width: 18px; height: 18px; }
   #card .mh-head { font-size: 16.5px; } #card .mh-head .mh-role, #card .mh-cli { font-size: 13.5px; }
   #card .mh-state .state, #card .mh-status { font-size: 15px; } #card .mh-label { font-size: 12px; }
 
@@ -1608,7 +1614,9 @@ body.file-view main section.fcard > .hgrip { display: none !important; }
   border-radius: 6px; padding: 4px 8px; min-width: 0; }
 .tobody button { cursor: pointer; }
 .tobody button:hover { border-color: var(--accent); color: var(--accent); }
-.toact { display: flex; gap: 8px; justify-content: space-between; }
+.toact { display: flex; gap: 8px; }
+.toact > :nth-child(2) { margin-left: auto; }
+.tobody .tnote:empty { display: none; }
 @media (max-width: 760px), (pointer: coarse) { .tobody input, .tobody button { font-size: 16px; min-height: 40px; } }
 /* Shared button feedback: immediate pressed state on every button, busy/disabled spinner while a
    request runs, and visible done/fail state plus a non-blocking toast for effects elsewhere. */
@@ -3953,11 +3961,20 @@ function memberOpen(c) {
   b._open = c.id;
   return b;
 }
+// The button beside it, for the member's sub-agent allowance (memberAllowance); its title says what it is now.
+function memberAllow(c) {
+  if (!c) return null;
+  const say = "Sub-agent allowance: " + (c.offers ? offersText(c.offers) : "not set");
+  const b = el("button", { type: "button", class: "mallow", title: say, "aria-label": `${say}: ${c.name}`,
+    onclick: ev => { ev.stopPropagation(); memberAllowance(c); } }, cardGlyph("subagents"));
+  b._allow = c.id;
+  return b;
+}
 // `more`: an asleep managed member's Start and Remove, on its one line; its free slots are not usable.
 function memberParts(r, needsYou, c, parent, more) {
   const free = parent || more ? "" : memberFreeChip(r);
   return [el("span", { class: "mname" }, memberName(r, parent), memberDot(r, needsYou)), memberPhrase(r, parent), c ? limitMark(c.limits, c.limitsStale) : null,
-    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null, memberSeen(r), parent ? null : memberOpen(c))];
+    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null, memberSeen(r), parent ? null : memberAllow(c), parent ? null : memberOpen(c))];
 }
 // The lines under a member's first.
 function memberUnder(r, fold, oneLine) {
@@ -4053,7 +4070,7 @@ function renderRoster(s) {
       const c = term.cards.get(termId(t.topic, m.name.toLowerCase()));
       if (listed.has(c)) continue;
       const r = { agent: m.name, agent_key: m.name.toLowerCase(), role: m.role, state: memberState(s, m.name, t.topic), cli: m.cli,
-                  model: m.model, topics: [t.topic] };
+                  model: m.model, topics: [t.topic], offers: m.offers, offers_by: m.offers_by, offers_updated_at: m.offers_updated_at };
       rs.push(r); cardOf.set(r, c);
     }
   for (const [r, c] of cardOf) if (c) termHeaderLine(c, r);
@@ -4101,9 +4118,9 @@ function renderRoster(s) {
   };
   const subtree = n => n.kids.length && ui.openKids.has(n.r.agent_key) ? branch(n) : null;
   const branch = p => el("ul", { class: "kids" }, p.kids.map(n => el("li", {}, ...item(n, p.r))));
-  // A rebuild keeps the keyboard focus on the toggle, the row or the row's terminal button that had it.
+  // A rebuild keeps the keyboard focus on the toggle, the row or the row's button that had it.
   const a = document.activeElement, focus = a && a.classList && a.classList.contains("fold") ? a._fold : null;
-  const focusRow = a && a._row != null ? [a._row, false] : a && a._open != null ? [a._open, true] : null;
+  const focusRow = a && a._row != null ? [a._row, null] : a && a._open != null ? [a._open, ".topen"] : a && a._allow != null ? [a._allow, ".mallow"] : null;
   // The kept nodes: made the first time, their children set in place; those no longer shown go.
   const kept = (map, key, make) => { if (!map.has(key)) map.set(key, make()); const x = map.get(key); x.used = true; return x; };
   for (const map of [rosterView.teams, rosterView.items]) for (const x of map.values()) x.used = false;
@@ -4146,7 +4163,7 @@ function renderRoster(s) {
   setChildren(box, [tree]);
   if (focus && toggles.has(focus)) toggles.get(focus).focus();
   if (focusRow && rows.has(focusRow[0])) {
-    const row = rows.get(focusRow[0]), b = focusRow[1] ? row.querySelector(".topen") : row;
+    const row = rows.get(focusRow[0]), b = focusRow[1] ? row.querySelector(focusRow[1]) : row;
     if (b) b.focus();
   }
 }
@@ -5587,6 +5604,12 @@ function cardGlyph(name) {
   const shapes = {
     slot: [  // an open slot: a hollow ring
       ["circle", { cx: "8", cy: "8", r: "5" }],
+    ],
+    subagents: [  // one node over two
+      ["circle", { cx: "8", cy: "4", r: "2" }],
+      ["circle", { cx: "3.75", cy: "12.25", r: "2" }],
+      ["circle", { cx: "12.25", cy: "12.25", r: "2" }],
+      ["path", { d: "M8 6v2.25M3.75 10.25v-2h8.5v2" }],
     ],
     files: [
       ["path", { d: "M3.25 2h6.25l3.25 3.25V14H3.25Z" }],
@@ -11337,41 +11360,77 @@ function addCard(team, choose = null) {
   addSync(a, team);
   return a;
 }
-// The member's sub-agent allowance: how many sub-agents of each model it may run. The form shows it
-// in words (`astra 2, sol 4`); its button opens a dialog over the popup with a row of model and count
-// per entry. The model takes any text: the host checks it, and matches it as a part of a model's name.
-// Closing the dialog in any way keeps the entries, less those without a model.
-function addOffersField(a) {
+// A sub-agent allowance: how many sub-agents of each model a member may run. It is edited in a dialog
+// with a row of model and count per entry, the same for the Add member form (`addOffersField`) and for a
+// member of the roster (`memberAllowance`). The model takes any text: the host checks it, and matches
+// it as a part of a model's name. `a` is what the dialog edits: it gets the rows (`offerRows`), the dialog
+// (`offerDialog`) and the suggested models. `o`: the title, the text, the buttons beside Add model, and
+// what Enter does.
+function offersEditor(a, saved, o) {
   a.offerRows = [];
-  a.offerSum = el("span", { class: "tosum" });
   a.offerList = el("div", { class: "torows" });
-  a.offerModels = el("datalist", { id: "addoffermodels" });
-  const close = () => a.offerDialog.close();
-  a.offerDialog = el("dialog", { class: "toffersdlg", "aria-label": "sub-agent allowance",
-    onclose: () => { for (const r of [...a.offerRows]) if (!r.model.value.trim()) addOfferDrop(a, r); },
-    onclick: ev => { if (ev.target === a.offerDialog) close(); },  // the backdrop
+  a.offerModels = el("datalist", { id: o.id });
+  a.offerListId = o.id;
+  a.offerDialog = el("dialog", { class: "toffersdlg", "aria-label": o.title,
     onkeydown: ev => {
-      if (ev.key === "Escape") ev.stopPropagation();  // closes this dialog, not the popup under it
-      else if (ev.key === "Enter" && ev.target.tagName === "INPUT") { ev.preventDefault(); close(); }
+      if (ev.key === "Escape") ev.stopPropagation();  // closes this dialog, nothing under it
+      else if (ev.key === "Enter" && ev.target.tagName === "INPUT") { ev.preventDefault(); o.enter(); }
     } },
-    el("div", { class: "tobody" }, el("h3", { text: "Sub-agents" }),
-      el("p", { text: "How many sub-agents of each model this member may run at once. A part of the model's name is enough, such as opus. "
-        + "Without an entry nothing is limited; a single entry with 0 allows no sub-agents." }),
-      a.offerList, a.offerModels,
-      el("div", { class: "toact" },
-        el("button", { type: "button", text: "Add model", onclick: () => addOfferRow(a).model.focus() }),
-        el("button", { type: "button", text: "Done", onclick: close }))));
+    el("div", { class: "tobody" }, el("h3", { text: o.title }),
+      el("p", { text: "How many sub-agents of each model this member may run at once. A part of the model's name is enough, such as opus. " + o.text }),
+      a.offerList, a.offerModels, o.note || null,
+      el("div", { class: "toact" }, el("button", { type: "button", text: "Add model", onclick: () => addOfferRow(a).model.focus() }), ...o.buttons)));
+  for (const [model, count] of Object.entries(saved || {})) addOfferRow(a, model, count);
+}
+// The form's field: the allowance in words (`astra 2, sol 4`) and the button that opens the dialog over
+// the popup. Closing the dialog in any way keeps the entries, less those without a model.
+function addOffersField(a) {
+  a.offerSum = el("span", { class: "tosum" });
+  const close = () => a.offerDialog.close();
+  offersEditor(a, a.saved.offers, { id: "addoffermodels", title: "Sub-agents", enter: close,
+    text: "Without an entry nothing is limited; a single entry with 0 allows no sub-agents.",
+    buttons: [el("button", { type: "button", text: "Done", onclick: close })] });
+  a.offerDialog.addEventListener("close", () => { for (const r of [...a.offerRows]) if (!r.model.value.trim()) addOfferDrop(a, r); });
+  a.offerDialog.addEventListener("click", ev => { if (ev.target === a.offerDialog) close(); });  // the backdrop
   a.offerButton = el("button", { type: "button", text: "Edit…", title: "how many sub-agents of each model the member may run", onclick: () => {
     if (!a.offerRows.length) addOfferRow(a);
     a.offerDialog.showModal();
   } });
-  for (const [model, count] of Object.entries(a.saved.offers || {})) addOfferRow(a, model, count);
   addOffersNote(a);
   return el("div", { class: "toffers" }, a.offerSum, a.offerButton);
 }
+// The dialog for managed member `c` (its terminal card), from its row in the roster: it starts with the
+// member's allowance and Save records what it shows, none of it as "no sub-agents". Cancel and Escape
+// change nothing.
+function memberAllowance(c) {
+  const a = { team: { topic: c.topic }, models: [], modelsKey: null, modelsGeneration: 0,
+              f: { cli: { value: c.cli }, proxy: { value: c.proxy || "" }, host: { value: c.runHost || "" } } };
+  const note = el("div", { class: "tnote bad" }), say = text => { note.textContent = text; };
+  const save = el("button", { type: "button", text: "Save" });
+  const send = () => {
+    if (a.offerRows.some(r => !r.model.value.trim())) return say("an entry has no model: name one, or remove the entry");
+    say("");
+    return runBtn(save, async () => {
+      const res = await termPost(`term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/offers`, { offers: addOffers(a) || {} });
+      c.offers = res.offers;
+      a.offerDialog.close();
+      return res;
+    }, { flash: false, fail: false, done: res => `${c.name}: ${offersText(res.offers)}`, onError: e => say(String(e.message || e)) });
+  };
+  save.addEventListener("click", send);
+  offersEditor(a, c.offers, { id: "memberoffermodels", title: `Sub-agents of ${c.name}`, enter: send, note,
+    text: (c.offers ? "" : "Nothing is recorded yet, so nothing is limited. ") + "Saved without an entry, it may run no sub-agents.",
+    buttons: [el("button", { type: "button", class: "tocancel", text: "Cancel", onclick: () => a.offerDialog.close() }), save] });
+  if (!c.offers) addOfferRow(a);
+  a.offerDialog.addEventListener("close", () => a.offerDialog.remove());
+  document.body.append(a.offerDialog);
+  a.offerDialog.showModal();
+  addModels(a);
+  return a;
+}
 function addOfferRow(a, model = "", count = 1) {
   const changed = () => addOffersNote(a), r = {};
-  r.model = el("input", { value: model, list: "addoffermodels", placeholder: "model", "aria-label": "model", autocomplete: "off",
+  r.model = el("input", { value: model, list: a.offerListId, placeholder: "model", "aria-label": "model", autocomplete: "off",
                           autocapitalize: "off", spellcheck: "false", oninput: changed });
   r.count = el("input", { type: "number", min: "0", step: "1", inputmode: "numeric", value: String(count), "aria-label": "how many", oninput: changed });
   r.box = el("div", { class: "torow" }, r.model, r.count,
@@ -11399,6 +11458,7 @@ function addOffers(a) {
   return out.size ? Object.fromEntries(out) : null;
 }
 function addOffersNote(a) {
+  if (!a.offerSum) return;
   const offers = addOffers(a);
   a.offerSum.className = "tosum" + (offers ? "" : " muted");
   a.offerSum.textContent = offers ? offersText(offers) : "not set";
@@ -11651,6 +11711,8 @@ function termSync(s) {
       const c = term.cards.get(id), f = c.fields;
       c.cli = m.cli || null;
       c.limits = m.limits || [];
+      c.offers = m.offers || null;
+      c.proxy = m.proxy || null;
       c.limitsAgeS = m.limits_age_s ?? null;
       c.limitsStale = Boolean(m.limits_stale);
       termWheelSync(c);
