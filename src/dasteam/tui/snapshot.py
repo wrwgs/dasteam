@@ -19,6 +19,7 @@ from ..machine_names import MachineNames, display_names
 from ..managed.tokens import token_rows
 from ..msg.service import capacity_text, down_tag, format_message_headline, stale_status_minutes
 from ..platform.metrics import DiskSpace, HostMetrics, HostSampler, machine_metric_fields
+from ..prices import _model_id
 from ..queue import blocked
 from ..queue.eventlog import outcome_log_path
 from ..queue.scheduler import PRIO_RANK, effective_prio
@@ -61,6 +62,46 @@ def _shard_worker(sh: dict[str, Any], names: MachineNames) -> str | None:
 
 # Roster order within a team: by role, then by name (a stable list, not by last activity).
 ROLE_ORDER = ("architect", "manager", "developer", "reviewer", "operator", "member")
+
+
+# Roster states that represent a live session now (from `store.who()`).
+ACTIVE_STATES = ("listening", "alive")
+
+
+def _sorted_counts(counts: dict[str, int]) -> list[dict[str, Any]]:
+    return [{"model": m, "count": n} for m, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
+
+
+def active_model_counts(roster: list[dict[str, Any]], topics: set[str] | None = None) -> dict[str, Any]:
+    """Counts of currently active members and sub-agents per model (without effort suffix),
+    in total and per team (`topics`: lowercase topic slugs to include, or None for all).
+
+    Active = `state in ("listening", "alive")` from `store.who()` (a live listener heartbeat,
+    or a heartbeat within `who_stale_s`, or a queued/running queue job). Silent, done, and
+    retired sessions are excluded. Model names are normalized via `prices._model_id`; missing
+    models are counted as `"unknown"`.
+    """
+    total: dict[str, int] = {}
+    by_team: dict[str, dict[str, int]] = {}
+    for r in roster:
+        if r.get("state") not in ACTIVE_STATES:
+            continue
+        raw_model = str(r.get("model") or "").strip()
+        model = _model_id(raw_model) if raw_model and raw_model != "?" else "unknown"
+        if not model:
+            model = "unknown"
+        r_topics = [t for t in dict.fromkeys(str(t).lower() for t in (r.get("topics") or []) if t)
+                    if topics is None or t in topics]
+        if topics is not None and not r_topics:
+            continue
+        total[model] = total.get(model, 0) + 1
+        for t in r_topics:
+            tc = by_team.setdefault(t, {})
+            tc[model] = tc.get(model, 0) + 1
+    return {
+        "total": _sorted_counts(total),
+        "by_team": {t: _sorted_counts(by_team[t]) for t in sorted(by_team)},
+    }
 
 
 def order_roster(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -574,6 +615,8 @@ def collect(
         "archived_topics": archived,
         # The tokens the managed members spent and what they cost at list prices (`managed/tokens.py`).
         "tokens": token_rows(store, config.levels, config.prices, slugs),
+        # Active model instance counts (members + sub-agents with a live session), total and per team.
+        "active_models": active_model_counts(roster, slugs),
         "messages": shape_messages(msgs, config, bodies=bodies),
     }
     if tasks:
