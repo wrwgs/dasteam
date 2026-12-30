@@ -142,6 +142,9 @@ const openBtn = name => entry(item(name)).children[0].children[2].children.at(-1
 // The button: always there for a member with a terminal, outlined; an empty cell for one without.
 assert.deepEqual([openBtn("T:Ada").tag, openBtn("T:Ada").className, openBtn("T:Ada").title, openBtn("T:Ada").label],
   ["button", "mopen topen", "Open terminal card", "Open terminal card: Ada"]);
+// Before last seen, beside the free slots: the button of its sub-agent allowance, for a managed member only.
+const allowBtn = name => entry(item(name)).children[0].children[2].children.filter(n => n.className === "mallow");
+assert.deepEqual([allowBtn("T:Ada").length, allowBtn("T:Ada")[0].title, allowBtn("Plain").length], [1, "Sub-agent allowance: not set", 0]);
 assert.deepEqual([openBtn("Plain").tag, openBtn("Plain").className, openBtn("Plain").children.length], ["span", "mopen", 0]);
 assert.equal(entry(item("T:Ada")).title, "");
 assert.equal(entry(item("T:Ada")).cardKey, "member:term:t/ada");

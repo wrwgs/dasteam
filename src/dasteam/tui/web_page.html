@@ -465,7 +465,7 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .member .mfree { font-size: 11px; line-height: 16px; padding: 0 6px; border-radius: 8px; white-space: nowrap; color: color-mix(in srgb, var(--green) 50%, var(--text));
   border: 1px solid color-mix(in srgb, var(--green) 55%, var(--line)); }
 .member .mfree .tbtn-ico { display: inline-block; width: 9px; height: 9px; margin-right: 3px; }
-.tree:has(.topen) span.mopen { width: 56px; }  /* both buttons and the gap between them */
+.tree:has(.topen) span.mopen { width: 26px; }
 .limit.stale { color: var(--muted); opacity: 0.7; }
 .limitmark { margin-left: 3px; font-size: 9px; }
 .limitmark.stale { color: var(--muted); opacity: 0.7; }
@@ -494,8 +494,8 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 :root[data-palette="contrast"] .topen.on { box-shadow: inset 0 -2px 0 var(--accent); }
 .topen:hover, .topen.on:hover { border-color: var(--accent); color: var(--accent); }
 .topen .tbtn-ico { display: block; width: 15px; height: 15px; flex: none; }
-/* The allowance button beside it: quieter, as the terminal's is the row's main one. */
-.mallow { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; margin-right: -4px; box-sizing: border-box;
+/* The allowance button, beside the free slots: quieter than the terminal's, the row's main one. */
+.mallow { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; margin-left: -4px; box-sizing: border-box;
   border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--muted); cursor: pointer; }
 .mallow:hover { border-color: var(--accent); color: var(--accent); }
 .mallow .tbtn-ico { display: block; width: 14px; height: 14px; flex: none; }
@@ -957,12 +957,12 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .team { font-size: 13px; padding: 4px 0 6px; }
   .tree .member > .line { min-height: 44px; } .tree .kids .kids .member > .line { min-height: 26px; }
   .member .name { font-size: 16.5px; }
-  .tree .member .age, .member .mfree { font-size: 13px; } .member :is(.mphrase, .mstatus) { font-size: 14px; } .tree:has(.topen) span.mopen { width: 80px; }
+  .tree .member .age, .member .mfree { font-size: 13px; } .member :is(.mphrase, .mstatus) { font-size: 14px; } .tree:has(.topen) span.mopen { width: 44px; }
   .member .fold { min-height: 44px; padding: 5px 12px; font-size: 14px; }
   .state i { width: 10px; height: 10px; }
   .tree .member > .msub .fold { font-size: 14px; }
   .topen { width: 44px; height: 44px; border-radius: 8px; } .topen .tbtn-ico { width: 20px; height: 20px; }
-  .member .mend { gap: 5px; padding-left: 0; } .mallow { width: 32px; height: 44px; margin-right: -1px; border-radius: 8px; } .mallow .tbtn-ico { width: 18px; height: 18px; }
+  .member .mend { gap: 5px; padding-left: 0; } .mallow { width: 32px; height: 44px; margin-left: -1px; border-radius: 8px; } .mallow .tbtn-ico { width: 18px; height: 18px; }
   .tmember.asleep .mallow { display: none; }  /* Start and Remove leave no room for its name */
   #card .mh-head { font-size: 16.5px; } #card .mh-head .mh-role, #card .mh-cli { font-size: 13.5px; }
   #card .mh-state .state, #card .mh-status { font-size: 15px; } #card .mh-label { font-size: 12px; }
@@ -3962,7 +3962,8 @@ function memberOpen(c) {
   b._open = c.id;
   return b;
 }
-// The button beside it, for the member's sub-agent allowance (memberAllowance); its title says what it is now.
+// The button beside a managed member's free slots, or in their place when it has none, for its sub-agent
+// allowance (memberAllowance); its title says what it is now.
 function memberAllow(c) {
   if (!c) return null;
   const say = "Sub-agent allowance: " + (c.offers ? offersText(c.offers) : "not set");
@@ -3975,7 +3976,7 @@ function memberAllow(c) {
 function memberParts(r, needsYou, c, parent, more) {
   const free = parent || more ? "" : memberFreeChip(r);
   return [el("span", { class: "mname" }, memberName(r, parent), memberDot(r, needsYou)), memberPhrase(r, parent), c ? limitMark(c.limits, c.limitsStale) : null,
-    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null, memberSeen(r), parent ? null : memberAllow(c), parent ? null : memberOpen(c))];
+    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null, parent ? null : memberAllow(c), memberSeen(r), parent ? null : memberOpen(c))];
 }
 // The lines under a member's first.
 function memberUnder(r, fold, oneLine) {
