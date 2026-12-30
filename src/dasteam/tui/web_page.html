@@ -494,6 +494,11 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 :root[data-palette="contrast"] .topen.on { box-shadow: inset 0 -2px 0 var(--accent); }
 .topen:hover, .topen.on:hover { border-color: var(--accent); color: var(--accent); }
 .topen .tbtn-ico { display: block; width: 15px; height: 15px; flex: none; }
+/* The allowance button, beside the free slots: quieter than the terminal's, the row's main one. */
+.mallow { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; padding: 0; margin-left: -4px; box-sizing: border-box;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--muted); cursor: pointer; }
+.mallow:hover { border-color: var(--accent); color: var(--accent); }
+.mallow .tbtn-ico { display: block; width: 14px; height: 14px; flex: none; }
 .tree .member .age { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
 .warm { color: var(--green); } .cold { color: var(--faint); }
 .topic { font-size: 11px; color: var(--muted); }
@@ -957,6 +962,8 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .state i { width: 10px; height: 10px; }
   .tree .member > .msub .fold { font-size: 14px; }
   .topen { width: 44px; height: 44px; border-radius: 8px; } .topen .tbtn-ico { width: 20px; height: 20px; }
+  .member .mend { gap: 5px; padding-left: 0; } .mallow { width: 32px; height: 44px; margin-left: -1px; border-radius: 8px; } .mallow .tbtn-ico { width: 18px; height: 18px; }
+  .tmember.asleep .mallow { display: none; }  /* Start and Remove leave no room for its name */
   #card .mh-head { font-size: 16.5px; } #card .mh-head .mh-role, #card .mh-cli { font-size: 13.5px; }
   #card .mh-state .state, #card .mh-status { font-size: 15px; } #card .mh-label { font-size: 12px; }
 
@@ -1593,6 +1600,25 @@ body.file-view main section.fcard > .hgrip { display: none !important; }
 .tmodel .tmid { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .tmodel .tmlevel { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 2em; text-align: right; }
 .tmodel .tmsrc { color: var(--muted); font-size: 11px; min-width: 8em; text-align: right; white-space: nowrap; }
+/* The Sub-agents dialog of the Add member form, over the popup. */
+.taddform .toffers { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.toffers .tosum { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
+.toffersdlg { box-sizing: border-box; width: min(400px, calc(100vw - 24px)); max-height: calc(100dvh - 32px); padding: 0; overflow: auto;
+  background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 32px rgb(0 0 0 / .3); }
+.toffersdlg::backdrop { background: rgb(0 0 0 / .28); }
+.tobody { display: grid; gap: 8px; padding: 12px 14px; }
+.tobody h3 { margin: 0; font-size: 14px; font-weight: 650; }
+.tobody p { margin: 0; font-size: 12px; color: var(--muted); }
+.torows { display: grid; gap: 6px; }
+.torow { display: grid; grid-template-columns: minmax(0, 1fr) 72px auto; gap: 6px; align-items: center; }
+.tobody input, .tobody button { font: inherit; font-size: 13px; border: 1px solid var(--line); background: var(--panel); color: var(--text);
+  border-radius: 6px; padding: 4px 8px; min-width: 0; }
+.tobody button { cursor: pointer; }
+.tobody button:hover { border-color: var(--accent); color: var(--accent); }
+.toact { display: flex; gap: 8px; }
+.toact > :nth-child(2) { margin-left: auto; }
+.tobody .tnote:empty { display: none; }
+@media (max-width: 760px), (pointer: coarse) { .tobody input, .tobody button { font-size: 16px; min-height: 40px; } }
 /* Shared button feedback: immediate pressed state on every button, busy/disabled spinner while a
    request runs, and visible done/fail state plus a non-blocking toast for effects elsewhere. */
 button { transition: transform 60ms ease, background-color 100ms ease, border-color 100ms ease, color 100ms ease, box-shadow 100ms ease, opacity 100ms ease; }
@@ -3813,7 +3839,8 @@ function memberHover(r, c, s) {
     free || r.standby ? el("div", { class: "mh-line" }, free ? el("span", { class: "green", text: free }) : null,
       r.standby ? el("span", { class: "muted", text: (free ? " · " : "") + `standing by (${r.standby_by || "manager"}: no work now)` }) : null) : null,
     kv([["task", tasks.length ? `#${tasks[0].id} ${tasks[0].title} (${tasks[0].state.replace("_", " ")})` + (tasks.length > 1 ? `, and ${tasks.length - 1} more` : "") : null],
-        ["team", nameToken((r.topics || []).join(", "))], ["sub-agent of", nameToken(r.parent)], ["host", nameToken(r.host)],
+        ["team", nameToken((r.topics || []).join(", "))], ["sub-agent of", nameToken(r.parent)],
+        ["sub-agents", r.offers ? offersText(r.offers) + offersSet(r, ago(r.offers_updated_at)) : null], ["host", nameToken(r.host)],
         ["runs on", c && c.runHost ? nameToken(c.runHost) : null], ["session", c && c.sess ? c.sess[0] : null],
         ["prompt cache", r.model || r.last_turn_at ? (r.cache_warm ? "warm" : "cold") : null], ["last turn", ago(r.last_turn_at)]]),
   ];
@@ -3935,11 +3962,21 @@ function memberOpen(c) {
   b._open = c.id;
   return b;
 }
+// The button beside a managed member's free slots, or in their place when it has none, for its sub-agent
+// allowance (memberAllowance); its title says what it is now.
+function memberAllow(c) {
+  if (!c) return null;
+  const say = "Sub-agent allowance: " + (c.offers ? offersText(c.offers) : "not set");
+  const b = el("button", { type: "button", class: "mallow", title: say, "aria-label": `${say}: ${c.name}`,
+    onclick: ev => { ev.stopPropagation(); memberAllowance(c); } }, cardGlyph("subagents"));
+  b._allow = c.id;
+  return b;
+}
 // `more`: an asleep managed member's Start and Remove, on its one line; its free slots are not usable.
 function memberParts(r, needsYou, c, parent, more) {
   const free = parent || more ? "" : memberFreeChip(r);
   return [el("span", { class: "mname" }, memberName(r, parent), memberDot(r, needsYou)), memberPhrase(r, parent), c ? limitMark(c.limits, c.limitsStale) : null,
-    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null, memberSeen(r), parent ? null : memberOpen(c))];
+    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null, parent ? null : memberAllow(c), memberSeen(r), parent ? null : memberOpen(c))];
 }
 // The lines under a member's first.
 function memberUnder(r, fold, oneLine) {
@@ -4035,7 +4072,7 @@ function renderRoster(s) {
       const c = term.cards.get(termId(t.topic, m.name.toLowerCase()));
       if (listed.has(c)) continue;
       const r = { agent: m.name, agent_key: m.name.toLowerCase(), role: m.role, state: memberState(s, m.name, t.topic), cli: m.cli,
-                  model: m.model, topics: [t.topic] };
+                  model: m.model, topics: [t.topic], offers: m.offers, offers_by: m.offers_by, offers_updated_at: m.offers_updated_at };
       rs.push(r); cardOf.set(r, c);
     }
   for (const [r, c] of cardOf) if (c) termHeaderLine(c, r);
@@ -4083,9 +4120,9 @@ function renderRoster(s) {
   };
   const subtree = n => n.kids.length && ui.openKids.has(n.r.agent_key) ? branch(n) : null;
   const branch = p => el("ul", { class: "kids" }, p.kids.map(n => el("li", {}, ...item(n, p.r))));
-  // A rebuild keeps the keyboard focus on the toggle, the row or the row's terminal button that had it.
+  // A rebuild keeps the keyboard focus on the toggle, the row or the row's button that had it.
   const a = document.activeElement, focus = a && a.classList && a.classList.contains("fold") ? a._fold : null;
-  const focusRow = a && a._row != null ? [a._row, false] : a && a._open != null ? [a._open, true] : null;
+  const focusRow = a && a._row != null ? [a._row, null] : a && a._open != null ? [a._open, ".topen"] : a && a._allow != null ? [a._allow, ".mallow"] : null;
   // The kept nodes: made the first time, their children set in place; those no longer shown go.
   const kept = (map, key, make) => { if (!map.has(key)) map.set(key, make()); const x = map.get(key); x.used = true; return x; };
   for (const map of [rosterView.teams, rosterView.items]) for (const x of map.values()) x.used = false;
@@ -4128,7 +4165,7 @@ function renderRoster(s) {
   setChildren(box, [tree]);
   if (focus && toggles.has(focus)) toggles.get(focus).focus();
   if (focusRow && rows.has(focusRow[0])) {
-    const row = rows.get(focusRow[0]), b = focusRow[1] ? row.querySelector(".topen") : row;
+    const row = rows.get(focusRow[0]), b = focusRow[1] ? row.querySelector(focusRow[1]) : row;
     if (b) b.focus();
   }
 }
@@ -5569,6 +5606,12 @@ function cardGlyph(name) {
   const shapes = {
     slot: [  // an open slot: a hollow ring
       ["circle", { cx: "8", cy: "8", r: "5" }],
+    ],
+    subagents: [  // one node over two
+      ["circle", { cx: "8", cy: "4", r: "2" }],
+      ["circle", { cx: "3.75", cy: "12.25", r: "2" }],
+      ["circle", { cx: "12.25", cy: "12.25", r: "2" }],
+      ["path", { d: "M8 6v2.25M3.75 10.25v-2h8.5v2" }],
     ],
     files: [
       ["path", { d: "M3.25 2h6.25l3.25 3.25V14H3.25Z" }],
@@ -11227,7 +11270,7 @@ function termDetach(c) {
   c.host.replaceChildren();
   termNote(c, "");
 }
-// The add form's remembered cwd, execution host and prompt are per team and stay in this browser.
+// The add form's remembered cwd, execution host, prompt and sub-agent allowance are per team and stay in this browser.
 // No page or bridge credential is part of this record; fields still go to the host only as part of an add.
 function addRead() {
   try {
@@ -11240,7 +11283,8 @@ function addSaved(team) {
   const hosts = team.ssh_hosts || [];
   return s && typeof s === "object" ? { cwd: typeof s.cwd === "string" ? s.cwd : "",
                                         prompt: typeof s.prompt === "string" ? s.prompt : null,
-                                        host: hosts.includes(s.host) ? s.host : null }
+                                        host: hosts.includes(s.host) ? s.host : null,
+                                        offers: s.offers && typeof s.offers === "object" && !Array.isArray(s.offers) ? s.offers : undefined }
                                       : { cwd: "", prompt: null, host: null };
 }
 function addWrite(topic, saved) {
@@ -11274,7 +11318,7 @@ function addCard(team, choose = null) {
   f.prompt.addEventListener("input", () => addPromptNote(a));
   a.reset = el("button", { type: "button", text: own ? "Reset to the team's template" : "Reset to the built-in template", onclick: () => {
     f.prompt.value = template;
-    a.saved = { cwd: a.saved.cwd, prompt: null, host: a.saved.host };
+    a.saved = { ...a.saved, prompt: null };
     addWrite(team.topic, a.saved);
     addPromptNote(a);
   } });
@@ -11309,13 +11353,133 @@ function addCard(team, choose = null) {
     row("working directory", el("div", { class: "tcwd" }, f.cwd, a.browse)), a.picker,
     row("model", typeof addModelField === "function" ? addModelField(a, input) : input("model", { placeholder: "the CLI's default" })),
     row("LLM gateway", f.proxy),
+    row("sub-agents", addOffersField(a)),
     row("first prompt", el("div", { class: "tprompt" }, f.prompt, a.reset, a.promptNote)),
     row("CLI arguments", input("args", { placeholder: "extra arguments, separated by spaces" })),
     el("div", { class: "tactions" }, a.button, a.note));
-  a.box = a.form;
+  a.box = el("div", {}, a.form, a.offerDialog);
   addPromptNote(a);
   addSync(a, team);
   return a;
+}
+// A sub-agent allowance: how many sub-agents of each model a member may run. It is edited in a dialog
+// with a row of model and count per entry, the same for the Add member form (`addOffersField`) and for a
+// member of the roster (`memberAllowance`). The model takes any text: the host checks it, and matches
+// it as a part of a model's name. `a` is what the dialog edits: it gets the rows (`offerRows`), the dialog
+// (`offerDialog`) and the suggested models. `o`: the title, the text, the buttons beside Add model, and
+// what Enter does.
+function offersEditor(a, saved, o) {
+  a.offerRows = [];
+  a.offerList = el("div", { class: "torows" });
+  a.offerModels = el("datalist", { id: o.id });
+  a.offerListId = o.id;
+  a.offerDialog = el("dialog", { class: "toffersdlg", "aria-label": o.title,
+    onkeydown: ev => {
+      if (ev.key === "Escape") ev.stopPropagation();  // closes this dialog, nothing under it
+      else if (ev.key === "Enter" && ev.target.tagName === "INPUT") { ev.preventDefault(); o.enter(); }
+    } },
+    el("div", { class: "tobody" }, el("h3", { text: o.title }),
+      el("p", { text: "How many sub-agents of each model this member may run at once. A part of the model's name is enough, such as opus. " + o.text }),
+      a.offerList, a.offerModels, o.note || null,
+      el("div", { class: "toact" }, el("button", { type: "button", text: "Add model", onclick: () => addOfferRow(a).model.focus() }), ...o.buttons)));
+  for (const [model, count] of Object.entries(saved || {})) addOfferRow(a, model, count);
+}
+// The form's field: the allowance in words (`astra 2, sol 4`) and the button that opens the dialog over
+// the popup. Closing the dialog in any way keeps the entries, less those without a model.
+function addOffersField(a) {
+  a.offerSum = el("span", { class: "tosum" });
+  const close = () => a.offerDialog.close();
+  offersEditor(a, a.saved.offers, { id: "addoffermodels", title: "Sub-agents", enter: close,
+    text: "Without an entry nothing is limited; a single entry with 0 allows no sub-agents.",
+    buttons: [el("button", { type: "button", text: "Done", onclick: close })] });
+  a.offerDialog.addEventListener("close", () => { for (const r of [...a.offerRows]) if (!r.model.value.trim()) addOfferDrop(a, r); });
+  a.offerDialog.addEventListener("click", ev => { if (ev.target === a.offerDialog) close(); });  // the backdrop
+  a.offerButton = el("button", { type: "button", text: "Edit…", title: "how many sub-agents of each model the member may run", onclick: () => {
+    if (!a.offerRows.length) addOfferRow(a);
+    a.offerDialog.showModal();
+  } });
+  addOffersNote(a);
+  return el("div", { class: "toffers" }, a.offerSum, a.offerButton);
+}
+// The dialog for managed member `c` (its terminal card), from its row in the roster: it starts with the
+// member's allowance and Save records what it shows, none of it as "no sub-agents". Cancel and Escape
+// change nothing.
+function memberAllowance(c) {
+  const a = { team: { topic: c.topic }, models: [], modelsKey: null, modelsGeneration: 0,
+              f: { cli: { value: c.cli }, proxy: { value: c.proxy || "" }, host: { value: c.runHost || "" } } };
+  const note = el("div", { class: "tnote bad" }), say = text => { note.textContent = text; };
+  const save = el("button", { type: "button", text: "Save" });
+  const send = () => {
+    if (a.offerRows.some(r => !r.model.value.trim())) return say("an entry has no model: name one, or remove the entry");
+    say("");
+    return runBtn(save, async () => {
+      const res = await termPost(`term/${encodeURIComponent(c.topic)}/${encodeURIComponent(c.name)}/offers`, { offers: addOffers(a) || {} });
+      c.offers = res.offers;
+      a.offerDialog.close();
+      return res;
+    }, { flash: false, fail: false, done: res => `${c.name}: ${offersText(res.offers)}`, onError: e => say(String(e.message || e)) });
+  };
+  save.addEventListener("click", send);
+  offersEditor(a, c.offers, { id: "memberoffermodels", title: `Sub-agents of ${c.name}`, enter: send, note,
+    text: (c.offers ? "" : "Nothing is recorded yet, so nothing is limited. ") + "Saved without an entry, it may run no sub-agents.",
+    buttons: [el("button", { type: "button", class: "tocancel", text: "Cancel", onclick: () => a.offerDialog.close() }), save] });
+  if (!c.offers) addOfferRow(a);
+  a.offerDialog.addEventListener("close", () => a.offerDialog.remove());
+  document.body.append(a.offerDialog);
+  a.offerDialog.showModal();
+  addModels(a);
+  return a;
+}
+function addOfferRow(a, model = "", count = 1) {
+  const changed = () => addOffersNote(a), r = {};
+  r.model = el("input", { value: model, list: a.offerListId, placeholder: "model", "aria-label": "model", autocomplete: "off",
+                          autocapitalize: "off", spellcheck: "false", oninput: changed });
+  r.count = el("input", { type: "number", min: "0", step: "1", inputmode: "numeric", value: String(count), "aria-label": "how many", oninput: changed });
+  r.box = el("div", { class: "torow" }, r.model, r.count,
+    el("button", { type: "button", text: "×", title: "remove", "aria-label": "remove", onclick: () => addOfferDrop(a, r) }));
+  a.offerRows.push(r);
+  a.offerList.append(r.box);
+  changed();
+  return r;
+}
+function addOfferDrop(a, r) {
+  a.offerRows = a.offerRows.filter(x => x !== r);
+  r.box.remove();
+  addOffersNote(a);
+}
+// The entries as the add sends them, model to count, or null without any. Entries of one model add up,
+// as on the command line; a count that is no number goes as it is, for the host to refuse.
+function addOffers(a) {
+  const out = new Map();
+  for (const r of a.offerRows) {
+    const model = r.model.value.trim().toLowerCase(), text = r.count.value.trim(), had = out.get(model);
+    if (!model) continue;
+    const n = /^\d+$/.test(text) ? Number(text) : text;
+    out.set(model, typeof had === "string" ? had : typeof had === "number" && typeof n === "number" ? had + n : n);
+  }
+  return out.size ? Object.fromEntries(out) : null;
+}
+function addOffersNote(a) {
+  if (!a.offerSum) return;
+  const offers = addOffers(a);
+  a.offerSum.className = "tosum" + (offers ? "" : " muted");
+  a.offerSum.textContent = offers ? offersText(offers) : "not set";
+}
+// An allowance in words: `astra 2, sol 4`; `no sub-agents` when it allows none.
+function offersText(offers) {
+  return Object.entries(offers).filter(([, n]) => n !== 0).map(([m, n]) => `${m} ${n === "" ? "?" : n}`).join(", ") || "no sub-agents";
+}
+// Who set roster row `r`'s allowance and when (`when`, or null): `, set by itself 5m ago`.
+function offersSet(r, when) {
+  if (!when) return "";
+  const by = r.offers_by;
+  return `, set ${!by ? "when added" : by.toLowerCase() === r.agent_key ? "by itself" : "by " + by} ${when}`;
+}
+// The name a sub-agent launch is likely to use for model `id`: `claude-opus-5-5` -> `opus`,
+// `gpt-5.6-astra` -> `astra`; any other id as it is.
+function offerModel(id) {
+  const m = id.trim().toLowerCase().match(/^(?:claude|gpt|gemini)[- ](?:[\d.]+[- ])*([a-z]+)/);
+  return m ? m[1] : id.trim().toLowerCase();
 }
 // The model field: free text (empty: the CLI's default) with suggestions under it while it has the
 // focus, narrowed by what is typed. A suggestion is taken with a click, or with the arrow keys and
@@ -11354,6 +11518,8 @@ function addModelsShown(a) {
 // where it is from: the CLI or gateway answered it now ("live"), a session ran on it ("seen 2.0h
 // ago"), or the level table names it ("levels").
 function addModelsRender(a) {
+  if (a.offerModels) a.offerModels.replaceChildren(...[...new Set(a.models.map(m => offerModel(m.id)))]
+    .filter(m => /^[a-z0-9._@/-]+$/.test(m)).map(value => el("option", { value })));
   if (!a.modelList) return;
   const shown = addModelsShown(a), now = Date.now() / 1000;
   a.modelList.replaceChildren(...shown.map((m, i) => el("button",
@@ -11471,13 +11637,15 @@ async function submitAdd(a) {
                  proxy: f.proxy.value || null, host: f.host.value || null,
                  // the template unchanged: the team's own, filled in on the host
                  prompt: prompt && prompt !== a.template.trim() ? prompt : null };
+  const offers = addOffers(a);
+  if (offers) body.offers = offers;  // none: not recorded
   const run = typeof runBtn === "function" ? runBtn : (_b, fn, o) => Promise.resolve().then(fn).catch(e => { if (o && o.onError) o.onError(e); });
   a.note.className = "muted";
   a.note.textContent = body.name ? "adding… (moving a running member waits for its turn to end)"
                                  : "adding… (asking the model for a name in the team's theme)";
   await run(a.button, async () => {
     const res = await termPost(`term/${encodeURIComponent(a.team.topic)}/add`, body);
-    a.saved = { cwd: body.cwd, prompt: body.prompt, host: body.host };
+    a.saved = { cwd: body.cwd, prompt: body.prompt, host: body.host, offers: body.offers };
     addWrite(a.team.topic, a.saved);
     a.note.textContent = "";
     addPromptNote(a);
@@ -11545,6 +11713,8 @@ function termSync(s) {
       const c = term.cards.get(id), f = c.fields;
       c.cli = m.cli || null;
       c.limits = m.limits || [];
+      c.offers = m.offers || null;
+      c.proxy = m.proxy || null;
       c.limitsAgeS = m.limits_age_s ?? null;
       c.limitsStale = Boolean(m.limits_stale);
       termWheelSync(c);

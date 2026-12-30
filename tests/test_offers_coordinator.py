@@ -5,9 +5,16 @@
 
 from __future__ import annotations
 
+import contextlib
+import http.client
+import io
+import json
+import os
 import sqlite3
 import tempfile
+import threading
 import unittest
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -16,8 +23,9 @@ from dasteam.compaction import build_restore_block
 from dasteam.config import DEFAULT_RESTORE_PARTS, load_config
 from dasteam.daemon.server import ALLOWED_RPC_METHODS
 from dasteam.levels import LevelTable
+from dasteam.managed.bridge import Bridge
 from dasteam.managed.team import NOT_RECORDED, PLACEHOLDERS, Managed
-from dasteam.msg.cli import _require_wait_flags, build_parser as build_msg_parser
+from dasteam.msg.cli import _require_wait_flags, build_parser as build_msg_parser, run_cli
 from dasteam.msg.service import capacity_text
 from dasteam.offers import (
     check_offer_launch,
@@ -29,6 +37,7 @@ from dasteam.offers import (
     parse_offers,
 )
 from dasteam.store.db import LocalStore, SCHEMA_VERSION
+from dasteam.tui.web import Dashboard, make_handler as make_web_handler
 from dasteam.util import VALID_ROLES, UsageError, normalize_role
 
 
@@ -287,7 +296,7 @@ class TestOffersStoreAndMigration(unittest.TestCase):
         self.store.add_managed_member(topic="team", name="Old", cli="claude", role="member", cwd=str(self.home))
         self.store.join_session(session_id="s-old", agent="Old", topics=["team"], cli="claude")
         block_old = build_restore_block(self.store, self.config, session_id="s-old", cli="claude")
-        self.assertIn("Sub-agents offered: none recorded.", block_old)
+        self.assertIn("Sub-agent allowance: none recorded.", block_old)
         self.assertIn("creation message's numbers stand", block_old)
 
         # Member with recorded offers.
@@ -298,9 +307,156 @@ class TestOffersStoreAndMigration(unittest.TestCase):
         self.store.join_session(session_id="s-coord", agent="Coord", topics=["team"], cli="claude", role="coordinator")
         with mock.patch("dasteam.compaction.DEFAULT_INSTRUCTIONS_TEXT", "test instructions"):
             block_new = build_restore_block(self.store, self.config, session_id="s-coord", cli="claude")
-        self.assertIn("Sub-agents offered (last changed ", block_new)
+        self.assertIn("Sub-agent allowance (last changed ", block_new)
         self.assertIn(": opus=2, sonnet=3", block_new)
         self.assertIn("These numbers replace any in your creation message.", block_new)
+
+    def test_compaction_finds_the_managed_team_among_several_topics(self) -> None:
+        self.store.create_topic("aside")
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(topic="team", name="Two", cli="claude", role="member", cwd=str(self.home),
+                                      offers={"opus": 1})
+        self.store.join_session(session_id="s-two", agent="Two", topics=["aside", "team"], cli="claude")
+        self.assertIn(": opus=1", build_restore_block(self.store, self.config, session_id="s-two", cli="claude"))
+
+    # -- `msg offers` --
+
+    def msg(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        env = {"DASTEAM_HOME": str(self.home), "DASTEAM_ALLOW_UNSAFE_FS": "1", "DASTEAM_URL": ""}
+        with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                code = run_cli(["offers", *argv])
+            except SystemExit as e:
+                code = int(e.code or 0)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_msg_offers_queries_and_records_the_callers_own(self) -> None:
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(topic="team", name="Atlas", cli="claude", role="developer", cwd=str(self.home))
+        self.store.join_session(session_id="s-a", agent="Atlas", topics=["team"], cli="claude")
+        self.store.join_session(session_id="s-w", agent="Atlas.w", topics=["team"], cli="claude", model="claude-opus-5-5")
+        self.store.join_session(session_id="s-b", agent="Loner", topics=["team"], cli="claude")
+
+        code, out, _ = self.msg("--as", "Atlas")
+        self.assertEqual((code, len(out.splitlines())), (0, 1))
+        self.assertIn("not recorded", out)
+        code, out, _ = self.msg("--as", "Atlas", "opus=2,", "sonnet=4")  # written with a space
+        self.assertEqual((code, len(out.splitlines())), (0, 1))
+        self.assertTrue(out.startswith("Atlas: sub-agent allowance opus=2 (1 running), sonnet=4 (0 running); set by itself 20"), out)
+        self.assertEqual(self.store.member_offers(agent="Atlas")["offers"], {"opus": 2, "sonnet": 4})
+        self.assertEqual(self.store.managed_member(topic="team", name="Atlas")["offers_history"][-1]["by"], "Atlas")
+        self.assertEqual(self.store.recent_messages(topics=["team"], limit=10), [])  # no mail to itself
+
+        # A sub-agent reads its parent's and records nothing.
+        self.assertEqual(self.msg("--as", "Atlas.w")[1], out)
+        code, _, err = self.msg("--as", "Atlas.w", "opus=9")
+        self.assertEqual((code, len(err.splitlines())), (64, 1))
+        for bad in ("opus", "opus=x", "", "a b=1"):
+            code, _, err = self.msg("--as", "Atlas", bad)
+            self.assertEqual((code, len(err.splitlines())), (64, 1), bad)
+        self.assertEqual(self.store.member_offers(agent="Atlas")["offers"], {"opus": 2, "sonnet": 4})
+
+        out = self.msg("--as", "Atlas", "0")[1]
+        self.assertTrue(out.startswith("Atlas: sub-agent allowance no sub-agents; 1 running outside it; set by itself 20"), out)
+        self.assertEqual(self.store.member_offers(agent="Atlas")["offers"], {})
+        self.assertEqual(self.msg("--as", "Loner")[0], 64)
+
+    def test_who_set_the_allowance_is_shown(self) -> None:
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(topic="team", name="Atlas", cli="claude", role="developer", cwd=str(self.home),
+                                      offers={"opus": 1})
+        self.store.join_session(session_id="s-a", agent="Atlas", topics=["team"], cli="claude")
+        by = lambda: ({r["agent"]: r for r in self.store.who(topic="team")}["Atlas"]["offers_by"],
+                      self.store.member_offers(agent="Atlas")["offers_by"])
+        self.assertEqual(by(), (None, None))
+        self.assertIn("; set when added 20", self.msg("--as", "Atlas")[1])
+        self.msg("--as", "Atlas", "opus=5")
+        self.assertEqual(by(), ("Atlas", "Atlas"))
+        mg = Managed(self.store, self.config, tmux=mock.Mock(), host="local", env={})
+        mg.set_offers("Atlas", {"opus": 2})
+        self.assertEqual(by(), ("owner", "owner"))
+        self.assertIn("; set by owner 20", self.msg("--as", "Atlas")[1])
+
+    # -- the prompts of a start --
+
+    def prompt_of(self, mg: Managed, **how: bool) -> str:
+        """The prompt `run` gives the member's CLI."""
+        with mock.patch("os.chdir"), mock.patch("os.execvpe") as execvpe, contextlib.redirect_stdout(io.StringIO()):
+            mg.run("team", "Atlas", **how)
+        return execvpe.call_args.args[1][-1]
+
+    def test_every_start_prompt_ends_with_the_recorded_allowance(self) -> None:
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(topic="team", name="Atlas", cli="claude", role="developer", cwd=str(self.home),
+                                      prompt="Do the work.")
+        mg = Managed(self.store, self.config, tmux=mock.Mock(), host="local", env={})
+        starts: list[dict[str, bool]] = [{"fresh": True}, {"reset": True}, {}]
+        self.store.join_session(session_id="s-a", agent="Atlas", topics=["team"], cli="claude")
+        self.assertEqual(self.prompt_of(mg, fresh=True), "Do the work.")
+        for how in starts:
+            self.assertNotIn("allowance", self.prompt_of(mg, **how))
+        self.store.set_managed_member_offers(topic="team", name="Atlas", offers={"astra": 2, "sol": 4})
+        for how in starts:
+            self.assertEqual(self.prompt_of(mg, **how).splitlines()[-1],
+                             "Sub-agent allowance: astra=2, sol=4 (query: `msg offers`).")
+        self.assertIn("restarted", self.prompt_of(mg))
+        self.store.set_managed_member_offers(topic="team", name="Atlas", offers={})
+        self.assertEqual(self.prompt_of(mg).splitlines()[-1], "Sub-agent allowance: no sub-agents (query: `msg offers`).")
+
+    # -- the button on a member's row --
+
+    def test_dashboard_sets_the_allowance_of_a_member_on_another_host(self) -> None:
+        (self.home / "config.toml").write_text('[web]\nas = "Boss"\n', encoding="utf-8")
+        self.store.create_managed_team(host="elsewhere", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(topic="team", name="Atlas", cli="claude", role="developer", cwd=str(self.home))
+        dash = Dashboard(self.store, load_config(home=self.home, allow_unsafe_fs=True))
+        self.addCleanup(dash.close)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_web_handler(dash, {"127.0.0.1"}))
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        def post(name: str, body: object, token: str = dash.token) -> tuple[int, dict]:
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+            try:
+                conn.request("POST", f"/term/team/{name}/offers", json.dumps(body),
+                             {"Content-Type": "application/json", "X-Dasteam-Token": token})
+                res = conn.getresponse()
+                return res.status, json.loads(res.read())
+            finally:
+                conn.close()
+
+        code, res = post("Atlas", {"offers": {"astra": 2, "Sol": 4}})
+        self.assertEqual((code, res["offers"], res["offers_by"]), (200, {"astra": 2, "sol": 4}, "Boss"))
+        msgs = self.store.recent_messages(topics=["team"], limit=10)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("astra=2, sol=4", msgs[0]["body"])
+        for body in ({}, {"offers": None}, {"offers": "0"}, {"offers": {"opus": ""}}):
+            self.assertEqual(post("Atlas", body)[0], 400, body)
+        self.assertEqual(post("Atlas", {"offers": {}}, token="wrong")[0], 403)
+        self.assertEqual(post("Nobody", {"offers": {}})[0], 404)
+        self.assertEqual(self.store.member_offers(agent="Atlas")["offers"], {"astra": 2, "sol": 4})
+        self.assertEqual(post("Atlas", {"offers": {}})[0], 200)
+        self.assertEqual(self.store.member_offers(agent="Atlas")["offers"], {})
+
+    # -- the Add member request --
+
+    def test_bridge_add_passes_the_allowance_and_refuses_a_bad_one(self) -> None:
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        mg = Managed(self.store, self.config, tmux=mock.Mock(), host="local", env={})
+        bridge = Bridge(self.store, self.config, managed=mg)
+        req = {"name": "Atlas", "cli": "claude", "role": "developer", "cwd": str(self.home)}
+        with mock.patch.object(mg, "add", return_value={}) as add:
+            bridge.add({**req, "offers": {"Astra": 2, "sol": 4}})
+            self.assertEqual(add.call_args.kwargs["offers"], {"astra": 2, "sol": 4})
+            bridge.add(req)
+            self.assertIsNone(add.call_args.kwargs["offers"])
+            add.reset_mock()
+            for bad in ({"opus": ""}, {"opus": -1}, {"two words": 1}, ["opus"]):
+                with self.assertRaises(UsageError):
+                    bridge.add({**req, "offers": bad})
+            add.assert_not_called()
 
 
 if __name__ == "__main__":

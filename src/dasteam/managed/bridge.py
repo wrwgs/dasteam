@@ -61,6 +61,7 @@ from ..adapters.limits import kill_group
 from ..adapters.screen import RESET_MAX, ScreenState, classify_screen, sanitize_line
 from ..config import DasteamConfig, load_config
 from ..file_links import machine_name
+from ..offers import normalize_offers
 from ..platform.metrics import boot_id
 from ..util import Conflict, NotFound, StoreBusy, UsageError, host_name, now_ts, owner_name, serve_until_signalled
 from . import websocket
@@ -1960,12 +1961,13 @@ class Bridge:
         move = req.get("move", False)
         if not isinstance(move, bool):
             raise UsageError("move is a boolean")
+        offers = normalize_offers(req.get("offers"))  # refused before anything starts
 
         def add(name: str | None) -> dict[str, Any]:
             return self.mg.add(name, cli=str(fields["cli"]), role=str(fields["role"]), cwd=str(fields["cwd"]),
                                model=fields["model"] or None, prompt=fields["prompt"] or None, args=args,
                                proxy=fields["proxy"] or None, host=fields["host"],
-                               start_server=False, wait_s=float(wait), move=move)
+                               start_server=False, wait_s=float(wait), move=move, offers=offers)
 
         name = str(fields["name"] or "").strip()
         if not name:  # the model names it: a new name, which no control can be running on

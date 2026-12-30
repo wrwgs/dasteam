@@ -12,7 +12,7 @@ from typing import Any
 
 from .adapters.base import detect_cli_session
 from .config import DasteamConfig
-from .offers import format_offers, format_offers_date
+from .offers import allowance_text, format_offers_date
 from .store.client import RemoteStore, open_store
 from .store.db import LocalStore
 from .store.team_docs import TEAM_MISSION_INLINE_LIMIT, TEAM_RULES_INLINE_LIMIT
@@ -434,20 +434,22 @@ def _render_watches_section(store: Any, agent_key: str) -> str:
 
 
 def _render_offers_section(store: Any, agent_key: str, topics: list[str]) -> str:
-    """Render live sub-agent offers from the member record (section 3)."""
-    topic = topics[0] if topics else None
-    info = store.member_offers(agent=agent_key, topic=topic) if hasattr(store, "member_offers") else None
+    """Render the live sub-agent allowance from the member record (section 3)."""
+    info = None
+    if hasattr(store, "member_offers"):
+        # The first topic the session joined need not be its managed team.
+        info = store.member_offers(agent=agent_key, topic=topics[0]) if topics else None
+        info = info or store.member_offers(agent=agent_key)
     if not info or info.get("offers") is None:
         return (
-            "Sub-agents offered: none recorded.\n"
+            "Sub-agent allowance: none recorded.\n"
             "Your creation message's numbers stand until someone sets them."
         )
-    offers_text = format_offers(info["offers"])
     date_str = format_offers_date(info.get("offers_updated_at"))
     when = f" (last changed {date_str})" if date_str else ""
     return (
-        f"Sub-agents offered{when}: {offers_text}\n"
-        "These numbers replace any in your creation message."
+        f"Sub-agent allowance{when}: {allowance_text(info['offers'])}\n"
+        "These numbers replace any in your creation message. Query: `msg offers`."
     )
 
 

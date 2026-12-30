@@ -73,7 +73,7 @@ const addSync = (a, team) => { a.team = team; };  // as the page's: the form fol
 eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "LAYOUT_PLACED", "CARD_PALETTE", "termId", "layoutCopy", "layoutKey", "layoutState",
        "MACHINE_HOMES_KEY"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
-     + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberFree", "memberFreeChip", "memberStatusText", "memberStatus", "memberPhrase", "limitClass", "limitName", "limitText", "limitTop", "limitFigure", "limitMark", "tokenText", "contextText", "memberDotClass", "memberDot", "memberName", "memberSeen", "memberOpen", "memberUnder", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStateWords", "memberFreeText", "memberHover", "memberRowAttrs", "memberEntry", "managedEntry",
+     + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberFree", "memberFreeChip", "memberStatusText", "memberStatus", "memberPhrase", "limitClass", "limitName", "limitText", "limitTop", "limitFigure", "limitMark", "tokenText", "contextText", "memberDotClass", "memberDot", "memberName", "memberSeen", "memberOpen", "memberAllow", "offersText", "offersSet", "memberUnder", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStateWords", "memberFreeText", "memberHover", "memberRowAttrs", "memberEntry", "managedEntry",
         "renderRoster", "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatCaps", "termChatPrimaryMode", "termChatComposerSync", "speechShow", "termChatMount", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "stateDot", "shellTitle", "shellCard", "teamShells", "shellGone", "machineHome", "machineHomeKeep", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
@@ -142,6 +142,9 @@ const openBtn = name => entry(item(name)).children[0].children[2].children.at(-1
 // The button: always there for a member with a terminal, outlined; an empty cell for one without.
 assert.deepEqual([openBtn("T:Ada").tag, openBtn("T:Ada").className, openBtn("T:Ada").title, openBtn("T:Ada").label],
   ["button", "mopen topen", "Open terminal card", "Open terminal card: Ada"]);
+// Before last seen, beside the free slots: the button of its sub-agent allowance, for a managed member only.
+const allowBtn = name => entry(item(name)).children[0].children[2].children.filter(n => n.className === "mallow");
+assert.deepEqual([allowBtn("T:Ada").length, allowBtn("T:Ada")[0].title, allowBtn("Plain").length], [1, "Sub-agent allowance: not set", 0]);
 assert.deepEqual([openBtn("Plain").tag, openBtn("Plain").className, openBtn("Plain").children.length], ["span", "mopen", 0]);
 assert.equal(entry(item("T:Ada")).title, "");
 assert.equal(entry(item("T:Ada")).cardKey, "member:term:t/ada");

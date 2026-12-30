@@ -35,7 +35,7 @@ from ..adapters.transcript import session_outage
 from ..platform.process import children, parent_and_name
 from ..config import DasteamConfig
 from ..levels import format_free, level_name, load_free, session_level
-from ..offers import format_offers, normalize_offers
+from ..offers import allowance_line, format_offers, normalize_offers
 from ..util import (
     Conflict,
     NotFound,
@@ -205,8 +205,8 @@ def descends_from(pid: int, ancestor: int, *, depth: int = 8) -> bool:
 
 def fill_prompt(template: str, values: Mapping[str, str]) -> str:
     """`template` with its placeholders (PLACEHOLDERS: `{name}`, `{role}`, `{team}`, `{host}`,
-    `{cwd}`, `{level}`, `{free}`, `{listener}`) filled in; other braces stay as they are, so a template may quote
-    code."""
+    `{cwd}`, `{level}`, `{free}`, `{offers}`, `{listener}`) filled in; other braces stay as they are, so a
+    template may quote code."""
     return re.sub(r"\{(" + "|".join(PLACEHOLDERS) + r")\}", lambda m: str(values[m.group(1)]), template)
 
 
@@ -246,6 +246,28 @@ def external_member(member: dict[str, Any]) -> dict[str, Any]:
     """The one member-registration serialization for CLI, bridge and web clients. Launch and join
     authorization read the credential from the store; no external member representation carries it."""
     return {key: value for key, value in member.items() if key != "start_token"}
+
+
+def record_offers(store: Any, topic: str, name: str, offers: Mapping[str, int] | None, *,
+                  actor: str | None = None) -> dict[str, Any]:
+    """Record the sub-agent `offers` of member `name` of managed team `topic` (of any host) as set by
+    `actor`, else the owner, and mail the change to the member once."""
+    sender = (actor or "").strip() or "owner"
+    updated = store.set_managed_member_offers(topic=topic, name=name, offers=normalize_offers(offers), by=sender)
+    text = format_offers(updated.get("offers")) or "none"
+    msg = store.send_message(
+        topic=topic,
+        sender=sender,
+        to=[updated["name"]],
+        kind="notice",
+        subject=f"Sub-agent allowance updated: {text}",
+        body=(
+            f"Your sub-agent allowance in {topic} is now: {text}.\n"
+            "These numbers replace any in your creation message. Query: `msg offers`."
+        ),
+        priority="normal",
+    )
+    return {**updated, "notified_message_id": msg.get("id")}
 
 
 def dasteam_argv() -> list[str]:
@@ -479,27 +501,7 @@ class Managed:
 
     def set_offers(self, name: str, offers: dict[str, int] | None, *, actor: str | None = None) -> dict[str, Any]:
         """Update a managed member's sub-agent `offers` and mail the change to the member once."""
-        team = self.team()
-        member = self.member(name)
-        norm = normalize_offers(offers)
-        updated = self.store.set_managed_member_offers(
-            topic=team["topic"], name=member["name"], offers=norm, by=actor
-        )
-        offers_text = format_offers(updated.get("offers")) if updated.get("offers") is not None else "none"
-        sender = (actor or "").strip() or "owner"
-        msg = self.store.send_message(
-            topic=team["topic"],
-            sender=sender,
-            to=[updated["name"]],
-            kind="notice",
-            subject=f"Sub-agent offers updated: {offers_text}",
-            body=(
-                f"Your sub-agent offers in {team['topic']} are now: {offers_text}.\n"
-                "These numbers replace any in your creation message."
-            ),
-            priority="normal",
-        )
-        return {**updated, "notified_message_id": msg.get("id")}
+        return record_offers(self.store, self.team()["topic"], self.member(name)["name"], offers, actor=actor)
 
     def first_prompt(self, team: dict[str, Any], member: dict[str, Any]) -> str:
         if member.get("prompt"):
@@ -793,10 +795,15 @@ class Managed:
                                              f"{team['topic']})")
                         from_team, from_member = other, m_other
                         break
+        if norm_offers is None and from_member is not None:
+            norm_offers = from_member.get("offers")  # a member keeps its sub-agent allowance in another team
+            kept = {"offers_by": from_member["offers_by"]} if from_member.get("offers_by") else {}
+        else:
+            kept = {}
         self._need_server(team, start_server)
         fields: dict[str, Any] = {"cli": cli, "role": role, "cwd": str(path), "model": model or None,
                                   "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None,
-                                  "host": host, "start_token": secrets.token_urlsafe(24), "offers": norm_offers}
+                                  "host": host, "start_token": secrets.token_urlsafe(24), "offers": norm_offers, **kept}
         running = None
         last = None
         if name is None:
@@ -1278,7 +1285,8 @@ class Managed:
         environment of the host's dasteam (this store) and `DASTEAM_MANAGED`, less any other
         agent's identity. It resumes the member's conversation when it can, with the resume prompt;
         with `fresh`, or when there is none to resume, it starts a new one with the first prompt;
-        with `reset` a new one with the reset prompt."""
+        with `reset` a new one with the reset prompt. A recorded sub-agent allowance, read now, ends
+        each of them."""
         team = self.store.managed_team(topic=topic)
         m = self.store.managed_member(topic=topic, name=name) if team else None
         if team is None or m is None:
@@ -1299,6 +1307,8 @@ class Managed:
                 prompt = self.render_prompt(team.get("resume_template") or DEFAULT_RESUME_TEMPLATE, team, m)
         else:
             prompt = self.first_prompt(team, m)
+        if line := allowance_line(m.get("offers")):
+            prompt = f"{prompt.rstrip()}\n{line}"
         env = {k: v for k, v in self.env.items() if k not in AGENT_IDENTITY_ENV}
         env[MANAGED_ENV] = f"{team['topic']}/{m['name']}"
         env["DASTEAM_HOME"] = str(self.config.home)

@@ -65,7 +65,7 @@ def add_parser(sub: Any) -> None:
     pa.add_argument("--host", metavar="SSH_HOST", help="run its CLI on this configured SSH host (default: this machine)")
     pa.add_argument("--model")
     pa.add_argument("--offers", metavar="MODEL=N,...",
-                    help="sub-agents this member may run, e.g. opus=2,sonnet=3 (0/none to clear)")
+                    help="sub-agent allowance: how many of each model it may run, e.g. opus=2,sonnet=3 (0/none: no sub-agents)")
     pa.add_argument("--prompt", help="this member's first prompt instead of the team's template")
     pa.add_argument("--proxy", nargs="?", const="prod", choices=PROXIES,
                     help="run its CLI through the LLM gateway (default: prod), as its launcher's first argument "
@@ -115,9 +115,9 @@ def add_parser(sub: Any) -> None:
     pr.add_argument("name")
     _team_option(pr)
     pr.add_argument("--force", action="store_true", help="also while the member has not retired")
-    po = ms.add_parser("offers", help="set or update a member's sub-agent offers (mails the change once)")
+    po = ms.add_parser("offers", help="set or update a member's sub-agent allowance (mails the change once)")
     po.add_argument("name")
-    po.add_argument("spec", help="model=count pairs (e.g. opus=2,sonnet=4), or 0/none to clear")
+    po.add_argument("spec", help="model=count pairs (e.g. opus=2,sonnet=4), or 0/none for no sub-agents")
     _team_option(po)
     pl = ms.add_parser("list", help="the managed teams and their members' sessions")
     pl.add_argument("--team")
@@ -255,7 +255,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             res = mg.set_offers(args.name, parse_offers(args.spec), actor=actor)
             offers_str = format_offers(res.get("offers"))
             out = res
-            text = f"{res['name']}: offers set to {offers_str} (mailed #{res['notified_message_id']})"
+            text = f"{res['name']}: sub-agent allowance set to {offers_str} (mailed #{res['notified_message_id']})"
         elif cmd in ("start", "restart"):
             res = getattr(mg, cmd)(args.name, fresh=args.fresh)
             out, text = res, f"{res['name']}: started ({'fresh' if args.fresh else 'resuming'})"

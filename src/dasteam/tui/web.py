@@ -39,7 +39,7 @@ from ..file_links import MACHINE_RE
 from ..managed import websocket
 from ..managed.bridge import FILE_BODY_MAX, FILE_MAX, PROMPT_BODY_MAX, RAW_CSP, RAW_TYPES
 from ..managed.limits import account_limit_readings, account_of, reset_text
-from ..managed.team import CONTROLS, DEFAULT_PROMPT, MOVE_WAIT_S, SSH_HOST_RE, Managed
+from ..managed.team import CONTROLS, DEFAULT_PROMPT, MOVE_WAIT_S, SSH_HOST_RE, Managed, record_offers
 from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
 from ..store.client import RemoteStore
@@ -489,6 +489,17 @@ class Dashboard:
         setting = self.store.set_fan_setting(machine=machine, profile=profile)
         self.wake.set()
         return {"machine": machine, "profile": setting["profile"]}
+
+    def set_allowance(self, *, topic: str, name: str, offers: Any) -> dict[str, Any]:
+        """The person at the page sets the sub-agent allowance of a managed member from its row, as
+        `dasteam managed offers` does: recorded with the owner's name, and mailed to the member. An empty
+        map: no sub-agents. NotFound for no such member."""
+        owner = self._acting_owner("setting a sub-agent allowance")
+        if not isinstance(offers, dict):
+            raise UsageError("offers is an object of model names and counts")
+        done = record_offers(self.store, topic, name, offers, actor=owner)
+        self.wake.set()
+        return {k: done[k] for k in ("name", "offers", "offers_by", "offers_updated_at")}
 
     def managed_teams(self) -> list[dict[str, Any]]:
         """The managed teams for the Terminals section: per member its session as its host
@@ -1399,12 +1410,13 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
             control = re.fullmatch(TERM_RE.pattern + "/control", path)
             save = re.fullmatch(TERM_RE.pattern + "/file", path)
             prompt = re.fullmatch(TERM_RE.pattern + "/prompt", path)
+            allowance = re.fullmatch(TERM_RE.pattern + "/offers", path)
             machine_save = m if (m := FILE_MACHINE_RE.fullmatch(path)) and m.group(1) == "file" else None
             add = re.fullmatch(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/add", path)
             shell_open = SHELLS_RE.fullmatch(path)
             shell_close = re.fullmatch(SHELL_RE.pattern + "/close", path)
             if path not in ("/api/alerts/resolve", "/api/questions/answer", "/api/questions/discuss", "/api/jobs/prio",
-                            "/api/jobs/cancel", "/api/fans/profile") and not any((control, save, prompt, machine_save, add, shell_open, shell_close)):
+                            "/api/jobs/cancel", "/api/fans/profile") and not any((control, save, prompt, allowance, machine_save, add, shell_open, shell_close)):
                 self._json({"error": "not found"}, 404)
                 return
             try:
@@ -1464,9 +1476,12 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                                                  {"action": action, "fresh": fresh}, timeout=60.0)
                     self._json(res, code)
                     return
+                if allowance:
+                    self._json(dash.set_allowance(topic=allowance.group(1).lower(), name=allowance.group(2), offers=req.get("offers")))
+                    return
                 if add:
-                    fields = {k: req[k] for k in ("name", "cli", "role", "cwd", "model", "prompt", "args", "proxy", "host")
-                              if k in req}
+                    fields = {k: req[k] for k in ("name", "cli", "role", "cwd", "model", "prompt", "args", "proxy", "host",
+                                                "offers") if k in req}
                     code, res = dash.bridge_call(add.group(1).lower(), "/add", fields, timeout=MOVE_WAIT_S + 60.0)
                     self._json(res, code)
                     return

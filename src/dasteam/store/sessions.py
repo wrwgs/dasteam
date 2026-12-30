@@ -21,7 +21,7 @@ from ..levels import (
     normalize_free,
     session_level,
 )
-from ..offers import computed_free_from_offers, load_offers
+from ..offers import computed_free_from_offers, load_offers, offers_by
 from ..util import (
     host_name,
     CAPACITY_EXEMPT_ROLES,
@@ -1605,14 +1605,14 @@ class SessionsMixin:
             working = {(r[0], r[1]): int(r[2]) for r in conn.execute(
                 f"SELECT topic, owner, COUNT(*) FROM tasks WHERE state IN ({','.join('?' for _ in WIP_STATES)}) "
                 f"GROUP BY topic, owner", WIP_STATES)} if limits else {}
-            offers_by_agent: dict[str, tuple[dict[str, int], float | None]] = {}
+            offers_by_agent: dict[str, tuple[dict[str, int], float | None, str | None]] = {}
             for r in conn.execute(
-                "SELECT name, offers, offers_updated_at FROM managed_members WHERE offers IS NOT NULL "
+                "SELECT name, offers, offers_updated_at, offers_history FROM managed_members WHERE offers IS NOT NULL "
                 "ORDER BY COALESCE(offers_updated_at, created_at) ASC"
             ).fetchall():
                 parsed_off = load_offers(r["offers"])
                 if parsed_off is not None:
-                    offers_by_agent[str(r["name"]).lower()] = (parsed_off, r["offers_updated_at"])
+                    offers_by_agent[str(r["name"]).lower()] = (parsed_off, r["offers_updated_at"], offers_by(r["offers_history"]))
             sub_models_by_parent: dict[str, list[str | None]] = {}
             if offers_by_agent:
                 for r in conn.execute(
@@ -1662,7 +1662,7 @@ class SessionsMixin:
                     continue
 
             if not is_sub and ag in offers_by_agent:
-                off_map, off_ts = offers_by_agent[ag]
+                off_map, off_ts, offers_who = offers_by_agent[ag]
                 free_levels_val = computed_free_from_offers(
                     self.config.levels, off_map, sub_models_by_parent.get(ag, ())
                 )
@@ -1672,7 +1672,7 @@ class SessionsMixin:
             else:
                 free_levels_val = load_free(sd.get("free_levels"))
                 free_computed = False
-                offers_val = None
+                offers_val = offers_who = None
                 offers_at_val = None
 
             by_agent[ag] = {
@@ -1702,6 +1702,7 @@ class SessionsMixin:
                 "free_computed": free_computed,
                 "offers": offers_val,
                 "offers_updated_at": offers_at_val,
+                "offers_by": offers_who,
                 "standby": sd.get("standby_at") is not None,
                 "standby_by": sd.get("standby_by"),
                 "transcript_path": sd.get("transcript_path"),
