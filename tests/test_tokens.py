@@ -296,21 +296,21 @@ const document = { getElementById: () => button, querySelectorAll: () => [] };
 let activePopup = "tokens"; const setPopup = p => { activePopup = p; };
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^\\}", "ms"))[0];
 const line = name => page.match(new RegExp("^const " + name + " = .*$", "m"))[0].replace("const ", "var ");
-eval([line("inTopic"), ...["tokenText", "spendBy", "tokenTable", "activeModelsBlock", "renderTokens"].map(fn)].join("\n"));
+eval([line("inTopic"), ...["tokenText", "spendBy", "tokenTable", "renderTokens"].map(fn)].join("\n"));
 const row = (topic, member, model, cost, hour = [1000, 2000, 3000, 5000]) => ({ topic, member, model, hour, today: hour.map(n => 2 * n), hour_usd: cost, today_usd: cost == null ? null : 10 * cost });
 const tokens = [row("b", "Bob", "odd", null), row("a", "Ann", "m4", 2), row("a", "Ann", "m8", 12.4), row("b", "Bob", "m8", 20)];
 const s = { tokens, ui: { layout: { left: ["team"], right: ["tokens"] } } };
 const cells = t => t.kids.flatMap(p => p.kids).map(r => r.kids.map(text)), body = () => shown[0].kids[1].kids;
 renderTokens(s);
-assert.deepEqual(cells(shown[0]), [["model", "in", "cached", "out", "~cost"], ["m8", "8K", "4K", "10K", "~$32.40"], ["m4", "4K", "2K", "5K", "~$2.00"],
-  ["odd", "4K", "2K", "5K", "–"], ["total", "16K", "8K", "20K", "~$34.40"]]);
-assert.equal(body()[2].kids[4].attrs.title, "no list price for this model");
+assert.deepEqual(cells(shown[0]), [["model", "now", "in", "cached", "out", "~cost"], ["m8", "", "8K", "4K", "10K", "~$32.40"], ["m4", "", "4K", "2K", "5K", "~$2.00"],
+  ["odd", "", "4K", "2K", "5K", "–"], ["total", "", "16K", "8K", "20K", "~$34.40"]]);
+assert.equal(body()[2].kids[5].attrs.title, "no list price for this model");
 assert.equal(text(shown[1]), "Approximate: API list prices, not a bill.");
 assert.deepEqual([layoutHas.has("tokens"), button.hidden, activePopup], [true, false, "tokens"]);
 assert.deepEqual(cells(body()[0].attrs.card[1]()).slice(1), [["b/Bob", "4K", "2K", "5K", "~$20.00"], ["a/Ann", "4K", "2K", "5K", "~$12.40"]]);
 // Today, one team, and at most five members.
 ui.tokenSpan = "today"; ui.topic = "a"; renderTokens(s);
-assert.deepEqual(cells(shown[0]).slice(1), [["m8", "8K", "4K", "10K", "~$124.00"], ["m4", "8K", "4K", "10K", "~$20.00"], ["total", "16K", "8K", "20K", "~$144.00"]]);
+assert.deepEqual(cells(shown[0]).slice(1), [["m8", "", "8K", "4K", "10K", "~$124.00"], ["m4", "", "8K", "4K", "10K", "~$20.00"], ["total", "", "16K", "8K", "20K", "~$144.00"]]);
 renderTokens({ ...s, tokens: [1, 2, 3, 4, 5, 6].map(n => row("a", "M" + n, "m8", n)) });
 assert.deepEqual(cells(body()[0].attrs.card[1]()).slice(1).map(r => r[0]), ["M6", "M5", "M4", "M3", "M2"]);
 // Nothing in the last hour: the card stays, for today's. No tokens, or not in the layout: no card.
@@ -320,20 +320,19 @@ for (const none of [{ ...s, tokens: [] }, { ...s, tokens: undefined }, { ...s, u
   layoutHas.add("tokens"); renderTokens(none);
   assert.deepEqual([layoutHas.has("tokens"), button.hidden, activePopup], [false, true, null]);
 }
-// Active model counts: shown total and per team even when filtered to one team; omitted when empty.
+// How many run each model now: a column of the table, the filtered team's or the total; names are pruned.
 const active_models = {
   total: [{ model: "claude-opus-5-5", count: 2 }, { model: "gemini-4-neon", count: 1 }],
-  by_team: { b: [{ model: "gemini-4-neon", count: 1 }], a: [{ model: "claude-opus-5-5", count: 2 }] },
+  by_team: { a: [{ model: "claude-opus-5-5", count: 2 }] },
 };
-ui.topic = "a";
-renderTokens({ ...s, tokens: [], active_models });
+const rows = [{ ...row("a", "Ann", "claude-opus-5-5-20261001", 1), model_id: "claude-opus-5-5" }];
+ui.topic = null; renderTokens({ ...s, tokens: rows, active_models });
+assert.deepEqual(cells(shown[0]).slice(1).map(r => r.slice(0, 3)), [["opus-5-5", "2", "4K"], ["4-neon", "1", "0"], ["total", "3", "4K"]]);
+assert.equal(body()[0].attrs.card[0], "tokens:claude-opus-5-5");
+assert.equal(body()[1].attrs.card, undefined);  // no tokens: no members to show
+ui.topic = "a"; renderTokens({ ...s, tokens: [], active_models });
 assert.equal(layoutHas.has("tokens"), true);
-assert.equal(text(shown[0]), "active nowtotal2 × claude-opus-5-5 · 1 × gemini-4-neona2 × claude-opus-5-5b1 × gemini-4-neon");
-assert.equal(text(shown[1]), "no tokens in the last hour");
-assert.equal(text(shown[2]), "Approximate: API list prices, not a bill.");
-renderTokens({ ...s, active_models: { total: [], by_team: {} } });
-assert.equal(shown.length, 2);
-assert.equal(text(shown[1]), "Approximate: API list prices, not a bill.");
+assert.deepEqual(cells(shown[0]).slice(1).map(r => r.slice(0, 2)), [["opus-5-5", "2"], ["total", "2"]]);
 """, str(PAGE)], check=True)
 
 if __name__ == "__main__":

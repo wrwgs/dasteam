@@ -318,18 +318,17 @@ table.tokens tbody tr { border-top: 1px solid var(--line); }
 table.tokens tr.sum { font-weight: 600; } table.tokens tr.sum td { font-weight: inherit; }
 table.tokens tr[data-card]:hover { text-decoration: none; background: var(--chip); }
 .tokennote { padding: 6px 12px 8px; color: var(--muted); font-size: 11px; }
-.tokenactive { padding: 6px 12px 4px; border-bottom: 1px solid var(--line); font-size: 12px; font-variant-numeric: tabular-nums; }
-.tokenactive .acthead { font-size: 11px; color: var(--faint); margin-bottom: 2px; }
-.tokenactive .actrow { display: flex; gap: 8px; line-height: 1.45; }
-.tokenactive .actrow.sum { font-weight: 600; }
-.tokenactive .actlbl { flex: 0 0 auto; color: var(--muted); min-width: 56px; }
-.tokenactive .actrow.sum .actlbl { color: inherit; }
-.tokenactive .actvals { min-width: 0; overflow-wrap: anywhere; }
 table.tokens .num { vertical-align: bottom; }
+/* The models' table: how many run each now, and a name that is cut rather than widen the card. */
+table.tokens :is(th, td).tnow { padding-right: 8px; color: var(--accent); }
+table.tokens.models :is(th, td):first-child { width: 100%; max-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* A narrow card gives up the cached column; then a long model name ellipsizes. */
 @container (max-width: 400px) {
   table.tokens .tcached { display: none; }
   table.tokens :is(th, td):first-child { width: 100%; max-width: 0; }
+  table.tokens.models :is(th, td) { padding-right: 6px; }
+  table.tokens.models :is(th, td):first-child { padding-left: 8px; padding-right: 4px; }
+  table.tokens.models :is(th, td):last-child { padding-right: 8px; }
 }
 /* The table is as wide as its content (the card's width at most), so the figures sit next to the name instead of
    past a stretched name column. */
@@ -2747,35 +2746,28 @@ function spendBy(rows, span, key) {
 }
 // A table of such sums, the highest cost first and those without a price last, at most `limit`;
 // `attrs(sum)`: its row's.
-function tokenTable(head, sums, limit, attrs = () => null, total = null) {
-  const line = (s, a) => el("tr", a, el("td", {}, nameToken(s.key)), el("td", { text: tokenText(s.tokens[0] + s.tokens[2]) }),
+// `counts` (the models' table): the members and sub-agents running each model now, a column of its own.
+function tokenTable(head, sums, limit, attrs = () => null, total = null, counts = null) {
+  const now = s => !counts ? null : el("td", { class: "tnow",
+    text: String((s === total ? [...counts.values()].reduce((a, n) => a + n, 0) : counts.get(s.key)) || "") });
+  const name = s => !counts ? s.key : s.key.replace(/^(claude|gemini)-/, "");
+  const line = (s, a) => el("tr", a, el("td", { title: counts ? s.key : null }, nameToken(name(s))), now(s), el("td", { text: tokenText(s.tokens[0] + s.tokens[2]) }),
     el("td", { class: "tcached", text: tokenText(s.tokens[1]) }), el("td", { text: tokenText(s.tokens[3]) }),
     el("td", { title: !s.unpriced ? null : s.usd == null ? "no list price for this model" : "without the models that have no list price",
                text: s.usd == null ? "–" : "~$" + s.usd.toFixed(2) }));
   sums.sort((a, b) => (b.usd ?? -1) - (a.usd ?? -1) || b.tokens[3] - a.tokens[3]);
-  return el("table", { class: "tokens" },
-    el("thead", {}, el("tr", {}, [head, "in", "cached", "out", "~cost"].map(t => el("th", { scope: "col", class: t === "cached" ? "tcached" : null, text: t })))),
+  const heads = [head, ...(counts ? ["now"] : []), "in", "cached", "out", "~cost"];
+  return el("table", { class: counts ? "tokens models" : "tokens" },
+    el("thead", {}, el("tr", {}, heads.map(t => el("th", { scope: "col", class: t === "cached" ? "tcached" : t === "now" ? "tnow" : null, text: t })))),
     el("tbody", {}, sums.slice(0, limit).map(s => line(s, attrs(s))), total ? line(total, { class: "sum" }) : null));
 }
-// Active model instance counts (members + sub-agents with a live session), total and per team.
-function activeModelsBlock(active) {
-  const total = active?.total || [], byTeam = active?.by_team || {};
-  const teams = Object.keys(byTeam).filter(t => (byTeam[t] || []).length > 0).sort();
-  if (!total.length && !teams.length) return null;
-  const fmt = list => list.map(item => `${item.count} × ${item.model || "unknown"}`).join(" · ");
-  const row = (label, list, cls) => el("div", { class: cls ? "actrow " + cls : "actrow" },
-    el("span", { class: "actlbl", text: label }), el("span", { class: "actvals", text: fmt(list) }));
-  return el("div", { class: "tokenactive" },
-    el("div", { class: "acthead", text: "active now" }),
-    total.length ? row("total", total, "sum") : null,
-    ...teams.map(t => row(t, byTeam[t])));
-}
-// The card is on the page, and in the palette, only while the team shown has tokens or active models: without any it is as
+// The card is on the page, and in the palette, only while the team shown has tokens or a model running: without any it is as
 // if `[web] layout` did not name it, and layoutReconcile keeps its place.
 function renderTokens(s) {
-  const rows = (s.tokens || []).filter(r => inTopic(r.topic)), span = ui.tokenSpan, model = r => r.model || "unknown model";
-  const active = activeModelsBlock(s.active_models);
-  const has = Object.values(s.ui?.layout || {}).flat().includes("tokens") && (rows.some(r => [...r.hour, ...r.today].some(n => n > 0)) || active != null);
+  const rows = (s.tokens || []).filter(r => inTopic(r.topic)), span = ui.tokenSpan, model = r => r.model_id || r.model || "unknown model";
+  const running = (ui.topic ? s.active_models?.by_team?.[ui.topic] : s.active_models?.total) || [];
+  const counts = new Map(running.map(a => [a.model === "unknown" ? "unknown model" : a.model, a.count]));
+  const has = Object.values(s.ui?.layout || {}).flat().includes("tokens") && (rows.some(r => [...r.hour, ...r.today].some(n => n > 0)) || counts.size > 0);
   layoutHas[has ? "add" : "delete"]("tokens");
   document.getElementById("tokensbtn").hidden = !has;
   if (!has && activePopup === "tokens") setPopup(null);
@@ -2783,12 +2775,14 @@ function renderTokens(s) {
     b.classList.toggle("on", b.dataset.span === span);
     b.setAttribute("aria-pressed", String(b.dataset.span === span));
   }
-  const [total] = spendBy(rows, span, () => "total");
+  const sums = spendBy(rows, span, model), none = key => ({ key, usd: null, tokens: [0, 0, 0, 0], unpriced: false });
+  for (const k of counts.keys()) if (!sums.some(x => x.key === k)) sums.push(none(k));  // running, no tokens in this span
+  const total = spendBy(rows, span, () => "total")[0] || none("total");
   const members = key => tokenTable("top members", spendBy(rows.filter(r => model(r) === key), span, r => ui.topic ? r.member : `${r.topic}/${r.member}`), 5);
-  const body = total ? tokenTable("model", spendBy(rows, span, model), Infinity, m => ({ tabindex: "0", card: ["tokens:" + m.key, () => members(m.key)],
-      onfocus: ev => { if (ev.currentTarget.matches(":focus-visible")) showCard(ev.currentTarget); }, onblur: () => leaveCard() }), total)
-      : el("div", { class: "empty", text: "no tokens in the last hour" });
-  replace("tokenbody", ...[active, body, el("div", { class: "tokennote", text: "Approximate: API list prices, not a bill." })].filter(Boolean));
+  replace("tokenbody", sums.length ? tokenTable("model", sums, Infinity, m => !m.tokens.some(n => n > 0) ? null : ({ tabindex: "0", card: ["tokens:" + m.key, () => members(m.key)],
+      onfocus: ev => { if (ev.currentTarget.matches(":focus-visible")) showCard(ev.currentTarget); }, onblur: () => leaveCard() }), total, counts)
+      : el("div", { class: "empty", text: "no tokens in the last hour" }),
+    el("div", { class: "tokennote", text: "Approximate: API list prices, not a bill." }));
 }
 document.getElementById("tokenspan").addEventListener("click", ev => { if (ev.target.dataset.span) { ui.tokenSpan = ev.target.dataset.span; render(); } });
 
