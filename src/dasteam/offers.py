@@ -22,7 +22,7 @@ from typing import Any
 from .levels import LevelTable
 from .util import UsageError
 
-OFFERS_FORM = "--offers opus=2,sonnet=3 (clear: --offers 0 or --offers none)"
+OFFERS_FORM = "e.g. opus=2,sonnet=3 (0 or none: no sub-agents)"
 _MODEL_KEY_RE = re.compile(r"^[A-Za-z0-9._@/-]+$")
 _OFFER_ITEM_RE = re.compile(r"^\s*([A-Za-z0-9._@/-]+)\s*=\s*(\d+)\s*$")
 
@@ -36,7 +36,7 @@ def parse_offers(text: str) -> dict[str, int]:
     for part in s.split(","):
         m = _OFFER_ITEM_RE.fullmatch(part)
         if not m:
-            raise UsageError(f"invalid offers {s!r}: expected model=count pairs, {OFFERS_FORM}")
+            raise UsageError(f"invalid sub-agent allowance {s!r}: expected model=count pairs, {OFFERS_FORM}")
         key = m.group(1).strip().lower()
         count = int(m.group(2))
         if count > 0:
@@ -54,27 +54,27 @@ def normalize_offers(raw: Mapping[Any, Any] | str | None) -> dict[str, int] | No
             try:
                 parsed = json.loads(s)
             except ValueError as e:
-                raise UsageError(f"invalid offers JSON: {e}") from None
+                raise UsageError(f"invalid sub-agent allowance JSON: {e}") from None
             return normalize_offers(parsed)
         return parse_offers(s)
     if not isinstance(raw, Mapping):
-        raise UsageError(f"offers must be a model->count mapping or string: {OFFERS_FORM}")
+        raise UsageError(f"a sub-agent allowance is a model->count mapping or string: {OFFERS_FORM}")
     out: dict[str, int] = {}
     for k, v in raw.items():
         key = str(k or "").strip().lower()
         if not key or not _MODEL_KEY_RE.fullmatch(key):
-            raise UsageError(f"invalid offer model {k!r}: {OFFERS_FORM}")
+            raise UsageError(f"invalid sub-agent model {k!r}: {OFFERS_FORM}")
         if isinstance(v, bool) or not isinstance(v, int):
             try:
                 if isinstance(v, bool):
                     raise ValueError("bool")
                 count = int(v)
             except (TypeError, ValueError):
-                raise UsageError(f"invalid offer count {v!r} for {key!r}: expected non-negative integer") from None
+                raise UsageError(f"invalid sub-agent count {v!r} for {key!r}: expected non-negative integer") from None
         else:
             count = v
         if count < 0:
-            raise UsageError(f"offer count for {key!r} must be 0 or more, not {count}")
+            raise UsageError(f"sub-agent count for {key!r} must be 0 or more, not {count}")
         if count > 0:
             out[key] = out.get(key, 0) + count
     return out
@@ -88,6 +88,16 @@ def format_offers(offers: Mapping[str, int] | None) -> str:
     if not norm:
         return "none"
     return ", ".join(f"{k}={norm[k]}" for k in sorted(norm))
+
+
+def allowance_text(offers: Mapping[str, int] | None) -> str:
+    """The allowance as a member reads it: `opus=2, sonnet=3`, `no sub-agents` for `{}`, `""` for `None`."""
+    return "no sub-agents" if offers is not None and not normalize_offers(offers) else format_offers(offers)
+
+
+def allowance_line(offers: Mapping[str, int] | None) -> str:
+    """The line that ends a managed member's prompts; `""` when no allowance is recorded."""
+    return "" if offers is None else f"Sub-agent allowance: {allowance_text(offers)} (query: `msg offers`)."
 
 
 def offers_json(offers: Mapping[str, int] | None) -> str | None:

@@ -30,6 +30,7 @@ How members join, wait, talk, take tasks and hand work on. The `team` skill teac
 | `msg status "line"`, `msg status --history` | Presence line, with its history |
 | `msg task add\|update\|move\|list\|show`, `msg brief ID` | The task board and backlog; a task's brief for its owner |
 | `msg who`, `msg digest`, `msg thread ID`, `msg search Q` | Roster, catch-up, a thread, full-text search |
+| `msg offers [MODEL=N,...]` | Your sub-agent allowance and how many run; with numbers, record what the owner gave you ([managed](managed.md#the-sub-agent-allowance)) |
 | `msg limit`, `msg quiet`, `msg standby`, `msg takeover` | Manager (and architect) controls: WIP limit, low-traffic members, no work for free slots, hand a member's work on |
 | `msg leave`, `msg retire "outcome"` | Leave; retire ends the session (a sub-agent's is removed) |
 | `msg ask-owner "question" [--file PATH] [--options A,B]` | A decision only the owner can make, shown as Markdown on the dashboard until answered ([dashboard](dashboard.md#owner-questions)) |

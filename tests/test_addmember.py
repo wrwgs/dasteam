@@ -67,7 +67,7 @@ const localStorage = {
 const snap = { token: "page-secret-not-for-storage" };
 let activePopup = "addmember";
 const setPopup = x => { activePopup = x; };
-eval(fn("el") + "\n" + ["addRead", "addSaved", "addWrite", "addCard", "addPromptNote", "addSync", "submitAdd", "addBrowse", "addForgetBrowse", "termGet", "termPost"].map(fn).join("\n"));
+eval(fn("el") + "\n" + ["addRead", "addSaved", "addWrite", "addCard", "addOffersField", "addOfferRow", "addOfferDrop", "addOffers", "addOffersNote", "offersText", "offerModel", "addPromptNote", "addSync", "submitAdd", "addBrowse", "addForgetBrowse", "termGet", "termPost"].map(fn).join("\n"));
 const team = (topic, template) => ({ topic, host: "host", clis: ["claude"], proxies: [], proxy_clis: ["claude"], ssh_hosts: ["box"], prompt_template: template });
 const calls = [], posted = [];
 const listings = {
@@ -160,6 +160,36 @@ assert.equal(posted.at(-1)[1].name, null);
 fill(first, "/work/t", first.template);
 await submitAdd(first);
 assert.equal(posted.at(-1)[1].name, "NewMember");
+
+// The sub-agent allowance: none sent without entries; entries of one model add up, a blank one is dropped
+// when the dialog closes, and the choice is remembered for the team.
+assert.equal("offers" in posted.at(-1)[1], false);
+assert.equal(first.offerSum.textContent, "not set");
+let shown = 0; first.offerDialog.showModal = () => { shown++; }; first.offerDialog.close = () => first.offerDialog.on.close();
+await first.offerButton.on.click();
+assert.deepEqual([shown, first.offerRows.length], [1, 1]);
+const enter = (r, model, count) => { r.model.value = model; r.count.value = count; r.count.on.input(); };
+enter(first.offerRows[0], " Astra ", "2");
+enter(addOfferRow(first), "sol", "3");
+enter(addOfferRow(first), "sol", "1");
+addOfferRow(first);
+await button(first.offerDialog, /^done$/i).on.click();
+assert.equal(first.offerRows.length, 3);
+assert.equal(first.offerSum.textContent, "astra 2, sol 4");
+fill(first, "/work/t", first.template);
+await submitAdd(first);
+assert.deepEqual(posted.at(-1)[1].offers, { astra: 2, sol: 4 });
+assert.deepEqual(saved().t.offers, { astra: 2, sol: 4 });
+const again = addCard(t);
+assert.equal(again.offerSum.textContent, "astra 2, sol 4");
+await again.offerRows[0].box.all().find(n => n.tag === "button").on.click();
+assert.equal(again.offerSum.textContent, "sol 4");
+enter(again.offerRows[0], "sol", "0");
+assert.deepEqual([addOffers(again), again.offerSum.textContent], [{ sol: 0 }, "no sub-agents"]);
+enter(again.offerRows[0], "sol", "");  // no number: the host refuses it
+assert.deepEqual(addOffers(again), { sol: "" });
+assert.deepEqual(["claude-opus-5-5", "claude-fable-5-2[1m]", "gpt-5.6-astra", "Gemini 4 Neon (Medium)", "opus", "gpt-4o"].map(offerModel),
+                 ["opus", "fable", "astra", "neon", "opus", "gpt-4o"]);
 
 // With no remembered directory the bridge starts at the host user's home (the empty path).
 const home = addCard(team("home", "Home template"));

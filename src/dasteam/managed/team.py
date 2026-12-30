@@ -35,7 +35,7 @@ from ..adapters.transcript import session_outage
 from ..platform.process import children, parent_and_name
 from ..config import DasteamConfig
 from ..levels import format_free, level_name, load_free, session_level
-from ..offers import format_offers, normalize_offers
+from ..offers import allowance_line, format_offers, normalize_offers
 from ..util import (
     Conflict,
     NotFound,
@@ -205,8 +205,8 @@ def descends_from(pid: int, ancestor: int, *, depth: int = 8) -> bool:
 
 def fill_prompt(template: str, values: Mapping[str, str]) -> str:
     """`template` with its placeholders (PLACEHOLDERS: `{name}`, `{role}`, `{team}`, `{host}`,
-    `{cwd}`, `{level}`, `{free}`, `{listener}`) filled in; other braces stay as they are, so a template may quote
-    code."""
+    `{cwd}`, `{level}`, `{free}`, `{offers}`, `{listener}`) filled in; other braces stay as they are, so a
+    template may quote code."""
     return re.sub(r"\{(" + "|".join(PLACEHOLDERS) + r")\}", lambda m: str(values[m.group(1)]), template)
 
 
@@ -492,10 +492,10 @@ class Managed:
             sender=sender,
             to=[updated["name"]],
             kind="notice",
-            subject=f"Sub-agent offers updated: {offers_text}",
+            subject=f"Sub-agent allowance updated: {offers_text}",
             body=(
-                f"Your sub-agent offers in {team['topic']} are now: {offers_text}.\n"
-                "These numbers replace any in your creation message."
+                f"Your sub-agent allowance in {team['topic']} is now: {offers_text}.\n"
+                "These numbers replace any in your creation message. Query: `msg offers`."
             ),
             priority="normal",
         )
@@ -793,6 +793,8 @@ class Managed:
                                              f"{team['topic']})")
                         from_team, from_member = other, m_other
                         break
+        if norm_offers is None and from_member is not None:
+            norm_offers = from_member.get("offers")  # a member keeps its sub-agent allowance in another team
         self._need_server(team, start_server)
         fields: dict[str, Any] = {"cli": cli, "role": role, "cwd": str(path), "model": model or None,
                                   "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None,
@@ -1278,7 +1280,8 @@ class Managed:
         environment of the host's dasteam (this store) and `DASTEAM_MANAGED`, less any other
         agent's identity. It resumes the member's conversation when it can, with the resume prompt;
         with `fresh`, or when there is none to resume, it starts a new one with the first prompt;
-        with `reset` a new one with the reset prompt."""
+        with `reset` a new one with the reset prompt. A recorded sub-agent allowance, read now, ends
+        each of them."""
         team = self.store.managed_team(topic=topic)
         m = self.store.managed_member(topic=topic, name=name) if team else None
         if team is None or m is None:
@@ -1299,6 +1302,8 @@ class Managed:
                 prompt = self.render_prompt(team.get("resume_template") or DEFAULT_RESUME_TEMPLATE, team, m)
         else:
             prompt = self.first_prompt(team, m)
+        if line := allowance_line(m.get("offers")):
+            prompt = f"{prompt.rstrip()}\n{line}"
         env = {k: v for k, v in self.env.items() if k not in AGENT_IDENTITY_ENV}
         env[MANAGED_ENV] = f"{team['topic']}/{m['name']}"
         env["DASTEAM_HOME"] = str(self.config.home)

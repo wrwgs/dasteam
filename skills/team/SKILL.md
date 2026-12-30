@@ -71,6 +71,8 @@ A sub-agent is a team member named `<You>.<name>`. It starts with a fresh contex
 | When | Do | Never |
 |---|---|---|
 | Writing the launch prompt | The one line above, first in the prompt: Claude Code, Codex and agy refuse a launch without it, and the sub-agent's calls until it has joined (their own helpers, such as Explore and research, pass). Codex with a `task_name`: `<name>` | Join, wait or retire instructions of your own; "load the skills" (the brief tells it to, and which) |
+| You need to know how many sub-agents of which model you may run | `msg offers`: your allowance and what runs | Guessing, or numbers from an old message |
+| The owner changes those numbers in your chat | Record them: `msg offers opus=2,sonnet=4` (`0`: none) | Recording numbers the owner did not give |
 | It registered | Nothing | A go-ahead or confirmation mail |
 | It finished | Read its result mail; remove its scratch trees or rename the kept ones to `<You>-<purpose>` | Leaving its trees under its name |
 | It is stuck or silent | `msg task show <id>`, its status in `msg who`; one mail to it | Redoing its work beside it |

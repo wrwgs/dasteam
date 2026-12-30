@@ -1465,8 +1465,8 @@ def make_handler(dash: Dashboard, allowed_hosts: frozenset[str]) -> type[BaseHTT
                     self._json(res, code)
                     return
                 if add:
-                    fields = {k: req[k] for k in ("name", "cli", "role", "cwd", "model", "prompt", "args", "proxy", "host")
-                              if k in req}
+                    fields = {k: req[k] for k in ("name", "cli", "role", "cwd", "model", "prompt", "args", "proxy", "host",
+                                                "offers") if k in req}
                     code, res = dash.bridge_call(add.group(1).lower(), "/add", fields, timeout=MOVE_WAIT_S + 60.0)
                     self._json(res, code)
                     return

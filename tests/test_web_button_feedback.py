@@ -552,6 +552,7 @@ eval([
   fn("shellOpen"),
   fn("shellClose"),
   fn("submitAdd"),
+  fn("addOffers"),
 ].join("\n"));
 
 const lastToast = () => byId.toast.children.at(-1);

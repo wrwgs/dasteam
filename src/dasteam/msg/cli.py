@@ -43,7 +43,7 @@ from ..store.questions import normalize_owner_text, validate_owner_paragraphs
 from ..subagents import unserved
 from .. import identity
 from ..cli_common import StrictParser, run
-from ..offers import has_recorded_offers
+from ..offers import allowance_text, count_running_by_offer, has_recorded_offers, parse_offers
 from ..util import (
     host_name,
     NotFound,
@@ -806,6 +806,10 @@ def build_parser() -> MsgParser:
     pwh.add_argument("--since", default="12h")
     pwh.add_argument("--all", action="store_true")
 
+    pof = sub.add_parser("offers", help="your sub-agent allowance and how many run; with MODEL=N,... record a new one")
+    pof.add_argument("spec", nargs="*", metavar="MODEL=N,...",
+                     help="the allowance the owner gave you, e.g. opus=2,sonnet=4 (0 or none: no sub-agents)")
+
     # digest
     pdg = sub.add_parser("digest", help="1-line-per-thread catchup")
     pdg.add_argument("--since", default="1h")
@@ -1150,6 +1154,40 @@ def cmd_leave_retire(*, args, cmd, config, store, tz) -> int | None:
 def cmd_brief(*, args, cmd, config, store, tz) -> int | None:
     """`brief`."""
     print(_linkify_tty(config, _brief(store, config, args.task_id)))
+    return 0
+
+
+def cmd_offers(*, args, cmd, config, store, tz) -> int | None:
+    """`offers`: the caller's sub-agent allowance (a sub-agent's: its parent's), or record a new one."""
+    agent, _, _, _ = _resolve_identity(store, config, args, require_agent=True, require_topic=False)
+    parent = str(agent).split(".", 1)[0]
+    offers = None
+    if args.spec:
+        if "." in str(agent):
+            raise UsageError(f"{agent} is a sub-agent: only {parent} records its allowance")
+        spec = " ".join(args.spec).strip()
+        if not spec:
+            raise UsageError("msg offers MODEL=N,... (0 or none: no sub-agents)")
+        offers = parse_offers(spec)
+    # Without --topic the record the launch guard reads.
+    info = store.member_offers(agent=parent, topic=args.topic[0] if args.topic else None)
+    if info is None:
+        raise UsageError(f"{parent} is not a member of a managed team: it has no recorded sub-agent allowance")
+    if offers is not None:
+        done = store.set_managed_member_offers(topic=info["topic"], name=info["name"], offers=offers, by=agent)
+        info = {k: done[k] for k in info}
+    offers = info["offers"]
+    models = [s.get("model") for s in store.subagent_sessions(parent=parent)]
+    running = count_running_by_offer(offers or {}, models)
+    if args.json:
+        _emit_json({**info, "running": running, "running_total": len(models)})
+        return 0
+    if offers:
+        text = ", ".join(f"{k}={offers[k]} ({running.get(k, 0)} running)" for k in sorted(offers))
+    else:
+        text = allowance_text(offers) or "not recorded (record it: `msg offers opus=2,sonnet=4`)"
+    other = len(models) - sum(running.values())
+    print(f"{info['name']}: sub-agent allowance {text}" + (f"; {other} running outside it" if other and offers is not None else ""))
     return 0
 
 
@@ -2037,6 +2075,7 @@ COMMANDS = {
     "leave": cmd_leave_retire,
     "retire": cmd_leave_retire,
     "brief": cmd_brief,
+    "offers": cmd_offers,
     "status": cmd_status,
     "scratch": cmd_scratch,
     "takeover": cmd_takeover,
