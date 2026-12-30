@@ -76,7 +76,7 @@ from .capabilities import needs_reason
 from .gittree import joined_identity
 from .checkout import charge_key
 from .manifest import derive, write_sets_overlap
-from .mem_spread import W_ALL, Fit, MemSpread, kill_widens, rows_version, run_id
+from .mem_spread import FEW_MIN, W_ALL, Fit, MemSpread, kill_widens, rows_version, run_id
 from .private_typicals import PrivateTypicals
 from .workload_model import model_profile
 
@@ -291,7 +291,7 @@ class History:
         self.rows = list(rows or [])
         self.cfg = cfg if cfg is not None else QueueConfig()
         self.spread = MemSpread(self.cfg.mem_exceed_target)
-        self._private = PrivateTypicals(self._exact_keys, self._private_contribution)
+        self._private = PrivateTypicals(self._exact_keys, self._row_levels, self._private_contribution)
         self.private_spread = MemSpread(
             self.cfg.mem_exceed_target, peak="private_peak_v1_gib", typicals=self._private_typicals)
         self._global_private: tuple[tuple[Any, ...], tuple[float, int, float] | None] | None = None
@@ -354,27 +354,50 @@ class History:
             got = kept[what] = (version, derive(rows))
         return got[1]
 
-    def row_memory_key(self, row: dict[str, Any]) -> str:
-        """The memory key of a stored run: its workload when `memory_key` would key a shard of its
-        profile (its family's, `model_profile`: a stored run has no `profile`) by it, else its
-        command. The only place that decides it for runs: `_exact_keys` files a run under it and
-        the private typicals score a run against it (`PrivateTypicals`)."""
-        workload = row.get("key_workload") if self.cfg.workload_enabled(model_profile(row)) else None
-        return workload or row["key_exact"]
+    def _memory_levels(self, profile: str | None, rec: Mapping[str, Any]) -> tuple[tuple[str, int], ...]:
+        """The memory keys of a run or shard `rec` of `profile`, in the order they are asked, each with
+        the measured runs it must have to be taken; the last is taken whatever it has. A tagged one
+        of a profile whose shards are keyed by their workload from the first run
+        (`QueueConfig.workload_enabled`) has its workload alone; of any other profile its workload
+        from `FEW_MIN` measured runs on, until then its command. Untagged, without a profile (a
+        stored apply row may carry its writer's tag), or with `workload_identity` off: its command.
+        The only place that decides it, for shards (`memory_key`), for the filing of runs
+        (`_exact_keys`) and for the typicals they are scored against (`PrivateTypicals`)."""
+        command, workload = rec["key_exact"], rec.get("key_workload")
+        if not workload or not self.cfg.workload_identity:
+            return ((command, 1),)
+        if self.cfg.workload_enabled(profile):
+            return ((workload, 1),)
+        return ((command, 1),) if profile is None else ((workload, FEW_MIN), (command, 1))
+
+    def _row_levels(self, row: Mapping[str, Any]) -> tuple[tuple[str, int], ...]:
+        """`_memory_levels` of a stored run (its family's profile, `model_profile`: it has no `profile`)."""
+        return self._memory_levels(model_profile(row), row)
 
     def _exact_keys(self, row: dict[str, Any]) -> tuple[str, ...]:
-        """The keys a run is filed under: its command, then its `row_memory_key` when that differs."""
-        key = self.row_memory_key(row)
-        return (row["key_exact"],) if key == row["key_exact"] else (row["key_exact"], key)
+        """The keys a run is filed under: its command, then its workload when that may be its memory key."""
+        command, key = row["key_exact"], self._row_levels(row)[0][0]
+        return (command,) if key == command else (command, key)
+
+    def _measured(self, r: dict[str, Any]) -> bool:
+        """Whether a run counts towards the measured runs of its workload: it has the size its
+        reservation is made from, the private peak under private admission."""
+        return self._private_contribution(r)[0] is not None if self.cfg.private_memory_admission else self._typical_row(r)
 
     def memory_key(self, spec: dict[str, Any]) -> str:
-        if self.cfg.workload_enabled(spec.get("profile")):
-            return spec.get("key_workload") or spec["key_exact"]
-        return spec["key_exact"]
+        """The key whose runs the memory of shard `spec` is planned by (`_memory_levels`). O(1) while
+        no run of its workload was recorded or left the window."""
+        *levels, (key, _) = self._memory_levels(spec.get("profile"), spec)
+        for workload, least in levels:
+            if self._of_runs(False, workload, "measured", lambda rows: len(_last(rows, self._measured, FEW_MIN))) >= least:
+                return workload
+        return key
 
     def shard_inputs_version(self, spec: dict[str, Any]) -> tuple[Any, ...]:
+        """The version of the runs an estimate of `spec` is made from: `inputs_version` of its command,
+        and of its workload where that is its memory key or becomes it with enough runs."""
         legacy = self.inputs_version(spec["key_exact"], spec["key_family"])
-        memory = self.memory_key(spec)
+        memory = self._memory_levels(spec.get("profile"), spec)[0][0]
         if memory == spec["key_exact"]:
             return legacy
         return (*legacy, memory, *self.inputs_version(memory, spec["key_family"]))

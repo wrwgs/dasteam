@@ -5,8 +5,9 @@
 its peak against (`MemSpread`, `scheduler.History`).
 
 The rule is that of `History.private_admission_profile`: the median of the last `WINDOW` private
-peaks of the run's memory key before it, when that key has one and a run with an adjusted mapped
-figure before it; else those of its family, when it has `FAMILY_LEAST` of them and such a figure;
+peaks before it of the run's workload, where its memory is planned by that, and else of its command
+(`History._memory_levels`: each with the peaks it must have), when that key has them and a run with an adjusted
+mapped figure before it; else those of its family, when it has `FAMILY_LEAST` of them and such a figure;
 else none, and the run is not scored. The median is floored at 0.25 GiB and rounded to 3 decimals,
 as a planned typical is.
 
@@ -58,13 +59,16 @@ class _Key:
 
 
 class PrivateTypicals:
-    """The private typicals of the runs of one history. `keys_of(row)`: the keys it is filed under,
-    its memory key last; `adds(row)`: its private peak, if it adds one, and whether it adds an
+    """The private typicals of the runs of one history. `keys_of(row)`: the keys it is filed under;
+    `levels_of(row)`: those its typical is made from, in the order they are asked, each with the
+    private peaks it must have; `adds(row)`: its private peak, if it adds one, and whether it adds an
     adjusted mapped figure."""
 
     def __init__(self, keys_of: Callable[[Row], Sequence[str]],
+                 levels_of: Callable[[Row], Sequence[tuple[str, int]]],
                  adds: Callable[[Row], tuple[float | None, bool]]) -> None:
         self._keys_of = keys_of
+        self._levels_of = levels_of
         self._adds = adds
         self._exact: dict[str, _Key] = {}
         self._family: dict[str, _Key] = {}
@@ -127,7 +131,7 @@ class PrivateTypicals:
         return got
 
     def _make(self, row: Row, at: int) -> tuple[float | None, float]:
-        for key, least in ((self._exact.get(self._keys_of(row)[-1]), 1),
+        for key, least in (*((self._exact.get(k), least) for k, least in self._levels_of(row)),
                            (self._family.get(row["key_family"]), FAMILY_LEAST)):
             got = None if key is None else key.typical(at, least)
             if got is not None:
