@@ -450,3 +450,17 @@ def code_commit() -> str | None:
             pass
         _CODE_COMMIT.append(commit)
     return _CODE_COMMIT[0]
+
+
+def tcp_address(text: str) -> tuple[str, int, int]:
+    """`<IP address>:<port>` or `<IP address>:<first port>-<last port>`: one fetch takes one port."""
+    host, _, ports = text.rpartition(":")
+    first, _, last = ports.partition("-")
+    try:
+        socket.inet_aton(host)
+        lo, hi = int(first), int(last or first)
+    except (OSError, ValueError):
+        raise ValueError(f"{text!r} is not <IPv4 address>:<port>[-<last port>]") from None
+    if host.count(".") != 3 or not 0 < lo <= hi < 65536:
+        raise ValueError(f"{text!r} is not <IPv4 address>:<port>[-<last port>]")
+    return host, lo, hi

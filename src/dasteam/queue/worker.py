@@ -41,7 +41,7 @@ from ..platform.thermal import ThermalHistory
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, atomic_write_text, code_commit, host_name, now_ts
-from . import archive, attempt_files, cache_prune, checkouts, gittree, source
+from . import archive, archive_link, attempt_files, cache_prune, checkouts, gittree, source
 from .bell import Bell, dispatcher_bell, ring, worker_bell
 from .capabilities import Prober
 from .queue_cpu import QueueCpuMeter
@@ -207,6 +207,7 @@ class QueueWorker:
         # servers over ssh (`archive`); evicted here under `archive_cache_gib`, never one the
         # dispatcher lists as in use (`archives_in_use` of its command).
         self.archive_dir = self.checkouts_dir / ARCHIVES
+        archive_link.publish(self.archive_dir, config.machine.archive_tcp, config.machine.archive_tcp_bind)
         self._archives_evicted_at = 0.0
         # `cache_dirs`: this host's Lake caches, pruned under `cache_cap_gib` (`cache_prune`).
         self.cache_dirs = [str(d) for d in (cache_dirs or [])]
@@ -1160,7 +1161,8 @@ class QueueWorker:
         if self.config.machine.ssh:
             # Where other servers fetch this one's archives from (`archive.source_command`).
             state["archive"] = {"ssh": self.config.machine.ssh, "dir": str(self.archive_dir),
-                                "python": sys.executable, "path": str(Path(archive.__file__).resolve().parents[2])}
+                                "python": sys.executable, "path": str(Path(archive.__file__).resolve().parents[2]),
+                                "serve": True}
         if (isinstance(self.store, RemoteStore) and self._events_ready.is_set() and self.config.url
                 and self.config.url.startswith(("http://", "https://"))):
             # Advertise only once the event stream is connected: an earlier command push would be

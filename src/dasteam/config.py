@@ -18,6 +18,7 @@ from typing import Any
 
 from .levels import LevelTable
 from .prices import PriceTable
+from .util import tcp_address
 
 UNSAFE_SQLITE_FSTYPES = frozenset({
     "virtiofs",
@@ -373,6 +374,12 @@ class MachineConfig:
     fetch the build archives its build server packed (`queue/archive.py`); None: it packs none
     for others.
 
+    `archive_tcp`: the address (`<IPv4 address>:<port>-<last port>`) on which this machine serves
+    its archives by plain TCP to a fetch that asked over `ssh` (`queue/archive_link.py`): for a
+    link between the machines alone, faster than ssh; None: ssh only. `archive_tcp_bind`: the
+    address to listen on instead, where the other one is not this system's (a container with
+    published ports).
+
     `name`: this machine's one name (`machine_name`): where the jobs submitted here are applied,
     what its worker is called, what the dashboard and the run records call the dispatcher's host;
     by default its short host name. A container is not a machine: what is one per container (the
@@ -392,6 +399,8 @@ class MachineConfig:
     exclusive: bool = False
     only: list[str] = field(default_factory=list)
     ssh: str | None = None
+    archive_tcp: str | None = None
+    archive_tcp_bind: str | None = None
     name: str = field(default_factory=lambda: default_local_name())
     checkouts: str | None = None
     cache_dirs: list[str] = field(default_factory=list)
@@ -455,6 +464,14 @@ def _machine_cfg(raw: Any, queue_raw: Any = None, queues_raw: Any = None) -> Mac
     ssh = raw.get("ssh")
     if ssh is not None and (not isinstance(ssh, str) or not ssh.strip() or ssh.strip().startswith("-")):
         raise ValueError(f"machine.ssh must be the address other machines reach this one by (user@host), not {ssh!r}")
+    archive_tcp, archive_tcp_bind = raw.get("archive_tcp"), raw.get("archive_tcp_bind")
+    if archive_tcp is not None:
+        try:
+            tcp_address(str(archive_tcp))
+        except ValueError as e:
+            raise ValueError(f"machine.archive_tcp: {e}") from None
+    if archive_tcp_bind is not None and (not isinstance(archive_tcp_bind, str) or not archive_tcp_bind.strip()):
+        raise ValueError(f"machine.archive_tcp_bind must be an address to listen on, not {archive_tcp_bind!r}")
     keep_awake = raw.get("keep_awake", True)
     if not isinstance(keep_awake, bool):
         raise ValueError(f"machine.keep_awake must be true or false, not {keep_awake!r}")
@@ -462,6 +479,7 @@ def _machine_cfg(raw: Any, queue_raw: Any = None, queues_raw: Any = None) -> Mac
                          env={k: os.path.expanduser(v) for k, v in env.items()}, **env_names, exclusive=exclusive,
                          only=sorted({n.strip() for n in only}),
                          ssh=ssh.strip() if ssh else None, name=(name or "").strip() or default_local_name(),
+                         archive_tcp=archive_tcp, archive_tcp_bind=archive_tcp_bind,
                          checkouts=os.path.expanduser(checkouts) if checkouts else None,
                          cache_dirs=[os.path.expanduser(d) for d in dirs], cache_cap=cap,
                          keep_awake=keep_awake, notes=notes)
