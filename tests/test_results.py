@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -27,7 +28,7 @@ from unittest import mock
 
 from dasteam.config import MachineConfig, QueueConfig, load_config
 from dasteam.platform.metrics import HostMetrics
-from dasteam.queue import cli, dispatcher, results, source
+from dasteam.queue import checkouts, cli, dispatcher, results, runner, source
 from dasteam.queue.dispatcher import REMOTE_HOST_PREFIX, Dispatcher
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import (
@@ -100,6 +101,103 @@ def _git_state(ws: Path) -> tuple[bytes, str, str, str]:
 # -- the result functions alone ------------------------------------------------------------------
 
 COORDINATOR = "coordinator"  # the coordinator's build server (`Cluster`)
+
+
+class TestCheckoutLock(_Case):
+    """What a shard's runner does under its checkout's lock: no fetch, no push, and alone only what
+    changes the checkout (6313)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        ws = _repo(self.tmp / "ws", {**_workspace_files(), "two/a": "a"})
+        snap, why = source.snapshot(ws, self.git_root, ensure_project=coordinator(self.git_root),
+                                    max_untracked_bytes=2**20, max_untracked_total_bytes=2**30)
+        assert snap is not None, why
+        self.snap = snap
+        self.pool = checkouts.CheckoutPool(self.tmp / "trees", str(self.git_root), limit=2)
+        self.top, _ = self.pool.prepare("j1", snap.project, snap.commit, sync=True)
+        self.tree = {"checkout": True, "checkouts": str(self.pool.root), "url": str(self.git_root), "job": "j1",
+                     "source": {"project": snap.project, "commit": snap.commit}}
+
+    def spec(self, shard: str, path: str, overlays: list[dict] | None = None) -> dict:
+        return {"job_id": "j1", "shard_id": shard, "tree": self.tree, "writes_back": {
+            "paths": [path], "job_paths": ["res", "two"], "overlays": overlays or [], "commit": self.snap.commit,
+            "ref": results.result_ref("j1", shard, 1), "max_file_bytes": 2**20, "max_total_bytes": 2**30}}
+
+    def before(self, spec: dict, spent: dict[str, float] | None = None) -> None:
+        self.assertIsNone(runner._checkout_before(self.tree, spec, spec["writes_back"], str(self.top), spent))
+
+    def back(self, spec: dict) -> dict:
+        receipt: dict = {"exit_code": 0}
+        runner._writes_back(spec, receipt, {"path": str(self.top)}, self.tmp / "log")
+        self.assertNotIn("result_error", receipt)
+        return receipt["result"]
+
+    def beside(self, target) -> bool:
+        """Whether `target`, on a thread of its own, ends while the caller goes no further."""
+        t = threading.Thread(target=target, daemon=True)
+        t.start()
+        t.join(10)
+        return not t.is_alive()
+
+    def test_a_shard_that_changes_the_checkout_does_not_wait_for_a_siblings_push(self) -> None:
+        self.before(self.spec("W1", "res"))
+        (self.top / "res" / "new.txt").write_text("n")
+        (self.top / "two" / "a").write_text("left by an attempt before")
+        ended: list[bool] = []
+        real = results._push
+
+        def push(*args: object) -> None:
+            ended.append(self.beside(lambda: self.before(self.spec("W2", "two"))))
+            real(*args)
+
+        with mock.patch.object(results, "_push", push):
+            got = self.back(self.spec("W1", "res"))
+        self.assertEqual((ended, got["files"]), ([True], [["A", "res/new.txt"]]))
+        self.assertEqual((self.top / "two" / "a").read_text(), "a")
+        bare = source.bare_path(self.git_root, self.snap.project)
+        self.assertEqual(_git(bare, "rev-parse", results.result_ref("j1", "W1", 1)).strip(), got["commit"])
+
+    def test_a_shard_does_not_wait_while_a_sibling_fetches_the_results_it_applies(self) -> None:
+        (self.top / "res" / "new.txt").write_text("n")
+        first = self.back(self.spec("W1", "res"))
+        (self.top / "res" / "new.txt").unlink()
+        ended: list[bool] = []
+        real = checkouts.CheckoutPool.fetch
+
+        def fetch(pool: checkouts.CheckoutPool, project: str, commit: str) -> Path:
+            ended.append(self.beside(lambda: self.back(self.spec("W3", "two"))))
+            return real(pool, project, commit)
+
+        with mock.patch.object(checkouts.CheckoutPool, "fetch", fetch):
+            self.before(self.spec("W2", "two", [{"commit": first["commit"], "paths": ["res"]}]))
+        self.assertEqual(ended, [True])
+        self.assertEqual((self.top / "res" / "new.txt").read_text(), "n")
+        self.assertEqual(self.pool.applied("j1"), {first["commit"]})
+
+    def test_a_writer_takes_the_checkout_alone_only_to_restore_its_declared_paths(self) -> None:
+        with self.pool.job_lock("j1", shared=True):  # a sibling makes its result
+            self.assertTrue(self.beside(lambda: self.before(self.spec("W1", "res"))))
+        res, asked = self.top / "res", []
+        real = checkouts.CheckoutPool.job_lock
+
+        def job_lock(pool: checkouts.CheckoutPool, job: str, *, shared: bool = False):
+            asked.append(shared)
+            return real(pool, job, shared=shared)
+
+        leftovers = {"changed": lambda: (res / "b.txt").write_text("partial"), "deleted": (res / "c.txt").unlink,
+                     "new": lambda: (res / "new.txt").write_text("n"), "directory": (res / "empty").mkdir,
+                     "mode": lambda: os.chmod(res / "tool.sh", 0o755)}
+        for what, leave in leftovers.items():
+            with self.subTest(what), mock.patch.object(checkouts.CheckoutPool, "job_lock", job_lock):
+                asked.clear()
+                leave()
+                self.before(self.spec("W1", "res"))
+                self.assertEqual(asked, [True, False])
+                self.assertFalse(results.needs_reset(str(self.top), ["res"]))
+                self.assertEqual(sorted(p.name for p in res.iterdir()), ["b.txt", "c.txt", "tool.sh"])
+                self.assertEqual((res / "b.txt").read_text(), "b1")
+
 
 class TestResultFunctions(_Case):
     """`make_result` and `apply_result` on two clones of one repository: the writer's tree and the
