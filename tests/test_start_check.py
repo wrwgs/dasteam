@@ -179,6 +179,27 @@ class TestStartCheck(TempDirCase):
         self._pass(self.T + 5)
         self.assertEqual(self._found(), [("T", {"B": "not asked for there"})])
 
+    def test_a_row_gone_since_the_start_after_a_restart(self) -> None:
+        # The monitor restarts after the build came, and the machine's rows go before it judges the start.
+        for rotated in (False, True):
+            with self.subTest(rotated=rotated):
+                self._reset([])
+                self.log.event("end", self.T, job="j", shard="B", worker="h", state="done")
+                self._pass(self.T)
+                if rotated:
+                    os.replace(self.log.path, self.log.path.with_name(self.log.path.name + ".1"))
+                    self.log.event("tick", self.T)
+                    self._pass(self.T)  # the mark is in the new file, the build in the previous one
+                self.monitor = TeamMonitor(self.store, self.store.config, mem_alert_gib=0.0)
+                self._start("T", self.T + 1)
+                self.log.event("build_outputs_lost", self.T + 2, job="j", host="h", builds=["B"])
+                self._pass(self.T + 3)
+                self.assertEqual(self._found(), [])
+        self.monitor = TeamMonitor(self.store, self.store.config, mem_alert_gib=0.0)
+        self._start("T", self.T + 4)  # lost before the restart: still found
+        self._pass(self.T + 5)
+        self.assertEqual(self._found(), [("T", {"B": "not asked for there"})])
+
     def test_an_always_shard_after_a_failed_build(self) -> None:
         self._job(_spec("B", kind="build"), {**_spec("T", after=["B"]), "always": True}, B=("failed", self.T + 1))
         self._start("T", self.T + 1)

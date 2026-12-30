@@ -79,7 +79,7 @@ The dispatcher starts no shard on a machine that lacks outputs of a build it nee
 - **Needed** are the builds the shard comes after, directly or through others, but those that had ended without outputs. A build that only orders shards counts too: the dispatcher waits for it all the same.
 - **There** is a build whose row on that machine is done since before the start, however it came there (built, fetched, shared by key), or that the log shows arriving there before the start and not lost since.
 - **When**: the alert is raised 10 minutes after the first such start, so that it holds the rest of a burst and the results. What is found within a day of the last alert is in the next one. The alert stays open until `dasteam alerts --resolve ID`.
-- **The mark** (how far the log is read) is in the store, so a restart judges nothing twice and leaves nothing out. The first pass sets it at the log's end. After an outage long enough for the log to rotate twice, the starts in the files between are not judged; the monitor's log says so, as it does when the log or a job cannot be read.
+- **The mark** (how far the log is read) is in the store, so a restart judges nothing twice and leaves nothing out. After a restart the first pass reads the log's two files again up to the mark, for the builds that had arrived: a machine whose rows went between a start and its check (its worker restarted too) raises no alert. The first pass sets it at the log's end. After an outage long enough for the log to rotate twice, the starts in the files between are not judged; the monitor's log says so, as it does when the log or a job cannot be read.
 
 The check runs only in a monitor on the store's host, where the event log is.
 

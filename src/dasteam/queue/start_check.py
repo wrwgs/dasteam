@@ -17,6 +17,7 @@ orders shards and whose outputs nobody reads."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import sys
@@ -52,8 +53,10 @@ class StartCheck:
         self.store = store
         self.queue_name = queue_name
         self.log = QueueEventLog(logs_dir, queue_name).path
-        # By job and machine, the build runs the log says are there (the build, or its instance).
+        # By job and machine, the build runs the log says are there (the build, or its instance). Kept
+        # in this process only: the first poll makes it again from the log before the mark (`_recall`).
         self._made: dict[str, dict[str, set[str]]] = {}
+        self._recalled = False
 
     def _state(self) -> dict[str, Any]:
         return self.store.get_queue_meta(self.queue_name, META_KEY) or {}
@@ -62,6 +65,9 @@ class StartCheck:
         """Judge the starts logged since the mark, and move it. The first poll sets the mark at the
         log's end: what ran before the check did is not judged."""
         state = self._state()
+        if not self._recalled and state.get("mark") is not None:
+            self._recall(state["mark"])
+            self._recalled = True
         events, mark = self._read(state.get("mark"))
         if mark == state.get("mark"):
             return
@@ -95,6 +101,23 @@ class StartCheck:
                 offset = 0
             return events, {"head": head, "offset": self._events(log, offset, events)}
 
+    def _recall(self, mark: dict[str, Any]) -> None:
+        """Follow the builds in the log's two files up to `mark`: a restarted monitor knows again what
+        came to each machine, also where the rows are gone when the next starts are judged."""
+        events: list[dict[str, Any]] = []
+        with contextlib.ExitStack() as files:
+            opened: list[BinaryIO] = []
+            for path in (self.log, self.log.with_name(self.log.name + ".1")):  # in the order of `_read`
+                with contextlib.suppress(FileNotFoundError):
+                    opened.insert(0, files.enter_context(path.open("rb")))
+            for f in opened:
+                here = self._head(f) == mark["head"]
+                self._events(f, 0, events, until=int(mark["offset"]) if here else None, kinds=_READ - {b"start"})
+                if here:
+                    self._judge(events)
+                    return
+        # The mark is in neither file: all they hold is read, in its order, by `_read`.
+
     def _read_previous(self, mark: dict[str, Any], head: str, events: list[dict[str, Any]]) -> None:
         try:
             prev = self.log.with_name(self.log.name + ".1").open("rb")
@@ -116,15 +139,17 @@ class StartCheck:
         return f.readline(HEAD_BYTES).decode("utf-8", "replace")
 
     @staticmethod
-    def _events(f: BinaryIO, offset: int, events: list[dict[str, Any]]) -> int:
-        """Add the events of `f` from `offset` on to `events`; the offset after its last whole line."""
+    def _events(f: BinaryIO, offset: int, events: list[dict[str, Any]], until: int | None = None,
+                kinds: frozenset[bytes] = _READ) -> int:
+        """Add the events of `f` of `kinds` from `offset` on (up to `until`) to `events`; the offset
+        after its last whole line."""
         f.seek(offset)
         for line in f:
-            if not line.endswith(b"\n"):
+            if not line.endswith(b"\n") or (until is not None and offset >= until):
                 break
             offset += len(line)
             m = _EVENT.match(line)
-            if m is None or m[1] not in _READ:
+            if m is None or m[1] not in kinds:
                 continue
             try:
                 events.append(json.loads(line))
