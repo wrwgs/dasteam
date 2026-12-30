@@ -157,6 +157,35 @@ class TestInstallKeepsSettings(unittest.TestCase):
             self.assertEqual(run_cli(["install", "--cli", "claude", "--force"]), 0)
         self.assertTrue((self.home / ".claude/skills/team").is_symlink())
 
+    def test_users_own_bin_file_is_kept_unless_forced(self) -> None:
+        prefix = self.home / "prefix"
+        bin_dir = self.home / "bin"
+        own_msg = self.write("bin/msg", "#!/bin/sh\necho mine\n")
+        own_queue = self.write("bin/queue", "#!/bin/sh\necho mine\n")
+        for p in (own_msg, own_queue):
+            p.chmod(0o755)
+        with self.assertRaisesRegex(UsageError, "is not DasTeam's command"):
+            install_cli_integrations([], prefix=prefix, bin_dir=bin_dir)
+        self.assertEqual(own_msg.read_text(encoding="utf-8"), "#!/bin/sh\necho mine\n")
+        self.assertEqual(own_queue.read_text(encoding="utf-8"), "#!/bin/sh\necho mine\n")
+        # Replacing with --force succeeds; subsequent updates need no --force.
+        install_cli_integrations([], prefix=prefix, bin_dir=bin_dir, force=True)
+        self.assertTrue(own_msg.is_symlink())
+        self.assertEqual(own_msg.resolve(), (prefix / "bin" / "msg").resolve())
+        install_cli_integrations([], prefix=prefix, bin_dir=bin_dir)
+
+    def test_bin_links_of_another_or_moved_install_are_repointed(self) -> None:
+        prefix = self.home / "prefix"
+        bin_dir = self.home / "bin"
+        self.write("old/bin/dasteam", "")
+        old_msg = self.write("old/bin/msg", "")
+        bin_dir.mkdir(parents=True)
+        (bin_dir / "msg").symlink_to(old_msg)
+        (bin_dir / "queue").symlink_to(self.home / "gone/bin/queue")
+        install_cli_integrations([], prefix=prefix, bin_dir=bin_dir)
+        for name in ("msg", "queue"):
+            self.assertEqual((bin_dir / name).resolve(), (prefix / "bin" / name).resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

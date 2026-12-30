@@ -162,7 +162,15 @@ def stage_shared_prefix(
     return actions
 
 
-def _link_bins(bin_dir: Path, src_bin_dir: Path, *, dry_run: bool = False) -> list[str]:
+def _is_our_bin(dst: Path) -> bool:
+    """Whether `dst` is a link this installer made: into a checkout or prefix, which has `dasteam`
+    beside it. A dangling link (a checkout that moved) holds nothing to lose and counts too."""
+    if not dst.is_symlink():
+        return False
+    return not dst.exists() or (dst.resolve().parent / "dasteam").is_file()
+
+
+def _link_bins(bin_dir: Path, src_bin_dir: Path, *, dry_run: bool = False, force: bool = False) -> list[str]:
     actions: list[str] = []
     bin_dir = bin_dir.expanduser()
     if not dry_run:
@@ -173,6 +181,8 @@ def _link_bins(bin_dir: Path, src_bin_dir: Path, *, dry_run: bool = False) -> li
         if dst.resolve(strict=False) == src:
             actions.append(f"bin {name}: already linked ({dst})")
             continue
+        if (dst.exists() or dst.is_symlink()) and not force and not _is_our_bin(dst):
+            raise UsageError(f"{dst} is not DasTeam's command: move it away, or run `dasteam install --force` to replace it")
         if not dry_run:
             if dst.is_symlink() or dst.is_file():
                 dst.unlink()
@@ -534,7 +544,7 @@ def install_cli_integrations(
             _, src_skills = _find_source_roots()
 
     if active_prefix is not None and bin_dir is not None:
-        actions.extend(_link_bins(Path(bin_dir), active_prefix / "bin", dry_run=dry_run))
+        actions.extend(_link_bins(Path(bin_dir), active_prefix / "bin", dry_run=dry_run, force=force))
 
     bin_cmd = _resolve_dasteam_bin(active_prefix)
     expanded = SUPPORTED_CLIS if "all" in targets else targets
