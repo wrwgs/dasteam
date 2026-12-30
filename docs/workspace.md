@@ -77,8 +77,11 @@ dasteam managed add Hector --cli claude --role developer --cwd ~/my-team
 ```
 
 Always use the workspace itself as `--cwd`: the CLIs read project settings from the directory they
-start in. A machine can have one managed team ([managed.md](managed.md)). For a second workspace with
-a managed team, use [Docker](docker-workspace.md).
+start in. A workspace can have several managed teams, each with its own tmux server
+([managed.md](managed.md#concepts-and-invariants)). A second workspace on the same machine has its own
+store and daemons, whose ports must differ from the first one's: the dashboard's (`--port`) and the
+terminal bridge's (`[managed] listen`, 8767 by default). Give its teams other names too. The simpler way
+to a second workspace with a managed team is [Docker](docker-workspace.md).
 
 After a reboot:
 

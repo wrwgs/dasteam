@@ -20,7 +20,8 @@ from dasteam.msg.cli import build_parser as msg_parser
 from dasteam.queue.cli import build_parser as queue_parser
 
 ROOT = Path(__file__).resolve().parents[1]
-PAGES = ("docs/workers.md", "docs/operations.md", "docs/workspace.md", "docs/docker-workspace.md", "docs/fans.md")
+PAGES = ("docs/install.md", "docs/workers.md", "docs/operations.md", "docs/workspace.md", "docs/docker-workspace.md",
+         "docs/fans.md")
 PARSERS = {"dasteam": dasteam_parser, "queue": queue_parser, "msg": msg_parser}
 
 

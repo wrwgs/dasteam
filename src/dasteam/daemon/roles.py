@@ -210,6 +210,8 @@ class Control:
         """Whether the configured store has a managed team for this host."""
         if self.config.managed.get("enabled", True) is False:
             return False
+        if not self.config.url and not self.config.db_path.exists():  # opening it would create it
+            return False
         store = open_store(self.config)
         try:
             return store.managed_team(host=managed_host(os.environ)) is not None
