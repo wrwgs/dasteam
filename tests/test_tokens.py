@@ -24,6 +24,8 @@ from dasteam.managed import tokens
 from dasteam.managed.tokens import TokenCollector, token_rows
 from dasteam.prices import PRICES, PriceTable
 from dasteam.store.db import LocalStore
+from dasteam.tui.snapshot import active_model_counts, collect
+from dasteam.platform.metrics import HostSampler
 
 PAGE = Path(__file__).resolve().parents[1] / "src" / "dasteam" / "tui" / "web_page.html"
 NOW = datetime(2026, 12, 27, 12, 0, 30, tzinfo=timezone.utc).timestamp()
@@ -194,6 +196,91 @@ class TestCollector(unittest.TestCase):
         self.assertEqual(set(row["rows"][0]), {"topic", "member", "model", "effort", "long", "hour", "today"})
 
 
+class TestActiveModelCounts(unittest.TestCase):
+    def test_counts_live_members_and_subagents_total_and_per_team(self) -> None:
+        roster = [
+            # Active main members
+            {"agent": "Ann", "parent": None, "state": "listening", "model": "claude-opus-5-5-high", "topics": ["alpha"]},
+            {"agent": "Bob", "parent": None, "state": "alive", "model": "claude-opus-5-5", "topics": ["alpha", "beta"]},
+            {"agent": "Cy", "parent": None, "state": "listening", "model": "Gemini 4 Neon (Medium)", "topics": ["beta"]},
+            # Active sub-agent
+            {"agent": "Ann.sub", "parent": "ann", "state": "alive", "model": "claude-opus-5-5-low", "topics": ["alpha"]},
+            # Active member with missing / unknown model
+            {"agent": "Dee", "parent": None, "state": "listening", "model": None, "topics": ["beta"]},
+            {"agent": "Eli", "parent": None, "state": "alive", "model": "?", "topics": ["alpha"]},
+            # Excluded: silent, done, retired
+            {"agent": "Fay", "parent": None, "state": "silent", "model": "claude-opus-5-5", "topics": ["alpha"]},
+            {"agent": "Gil", "parent": None, "state": "done", "model": "claude-opus-5-5", "topics": ["alpha"]},
+            {"agent": "Hal", "parent": None, "state": "retired", "model": "gemini-4-neon", "topics": ["beta"]},
+        ]
+        got = active_model_counts(roster)
+        # Bob belongs to both alpha and beta, so counted once in total, once in each team.
+        self.assertEqual(got, {
+            "total": [
+                {"model": "claude-opus-5-5", "count": 3},
+                {"model": "unknown", "count": 2},
+                {"model": "gemini-4-neon", "count": 1},
+            ],
+            "by_team": {
+                "alpha": [
+                    {"model": "claude-opus-5-5", "count": 3},
+                    {"model": "unknown", "count": 1},
+                ],
+                "beta": [
+                    {"model": "claude-opus-5-5", "count": 1},
+                    {"model": "gemini-4-neon", "count": 1},
+                    {"model": "unknown", "count": 1},
+                ],
+            },
+        })
+        # Plain JSON-serializable.
+        self.assertEqual(json.loads(json.dumps(got)), got)
+
+    def test_topic_scope_filters_total_and_by_team(self) -> None:
+        roster = [
+            {"agent": "Ann", "parent": None, "state": "listening", "model": "claude-opus-5-6-20261201-high", "topics": ["alpha"]},
+            {"agent": "Bob", "parent": None, "state": "listening", "model": "gemini-4-neon-xhigh", "topics": ["beta"]},
+            {"agent": "Cy", "parent": None, "state": "alive", "model": "gpt-6.2-sol", "topics": ["ALPHA", "beta"]},
+        ]
+        got = active_model_counts(roster, topics={"alpha"})
+        self.assertEqual(got, {
+            "total": [
+                {"model": "claude-opus-5-6", "count": 1},
+                {"model": "gpt-6.2-sol", "count": 1},
+            ],
+            "by_team": {
+                "alpha": [
+                    {"model": "claude-opus-5-6", "count": 1},
+                    {"model": "gpt-6.2-sol", "count": 1},
+                ],
+            },
+        })
+
+    def test_snapshot_collect_includes_active_models(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = load_config(home=Path(tmp) / "home")
+            store = LocalStore(cfg)
+            self.addCleanup(store.close)
+            store.create_topic("alpha")
+            store.create_topic("beta")
+            store.join_session(session_id="s1", agent="Ann", topics=["alpha"], model="claude-opus-5-5-high")
+            store.join_session(session_id="s2", agent="Ann.sub", topics=["alpha"], model="claude-opus-5-5")
+            store.join_session(session_id="s3", agent="Bob", topics=["beta"], model="Gemini 4 Neon (Medium)")
+            store.join_session(session_id="s4", agent="Cy", topics=["beta"], model="gpt-6.2-sol")
+            store.leave_session(agent="Cy")
+            snap = collect(store, cfg, HostSampler())
+            self.assertEqual(snap["active_models"], {
+                "total": [
+                    {"model": "claude-opus-5-5", "count": 2},
+                    {"model": "gemini-4-neon", "count": 1},
+                ],
+                "by_team": {
+                    "alpha": [{"model": "claude-opus-5-5", "count": 2}],
+                    "beta": [{"model": "gemini-4-neon", "count": 1}],
+                },
+            })
+
+
 @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
 class TestCard(unittest.TestCase):
     def test_rows_spans_members_and_team(self) -> None:
@@ -209,7 +296,7 @@ const document = { getElementById: () => button, querySelectorAll: () => [] };
 let activePopup = "tokens"; const setPopup = p => { activePopup = p; };
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^\\}", "ms"))[0];
 const line = name => page.match(new RegExp("^const " + name + " = .*$", "m"))[0].replace("const ", "var ");
-eval([line("inTopic"), ...["tokenText", "spendBy", "tokenTable", "renderTokens"].map(fn)].join("\n"));
+eval([line("inTopic"), ...["tokenText", "spendBy", "tokenTable", "activeModelsBlock", "renderTokens"].map(fn)].join("\n"));
 const row = (topic, member, model, cost, hour = [1000, 2000, 3000, 5000]) => ({ topic, member, model, hour, today: hour.map(n => 2 * n), hour_usd: cost, today_usd: cost == null ? null : 10 * cost });
 const tokens = [row("b", "Bob", "odd", null), row("a", "Ann", "m4", 2), row("a", "Ann", "m8", 12.4), row("b", "Bob", "m8", 20)];
 const s = { tokens, ui: { layout: { left: ["team"], right: ["tokens"] } } };
@@ -233,6 +320,20 @@ for (const none of [{ ...s, tokens: [] }, { ...s, tokens: undefined }, { ...s, u
   layoutHas.add("tokens"); renderTokens(none);
   assert.deepEqual([layoutHas.has("tokens"), button.hidden, activePopup], [false, true, null]);
 }
+// Active model counts: shown total and per team even when filtered to one team; omitted when empty.
+const active_models = {
+  total: [{ model: "claude-opus-5-5", count: 2 }, { model: "gemini-4-neon", count: 1 }],
+  by_team: { b: [{ model: "gemini-4-neon", count: 1 }], a: [{ model: "claude-opus-5-5", count: 2 }] },
+};
+ui.topic = "a";
+renderTokens({ ...s, tokens: [], active_models });
+assert.equal(layoutHas.has("tokens"), true);
+assert.equal(text(shown[0]), "active nowtotal2 × claude-opus-5-5 · 1 × gemini-4-neona2 × claude-opus-5-5b1 × gemini-4-neon");
+assert.equal(text(shown[1]), "no tokens in the last hour");
+assert.equal(text(shown[2]), "Approximate: API list prices, not a bill.");
+renderTokens({ ...s, active_models: { total: [], by_team: {} } });
+assert.equal(shown.length, 2);
+assert.equal(text(shown[1]), "Approximate: API list prices, not a bill.");
 """, str(PAGE)], check=True)
 
 if __name__ == "__main__":
