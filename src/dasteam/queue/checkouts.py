@@ -9,7 +9,9 @@ machine's config names (`[machine] remote`), under `--checkouts DIR`. Under `DIR
 (`<project>/<id>/`). The table `DIR/.checkouts.json` is written under a file lock, by the runner
 that prepares a checkout and by the worker that releases one; per checkout a second lock
 serialises its preparation and what changes its index (`_tree_locked`; the runs that only read it,
-to make a result or look for undeclared writes, share it).
+to make a result, look for undeclared writes or find their declared paths clean, share it). After
+its preparation no network step holds it: results to apply are fetched before it, and a result is
+pushed after it.
 
 - Lease: a checkout is of one source identity and build recipe (`tree`, as the dispatcher names it:
   `scheduler.checkout_key`), and every job of both on the host that returns no results runs in it

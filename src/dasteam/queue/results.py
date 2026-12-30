@@ -13,7 +13,8 @@ changed and deleted files, as blobs (binary-safe), with git's modes (regular, ex
 symbolic link). R's message records the job, the shard and the declared paths (`META`).
 
 - `make_result` writes R from a tree (a worker's checkout, or the submitter's tree for a writer
-  that ran there) through a temporary index and object directory, and pushes it. The tree's own
+  that ran there) through a temporary index and object directory (`commit_result`), and pushes it
+  (`push_result`, which a worker does without its checkout's lock). The tree's own
   index is copied only as git's stat cache; its index, `HEAD` and objects are never written.
 - `apply_overlays` makes a checkout's content under each overlay's paths that of its result
   (index and working tree) before a shard after those writers runs there; `reset_paths` restores
@@ -223,70 +224,90 @@ def _diff(top: str, env: dict[str, str], a: str, b: str) -> list[dict[str, str]]
 
 # -- making a result -----------------------------------------------------------------------------
 
-def make_result(top: str, *, url: str, ref: str, commit: str, overlays: list[dict[str, Any]], paths: list[str],
-                job: str, shard: str, max_file_bytes: int, max_total_bytes: int,
-                alternates: list[str] | None = None, outputs: list[str] | None = None,
-                token: str | None = None) -> dict[str, Any]:
-    """Shard `shard`'s result from the tree at `top` (module docstring), pushed to `url` as `ref`:
-    `{commit, base, files: [[status, path]...] (first LIST_MAX), n_files, bytes}`; `commit` None
-    when it changed nothing under `paths` (nothing is pushed). `alternates`: object directories
-    besides the tree's own that hold `commit` and the overlays (the bare repository, for the
+def make_result(top: str, *, url: str, ref: str, token: str | None = None, alternates: list[str] | None = None,
+                **what: Any) -> dict[str, Any]:
+    """`commit_result` (`what`: its other arguments), then `push_result`. Raises `ResultError`."""
+    with tempfile.TemporaryDirectory(prefix="queue-result-") as tmp:
+        got = commit_result(top, tmp, alternates=alternates, **what)
+        push_result(top, tmp, got, url=url, ref=ref, token=token, alternates=alternates)
+    return got
+
+
+def commit_result(top: str, tmp: str, *, commit: str, overlays: list[dict[str, Any]], paths: list[str],
+                  job: str, shard: str, max_file_bytes: int, max_total_bytes: int,
+                  alternates: list[str] | None = None, outputs: list[str] | None = None) -> dict[str, Any]:
+    """Shard `shard`'s result from the tree at `top` (module docstring), its new objects in the
+    directory `tmp`, which the caller keeps until `push_result`: `{commit, base,
+    files: [[status, path]...] (first LIST_MAX), n_files, bytes}`; `commit` None when it changed
+    nothing under `paths` (there is nothing to push). `alternates`: object directories besides the
+    tree's own that hold `commit` and the overlays (the bare repository, for the
     submitter's tree). `outputs`, for a tree whose files do not otherwise reach the workspace (a
     checkout): the job's build outputs; the files under `paths` the tree's ignore rules exclude,
     other than those, are not in the result and are listed (`ignored`, first LIST_MAX, and
-    `n_ignored`). `token`: the store server's, for an http(s) `url` (`gittree.remote_env`).
-    Raises `ResultError`."""
+    `n_ignored`). Only this reads the tree's index and files. Raises `ResultError`."""
     try:
-        with tempfile.TemporaryDirectory(prefix="queue-result-") as tmp:
-            env = _tmp_env(tmp, [_common_objects(top), *(alternates or [])])
-            base = _base(top, env, commit, overlays, tmp)
-            # The tree's index as git's stat cache (mtime kept), then the declared paths from the
-            # working tree: only changed files are read.
-            stat_index = os.path.join(tmp, "stat.index")
-            real = git("-C", top, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
-            if os.path.isfile(real):
-                shutil.copy2(real, stat_index)
-            senv = {**env, "GIT_INDEX_FILE": stat_index}
-            present = [p for p in paths if p == "." or os.path.lexists(os.path.join(top, p))
-                       or _index_entries(top, senv, [p])]
-            if present:
-                git("-C", top, "--literal-pathspecs", "-c", "core.checkStat=minimal", "-c", "core.trustctime=false",
-                    "add", "--all", "--", *present, env=senv)
-            new = _index_entries(top, senv, paths)
-            ignored: list[str] = []
-            if outputs is not None and present:
-                out = git("-C", top, "--literal-pathspecs", "ls-files", "-z", "--others", "--ignored",
-                          "--exclude-standard", "--", *present, env=senv)
-                ignored = [p for p in (os.fsdecode(x) for x in out.split(b"\0") if x) if not _under(p, outputs)]
-            if any(m == GITLINK_MODE.decode() for m, _, _ in new):
-                raise ResultError("a declared write holds a submodule (gitlink)")
-            renv = {**env, "GIT_INDEX_FILE": os.path.join(tmp, "result.index")}
-            git("-C", top, "read-tree", base, env=renv)
-            _replace(top, renv, paths, new)
-            tree = git("-C", top, "write-tree", env=renv).decode().strip()
-            files = _diff(top, env, base, tree)
-            unreturned = {"ignored": ignored[:LIST_MAX], "n_ignored": len(ignored)} if ignored else {}
-            if not files:
-                return {"commit": None, "base": base, "files": [], "n_files": 0, "bytes": 0, **unreturned}
-            sizes = _sizes(top, env, [f["new"] for f in files if f["status"] != "D"])
-            total = 0
-            for f in files:
-                n = sizes.get(f["new"], 0) if f["status"] != "D" else 0
-                if n > max_file_bytes:
-                    raise ResultError(f"written file {f['path']} is {n} bytes, over the {max_file_bytes}-byte limit "
-                                      "for a result (submit_untracked_max_mib)")
-                total += n
-            if total > max_total_bytes:
-                raise ResultError(f"written files total {total} bytes, over the {max_total_bytes}-byte limit "
-                                  "for a result (submit_untracked_total_mib)")
-            meta = json.dumps({"job": job, "shard": shard, "paths": paths}, sort_keys=True)
-            rc = git("-C", top, "commit-tree", tree, "-p", base, "-m", f"queue result of {job}/{shard}\n\n{META}{meta}",
-                     env={**env, **_COMMITTER}).decode().strip()
-            _push(top, {**env, **remote_env(url, token)}, url, f"{rc}:{ref}")
+        env = _tmp_env(tmp, [_common_objects(top), *(alternates or [])])
+        base = _base(top, env, commit, overlays, tmp)
+        # The tree's index as git's stat cache (mtime kept), then the declared paths from the
+        # working tree: only changed files are read.
+        stat_index = os.path.join(tmp, "stat.index")
+        real = git("-C", top, "rev-parse", "--path-format=absolute", "--git-path", "index").decode().strip()
+        if os.path.isfile(real):
+            shutil.copy2(real, stat_index)
+        senv = {**env, "GIT_INDEX_FILE": stat_index}
+        present = [p for p in paths if p == "." or os.path.lexists(os.path.join(top, p))
+                   or _index_entries(top, senv, [p])]
+        if present:
+            git("-C", top, "--literal-pathspecs", "-c", "core.checkStat=minimal", "-c", "core.trustctime=false",
+                "add", "--all", "--", *present, env=senv)
+        new = _index_entries(top, senv, paths)
+        ignored: list[str] = []
+        if outputs is not None and present:
+            out = git("-C", top, "--literal-pathspecs", "ls-files", "-z", "--others", "--ignored",
+                      "--exclude-standard", "--", *present, env=senv)
+            ignored = [p for p in (os.fsdecode(x) for x in out.split(b"\0") if x) if not _under(p, outputs)]
+        if any(m == GITLINK_MODE.decode() for m, _, _ in new):
+            raise ResultError("a declared write holds a submodule (gitlink)")
+        renv = {**env, "GIT_INDEX_FILE": os.path.join(tmp, "result.index")}
+        git("-C", top, "read-tree", base, env=renv)
+        _replace(top, renv, paths, new)
+        tree = git("-C", top, "write-tree", env=renv).decode().strip()
+        files = _diff(top, env, base, tree)
+        unreturned = {"ignored": ignored[:LIST_MAX], "n_ignored": len(ignored)} if ignored else {}
+        if not files:
+            return {"commit": None, "base": base, "files": [], "n_files": 0, "bytes": 0, **unreturned}
+        sizes = _sizes(top, env, [f["new"] for f in files if f["status"] != "D"])
+        total = 0
+        for f in files:
+            n = sizes.get(f["new"], 0) if f["status"] != "D" else 0
+            if n > max_file_bytes:
+                raise ResultError(f"written file {f['path']} is {n} bytes, over the {max_file_bytes}-byte limit "
+                                  "for a result (submit_untracked_max_mib)")
+            total += n
+        if total > max_total_bytes:
+            raise ResultError(f"written files total {total} bytes, over the {max_total_bytes}-byte limit "
+                              "for a result (submit_untracked_total_mib)")
+        meta = json.dumps({"job": job, "shard": shard, "paths": paths}, sort_keys=True)
+        rc = git("-C", top, "commit-tree", tree, "-p", base, "-m", f"queue result of {job}/{shard}\n\n{META}{meta}",
+                 env={**env, **_COMMITTER}).decode().strip()
     except (GitError, OSError) as e:
         raise ResultError(str(e)) from e
     return {"commit": rc, "base": base, "files": [[f["status"], f["path"]] for f in files[:LIST_MAX]],
             "n_files": len(files), "bytes": total, **unreturned}
+
+
+def push_result(top: str, tmp: str, result: dict[str, Any], *, url: str, ref: str, token: str | None = None,
+                alternates: list[str] | None = None) -> None:
+    """Push the `result` that `commit_result` left in `tmp` to `url` as `ref` (nothing when it has no
+    commit). It reads objects only, neither the index nor the files of the tree at `top`. `token`:
+    the store server's, for an http(s) `url` (`gittree.remote_env`). Raises `ResultError`."""
+    if not result.get("commit"):
+        return
+    try:
+        env = _tmp_env(tmp, [_common_objects(top), *(alternates or [])])
+        _push(top, {**env, **remote_env(url, token)}, url, f"{result['commit']}:{ref}")
+    except (GitError, OSError) as e:
+        raise ResultError(str(e)) from e
 
 
 def _sizes(top: str, env: dict[str, str], oids: list[str]) -> dict[str, int]:
@@ -334,6 +355,16 @@ def _push(top: str, env: dict[str, str], url: str, refspec: str) -> None:
 
 
 # -- a checkout before and after a shard ---------------------------------------------------------
+
+def needs_reset(top: str, paths: list[str]) -> bool:
+    """Whether `reset_paths` would change a file of the checkout at `top`. It only reads the
+    checkout. Raises `GitError`."""
+    if not paths:
+        return False
+    env = git_env()
+    return bool(git("-C", top, "--literal-pathspecs", "ls-files", "-z", "--modified", "--deleted", "--", *paths, env=env)
+                or git("-C", top, "--literal-pathspecs", "clean", "-ffdn", "--", *paths, env=env))
+
 
 def reset_paths(top: str, paths: list[str]) -> None:
     """Restore `paths` of the checkout at `top` to its index: tracked files as there, untracked,
