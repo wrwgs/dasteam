@@ -94,7 +94,7 @@ class TestCtrl(unittest.TestCase):
     def wait_for_holder(self, role: str, timeout: float = 30.0) -> dict | None:
         path = roles.Control(self.cfg, "default").lock_path(role)
         deadline = time.monotonic() + timeout
-        while (h := singleton.holder(path)) is None and time.monotonic() < deadline:
+        while not (h := singleton.holder(path)) and time.monotonic() < deadline:
             time.sleep(0.1)
         return h
 
