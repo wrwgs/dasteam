@@ -72,7 +72,7 @@ command -v tailscale
 | Cores, memory, disk | With less than 32 GiB of memory the queue needs smaller reserves (the workspaces set them). The disk must hold the clones and a checkout or two of each with its build outputs |
 | Docker | The Docker option needs Engine 28 or later and cgroup v2. An error here: Docker is missing or not running |
 | Agent CLIs | At least one is needed, signed in. `agy` and `grok` have no check that is reliable without a session: ask the user |
-| `DASTEAM_HOME`, its directory, `dasteam` on `PATH` | An existing DasTeam. Then run `dasteam status` to see its daemons. Do not run it otherwise: it creates the store |
+| `DASTEAM_HOME`, its directory, `dasteam` on `PATH` | An existing DasTeam. Then run `dasteam status` to see its daemons |
 | `msg`, `queue` on `PATH` without `dasteam` | Another program's commands, which the whole-account install would hide or replace |
 | `~/.config/dasteam/config.toml` | Read before every other configuration. If it sets `url`, `create-workspace` refuses to run |
 | `~/.local/bin` printed | It is on `PATH`; otherwise the whole-account install needs a line in the shell profile |
@@ -161,17 +161,16 @@ user where it should stay (for example `~/dasteam`) and clone it there first.
    ```
 
    Tell the user the files it names, and get their yes. Point out what it would replace: a command
-   named `msg` or `queue` in `~/.local/bin`, or a skill of their own named `team` or `queue`.
-2. **Check and back up the hook files** it names that exist. The installer keeps the other settings
-   in them, but only if the file is valid JSON: one that is not (comments, a trailing comma) would be
-   replaced. Stop if the check fails. For Claude Code:
+   named `msg` or `queue` in `~/.local/bin`.
+2. **If it refuses**, it names the reason in one line and has changed nothing:
+   - A hook file is not valid JSON (comments, a trailing comma) or not of the expected form: the user
+     corrects it.
+   - A skill named `team` or `queue` is not DasTeam's: the user moves it away. `--force` deletes it
+     instead: only with the user's yes.
 
-   ```bash
-   python3 -m json.tool ~/.claude/settings.json >/dev/null && cp -p ~/.claude/settings.json ~/.claude/settings.json.before-dasteam
-   ```
-
-   The others are `~/.codex/hooks.json`, `~/.gemini/config/hooks.json` and
-   `~/.gemini/antigravity-cli/hooks.json` (`agy`), and `~/.grok/hooks/dasteam.json`.
+   The hook files are `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.gemini/config/hooks.json`
+   and `~/.gemini/antigravity-cli/hooks.json` (`agy`), and `~/.grok/hooks/dasteam.json`. The installer
+   keeps the other settings in them, and copies a file it changes to `<file>.before-dasteam-<time>`.
 3. **Install:** the command of step 1 without `--dry-run`.
 4. **`PATH`:** if `~/.local/bin` is not on it, ask before you add it to the shell profile.
 5. **Configure the queue.** Without this, teams and mail work, but no machine runs jobs. Create

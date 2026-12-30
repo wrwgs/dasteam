@@ -222,6 +222,8 @@ def build_parser() -> StrictMetaParser:
                      help="install login startup service (macOS LaunchAgent; Linux prints start-script guidance)")
     pin.add_argument("--remove-service", action="store_true",
                      help="unload and remove the macOS LaunchAgent service")
+    pin.add_argument("--force", action="store_true",
+                     help="replace a skill named team or queue that is not DasTeam's (it is deleted)")
     pin.add_argument("--dry-run", action="store_true")
 
     return p
@@ -300,7 +302,8 @@ def _run(args: argparse.Namespace) -> int:
     if args.cmd == "fans" and args.host is None and args.fans_cmd != "clear":  # the service has its own config and socket; no store
         return fans_cli.run(args)
     if args.cmd == "install" and args.what == "fans":  # run by root, whose home has no dasteam config
-        if (args.prefix or args.bin_dir or args.editable or args.cli or args.service or args.remove_service):
+        if (args.prefix or args.bin_dir or args.editable or args.cli or args.service or args.remove_service
+                or args.force):
             raise UsageError("install fans takes only --replaces and --dry-run")
         try:
             print("\n".join(install_fans(replaces=args.replaces, dry_run=args.dry_run)))
@@ -360,6 +363,7 @@ def _run(args: argparse.Namespace) -> int:
                 bin_dir=args.bin_dir,
                 editable=args.editable,
                 dry_run=args.dry_run,
+                force=args.force,
             ))
         try:
             if args.service:

@@ -22,8 +22,9 @@ import shlex
 import shutil
 import stat
 import sys
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from ..util import UsageError, atomic_write_text
 from .base import SUPPORTED_CLIS
@@ -40,6 +41,8 @@ LAUNCHERS: dict[str, tuple[str, str]] = {
 }
 
 SKILL_NAMES: tuple[str, ...] = ("team", "queue")
+
+_T = TypeVar("_T", dict[str, Any], list[Any])
 
 
 def _find_source_roots() -> tuple[Path, Path]:
@@ -117,6 +120,7 @@ def stage_shared_prefix(
     *,
     editable: bool = False,
     dry_run: bool = False,
+    force: bool = False,
 ) -> list[str]:
     """Populate/update a shared installation point `<prefix>/{lib,skills,bin}`."""
     prefix = prefix.expanduser().resolve()
@@ -127,6 +131,11 @@ def stage_shared_prefix(
     dst_pkg = prefix / "lib" / "dasteam"
     dst_skills = prefix / "skills"
     dst_bin = prefix / "bin"
+
+    # `skills/` is replaced as a whole: in a prefix that holds no dasteam it is someone else's.
+    if (dst_skills.exists() and not dst_pkg.exists() and not force
+            and dst_skills.resolve() != src_skills.resolve()):
+        raise UsageError(f"{dst_skills} exists and is not DasTeam's: choose another --prefix, or pass --force to replace it")
 
     # Avoid self-overwriting if invoked directly from the same prefix
     if dst_pkg.resolve(strict=False) != src_pkg.resolve():
@@ -172,7 +181,15 @@ def _link_bins(bin_dir: Path, src_bin_dir: Path, *, dry_run: bool = False) -> li
     return actions
 
 
-def _link_skills(target_skills_dir: Path, src_skills: Path, *, dry_run: bool = False) -> list[str]:
+def _is_our_skill(dst: Path) -> bool:
+    """Whether `dst` is a link this installer made: into a checkout or prefix, which has `bin/dasteam`
+    beside `skills/`. A dangling link (a checkout that moved) holds nothing to lose and counts too."""
+    if not dst.is_symlink():
+        return False
+    return not dst.exists() or (dst.resolve().parents[1] / "bin" / "dasteam").is_file()
+
+
+def _link_skills(target_skills_dir: Path, src_skills: Path, *, dry_run: bool = False, force: bool = False) -> list[str]:
     actions: list[str] = []
     if not dry_run:
         target_skills_dir.mkdir(parents=True, exist_ok=True)
@@ -182,6 +199,8 @@ def _link_skills(target_skills_dir: Path, src_skills: Path, *, dry_run: bool = F
         if dst.is_symlink() and dst.resolve() == src:
             actions.append(f"skill {name}: already linked ({dst})")
             continue
+        if (dst.exists() or dst.is_symlink()) and not force and not _is_our_skill(dst):
+            raise UsageError(f"{dst} is not DasTeam's skill: move it away, or run `dasteam install --force` to replace it")
         if not dry_run:
             if dst.is_symlink() or dst.is_file():
                 dst.unlink()
@@ -192,25 +211,41 @@ def _link_skills(target_skills_dir: Path, src_skills: Path, *, dry_run: bool = F
     return actions
 
 
-def _load_json(path: Path, *, strict: bool = False) -> dict[str, Any]:
+def _load_json(path: Path) -> dict[str, Any]:
+    """The JSON object in `path`; {} when it is missing or empty. Anything else is refused: the caller
+    writes the result back, which would lose what could not be read."""
     if not path.is_file():
         return {}
     try:
-        obj = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(obj, dict):
-            return obj
+        text = path.read_text(encoding="utf-8")
+        obj = json.loads(text) if text.strip() else {}
     except (OSError, ValueError) as e:
-        if strict:
-            raise UsageError(f"cannot read hook configuration {path}: {e}") from e
-    if strict:
+        raise UsageError(f"cannot read hook configuration {path}: {e}") from e
+    if not isinstance(obj, dict):
         raise UsageError(f"hook configuration {path} must be a JSON object")
-    return {}
+    return obj
 
 
-def _write_json_preserving_symlink(path: Path, data: dict[str, Any]) -> None:
-    """Write JSON atomically without replacing a shared config symlink with a local file."""
+def _child(parent: dict[str, Any], key: str, kind: type[_T], path: Path) -> _T:
+    """`parent[key]`, created empty when missing; a value of another type is refused, not replaced."""
+    value = parent.setdefault(key, kind())
+    if not isinstance(value, kind):
+        raise UsageError(f"hook configuration {path}: {key} must be a JSON {'object' if kind is dict else 'list'}")
+    return value
+
+
+def _write_json_preserving_symlink(path: Path, data: dict[str, Any]) -> list[str]:
+    """Write JSON atomically without replacing a shared config symlink with a local file. An existing
+    file is first copied beside itself; returns the line that says so."""
     target = path.resolve(strict=False) if path.is_symlink() else path
+    actions = []
+    if target.exists():
+        backup = target.with_name(f"{target.name}.before-dasteam-{time.strftime('%Y%m%d-%H%M%S')}")
+        if not backup.exists():  # a second write within the second: the first copy is the older state
+            shutil.copy2(target, backup)
+        actions.append(f"backed up {target} to {backup}")
     atomic_write_text(target, json.dumps(data, indent=2) + "\n")
+    return actions
 
 
 def _upsert_stop_hook(
@@ -253,29 +288,30 @@ def _upsert_stop_hook(
     return "added"
 
 
-def _upsert_subagent_hooks(cfg: dict[str, Any], cli: str, bin_cmd: str) -> list[str]:
+def _upsert_subagent_hooks(hooks: dict[str, Any], cli: str, bin_cmd: str, path: Path) -> list[str]:
     """Insert or update the SubagentStart and SubagentStop hooks that register sub-agents."""
-    hooks = cfg.setdefault("hooks", {})
     return [
         _upsert_stop_hook(
-            hooks.setdefault(key, []), cli=cli, hook_cmd=f"{bin_cmd} hook {event} {cli}", event=event
+            _child(hooks, key, list, path), cli=cli, hook_cmd=f"{bin_cmd} hook {event} {cli}", event=event
         )
         for key, event in (("SubagentStart", "subagent-start"), ("SubagentStop", "subagent-stop"))
     ]
 
 
 def _install_hooks_json(
-    cli: str, hooks_p: Path, skills_dir: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False
+    cli: str, hooks_p: Path, skills_dir: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False,
+    force: bool = False,
 ) -> list[str]:
     """Link the skills into `skills_dir` and put the hooks of `cli` (Claude Code or Codex, which share
     one format) into `hooks_p`."""
-    actions = _link_skills(skills_dir, src_skills, dry_run=dry_run)
+    actions = _link_skills(skills_dir, src_skills, dry_run=dry_run, force=force)
     cfg = _load_json(hooks_p)
-    stop_list = cfg.setdefault("hooks", {}).setdefault("Stop", [])
+    hooks = _child(cfg, "hooks", dict, hooks_p)
+    stop_list = _child(hooks, "Stop", list, hooks_p)
     status = _upsert_stop_hook(stop_list, cli=cli, hook_cmd=f"{bin_cmd} hook stop {cli}")
-    statuses = [status, *_upsert_subagent_hooks(cfg, cli, bin_cmd)]
+    statuses = [status, *_upsert_subagent_hooks(hooks, cli, bin_cmd, hooks_p)]
     if cli == "claude":  # `if` keeps the hook from starting for a command without rm
-        guard = _upsert_stop_hook(cfg["hooks"].setdefault("PreToolUse", []), cli=cli, event="pre-tool-use",
+        guard = _upsert_stop_hook(_child(hooks, "PreToolUse", list, hooks_p), cli=cli, event="pre-tool-use",
                                   hook_cmd=f"{bin_cmd} hook pre-tool-use {cli}", matcher="Bash",
                                   condition="Bash(rm *)")
         statuses.append(guard)
@@ -287,7 +323,7 @@ def _install_hooks_json(
         compact_entries.append(("PostCompact", "postcompact", None))
         for key, event, matcher in compact_entries:
             st = _upsert_stop_hook(
-                cfg["hooks"].setdefault(key, []),
+                _child(hooks, key, list, hooks_p),
                 cli=cli,
                 event=event,
                 hook_cmd=f"{bin_cmd} hook {event} {cli}",
@@ -296,18 +332,18 @@ def _install_hooks_json(
             statuses.append(st)
             actions.append(f"{cli} {key} hook {st} in {hooks_p}")
     if cli in LAUNCH_TOOLS:
-        guard = _upsert_stop_hook(cfg["hooks"].setdefault("PreToolUse", []), cli=cli, event="subagent-guard",
+        guard = _upsert_stop_hook(_child(hooks, "PreToolUse", list, hooks_p), cli=cli, event="subagent-guard",
                                   hook_cmd=guard_command(bin_cmd, cli), matcher="*")
         statuses.append(guard)
         actions.append(f"{cli} sub-agent guard {guard} in {hooks_p}")
     if cli in MD_HOOK_CLIS:
         md_matcher = "Write|Edit|Read" if cli == "claude" else "*"
-        md_status = _upsert_stop_hook(cfg["hooks"].setdefault("PostToolUse", []), cli=cli, event="md-files",
+        md_status = _upsert_stop_hook(_child(hooks, "PostToolUse", list, hooks_p), cli=cli, event="md-files",
                                       hook_cmd=md_files_command(bin_cmd, cli), matcher=md_matcher)
         statuses.append(md_status)
         actions.append(f"{cli} PostToolUse md-files hook {md_status} in {hooks_p}")
     if any(st != "unchanged" for st in statuses) and not dry_run:
-        _write_json_preserving_symlink(hooks_p, cfg)
+        actions += _write_json_preserving_symlink(hooks_p, cfg)
     actions.append(f"{cli} Stop hook {status} in {hooks_p}")
     actions.append(f"{cli} SubagentStart/SubagentStop hooks {'/'.join(statuses[1:3])} in {hooks_p}")
     if cli == "codex":
@@ -316,26 +352,27 @@ def _install_hooks_json(
     return actions
 
 
-def _install_claude(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False) -> list[str]:
+def _install_claude(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False,
+                    force: bool = False) -> list[str]:
     return _install_hooks_json("claude", home / ".claude" / "settings.json", home / ".claude" / "skills",
-                               bin_cmd, src_skills, dry_run=dry_run)
+                               bin_cmd, src_skills, dry_run=dry_run, force=force)
 
 
-def _install_codex(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False) -> list[str]:
+def _install_codex(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False,
+                   force: bool = False) -> list[str]:
     return _install_hooks_json("codex", home / ".codex" / "hooks.json", home / ".codex" / "skills",
-                               bin_cmd, src_skills, dry_run=dry_run)
+                               bin_cmd, src_skills, dry_run=dry_run, force=force)
 
 
-def _install_grok(grok_home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False) -> list[str]:
+def _install_grok(grok_home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False,
+                  force: bool = False) -> list[str]:
     hooks_p = grok_home / "hooks" / "dasteam.json"
-    cfg = _load_json(hooks_p, strict=True)
-    hooks = cfg.setdefault("hooks", {})
-    if not isinstance(hooks, dict) or not isinstance(stop_list := hooks.setdefault("Stop", []), list):
-        raise UsageError(f"hook configuration {hooks_p} requires a hooks object and a Stop list")
+    cfg = _load_json(hooks_p)
+    stop_list = _child(_child(cfg, "hooks", dict, hooks_p), "Stop", list, hooks_p)
     status = _upsert_stop_hook(stop_list, cli="grok", hook_cmd=f"{bin_cmd} hook stop grok")
-    actions = _link_skills(grok_home / "skills", src_skills, dry_run=dry_run)
+    actions = _link_skills(grok_home / "skills", src_skills, dry_run=dry_run, force=force)
     if status != "unchanged" and not dry_run:
-        _write_json_preserving_symlink(hooks_p, cfg)
+        actions += _write_json_preserving_symlink(hooks_p, cfg)
     actions.append(f"grok Stop hook {status} in {hooks_p}")
     return actions
 
@@ -358,13 +395,13 @@ def _drop_agy_hook(path: Path, *, dry_run: bool = False) -> list[str]:
         del group["Stop"]
     if not group:
         del cfg["mailbox-stop"]
-    if not dry_run:
-        _write_json_preserving_symlink(path, cfg)
-    return [f"agy Stop hook removed from {path} (agy does not run hooks from there)"]
+    actions = [] if dry_run else _write_json_preserving_symlink(path, cfg)
+    return [*actions, f"agy Stop hook removed from {path} (agy does not run hooks from there)"]
 
 
-def _install_agy(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False) -> list[str]:
-    actions = _link_skills(home / ".gemini" / "config" / "skills", src_skills, dry_run=dry_run)
+def _install_agy(home: Path, bin_cmd: str, src_skills: Path, *, dry_run: bool = False,
+                 force: bool = False) -> list[str]:
+    actions = _link_skills(home / ".gemini" / "config" / "skills", src_skills, dry_run=dry_run, force=force)
     # agy runs the hooks of its global customization root (`~/.gemini/config/`). It still lists
     # those of the older `~/.gemini/antigravity-cli/hooks.json` but never runs them, so the
     # entry is moved from there.
@@ -395,50 +432,41 @@ def _upsert_agy_flat_handler(handlers: list[Any], *, suffix: str, hook_cmd: str,
 def _upsert_agy_hook(hooks_p: Path, bin_cmd: str, *, dry_run: bool = False) -> list[str]:
     """Insert or update dasteam's agy Stop, SessionStart, PreInvocation, PreToolUse, and PostToolUse hooks."""
     cfg = _load_json(hooks_p)
-    stop_group = cfg.setdefault("mailbox-stop", {})
-    if not isinstance(stop_group, dict):
-        stop_group = {}
-        cfg["mailbox-stop"] = stop_group
-    stop_list = stop_group.setdefault("Stop", [])
+    stop_list = _child(_child(cfg, "mailbox-stop", dict, hooks_p), "Stop", list, hooks_p)
     stop_status = _upsert_agy_flat_handler(
         stop_list, suffix="hook stop agy", hook_cmd=f"{bin_cmd} hook stop agy", bin_cmd=bin_cmd, match_legacy=True
     )
 
-    sub_group = cfg.setdefault("dasteam-subagent", {})
-    if not isinstance(sub_group, dict):
-        sub_group = {}
-        cfg["dasteam-subagent"] = sub_group
-    start_list = sub_group.setdefault("SessionStart", [])
+    sub_group = _child(cfg, "dasteam-subagent", dict, hooks_p)
+    start_list = _child(sub_group, "SessionStart", list, hooks_p)
     start_status = _upsert_agy_flat_handler(
         start_list, suffix="hook subagent-start agy", hook_cmd=f"{bin_cmd} hook subagent-start agy", bin_cmd=bin_cmd
     )
     guard_status = _upsert_stop_hook(
-        sub_group.setdefault("PreToolUse", []),
+        _child(sub_group, "PreToolUse", list, hooks_p),
         cli="agy",
         event="subagent-guard",
         hook_cmd=guard_command(bin_cmd, "agy"),
         matcher="*",
     )
     post_status = _upsert_stop_hook(
-        sub_group.setdefault("PostToolUse", []),
+        _child(sub_group, "PostToolUse", list, hooks_p),
         cli="agy",
         event="subagent-stop",
         hook_cmd=f"{bin_cmd} hook subagent-stop agy",
         matcher="manage_subagents",
     )
 
-    compact_group = cfg.setdefault("dasteam-compaction", {})
-    if not isinstance(compact_group, dict):
-        compact_group = {}
-        cfg["dasteam-compaction"] = compact_group
-    pre_inv_list = compact_group.setdefault("PreInvocation", [])
+    pre_inv_list = _child(_child(cfg, "dasteam-compaction", dict, hooks_p), "PreInvocation", list, hooks_p)
     compact_status = _upsert_agy_flat_handler(
         pre_inv_list, suffix="hook compact agy", hook_cmd=f"{bin_cmd} hook compact agy", bin_cmd=bin_cmd
     )
 
+    actions = []
     if any(st != "unchanged" for st in (stop_status, start_status, guard_status, post_status, compact_status)) and not dry_run:
-        _write_json_preserving_symlink(hooks_p, cfg)
+        actions = _write_json_preserving_symlink(hooks_p, cfg)
     return [
+        *actions,
         f"agy Stop hook {stop_status} in {hooks_p}",
         f"agy SessionStart hook {start_status} in {hooks_p}",
         f"agy sub-agent guard {guard_status} in {hooks_p}",
@@ -447,17 +475,19 @@ def _upsert_agy_hook(hooks_p: Path, bin_cmd: str, *, dry_run: bool = False) -> l
     ]
 
 
-def install_project(project: Path, checkout: Path) -> list[str]:
+def install_project(project: Path, checkout: Path, *, dry_run: bool = False) -> list[str]:
     """Wire the CLIs that read a project's own configuration (Claude Code, Codex, agy) to the
     dasteam `checkout` inside `project`, leaving the user's home configuration alone. A session
     started in `project` gets the hooks and skills. Codex and agy share `.agents/skills`."""
+    if not dry_run:  # refuse before the first write, not halfway
+        install_project(project, checkout, dry_run=True)
     bin_cmd, skills = shlex.quote(str(checkout / "bin" / "dasteam")), checkout / "skills"
     shared = project / ".agents" / "skills"
     return [
         *_install_hooks_json("claude", project / ".claude" / "settings.json", project / ".claude" / "skills",
-                             bin_cmd, skills),
-        *_install_hooks_json("codex", project / ".codex" / "hooks.json", shared, bin_cmd, skills),
-        *_upsert_agy_hook(project / ".agents" / "hooks.json", bin_cmd),
+                             bin_cmd, skills, dry_run=dry_run),
+        *_install_hooks_json("codex", project / ".codex" / "hooks.json", shared, bin_cmd, skills, dry_run=dry_run),
+        *_upsert_agy_hook(project / ".agents" / "hooks.json", bin_cmd, dry_run=dry_run),
     ]
 
 
@@ -478,8 +508,13 @@ def install_cli_integrations(
     editable: bool = False,
     home_dir: Path | None = None,
     dry_run: bool = False,
+    force: bool = False,
 ) -> list[str]:
-    """Install/update optional shared `--prefix` and wire local bin links, skills, and Stop hooks."""
+    """Install/update optional shared `--prefix` and wire local bin links, skills, and Stop hooks.
+    `force` replaces a skill named like ours that is not ours."""
+    if not dry_run:  # refuse before the first write, not halfway
+        install_cli_integrations(targets, prefix=prefix, bin_dir=bin_dir, editable=editable, home_dir=home_dir,
+                                 dry_run=True, force=force)
     home = (home_dir or Path.home()).expanduser()
     actions: list[str] = []
 
@@ -488,7 +523,7 @@ def install_cli_integrations(
 
     if raw_prefix:
         active_prefix = Path(raw_prefix).expanduser().resolve()
-        actions.extend(stage_shared_prefix(active_prefix, editable=editable, dry_run=dry_run))
+        actions.extend(stage_shared_prefix(active_prefix, editable=editable, dry_run=dry_run, force=force))
         src_skills = active_prefix / "skills"
     else:
         running_prefix = _detect_running_prefix()
@@ -505,13 +540,13 @@ def install_cli_integrations(
     expanded = SUPPORTED_CLIS if "all" in targets else targets
     for t in expanded:
         if t == "claude":
-            actions.extend(_install_claude(home, bin_cmd, src_skills, dry_run=dry_run))
+            actions.extend(_install_claude(home, bin_cmd, src_skills, dry_run=dry_run, force=force))
         elif t == "codex":
-            actions.extend(_install_codex(home, bin_cmd, src_skills, dry_run=dry_run))
+            actions.extend(_install_codex(home, bin_cmd, src_skills, dry_run=dry_run, force=force))
         elif t == "agy":
-            actions.extend(_install_agy(home, bin_cmd, src_skills, dry_run=dry_run))
+            actions.extend(_install_agy(home, bin_cmd, src_skills, dry_run=dry_run, force=force))
         elif t == "grok":
             grok_home = os.environ.get("GROK_HOME") if home_dir is None else None
             root = Path(grok_home).expanduser() if grok_home else home / ".grok"
-            actions.extend(_install_grok(root, bin_cmd, src_skills, dry_run=dry_run))
+            actions.extend(_install_grok(root, bin_cmd, src_skills, dry_run=dry_run, force=force))
     return actions

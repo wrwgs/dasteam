@@ -85,6 +85,12 @@ class TestCtrl(unittest.TestCase):
         self.assertEqual((rc, out.split(",")[0].split(" pid")[0]), (0, "dispatcher: stopped"))
         self.assertEqual(self.run_ctrl("status", "dispatcher", "--queue", "q"), (0, "dispatcher: not running\n"))
 
+    def test_status_creates_nothing_in_an_empty_home(self) -> None:
+        rc, out = self.run_ctrl("status")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("serve: not running", out)
+        self.assertEqual(list(self.home.iterdir()), [])
+
     def wait_for_holder(self, role: str, timeout: float = 30.0) -> dict | None:
         path = roles.Control(self.cfg, "default").lock_path(role)
         deadline = time.monotonic() + timeout
