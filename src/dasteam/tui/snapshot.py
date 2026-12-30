@@ -614,7 +614,8 @@ def collect(
         "alerts": [a for a in alerts if not a.get("topic") or a["topic"] in live],
         "archived_topics": archived,
         # The tokens the managed members spent and what they cost at list prices (`managed/tokens.py`).
-        "tokens": token_rows(store, config.levels, config.prices, slugs),
+        "tokens": [{**r, "model_id": _model_id(r["model"] or "")}  # the name `active_models` counts by
+                   for r in token_rows(store, config.levels, config.prices, slugs)],
         # Active model instance counts (members + sub-agents with a live session), total and per team.
         "active_models": active_model_counts(roster, slugs),
         "messages": shape_messages(msgs, config, bodies=bodies),
