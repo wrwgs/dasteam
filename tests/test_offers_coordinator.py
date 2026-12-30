@@ -85,6 +85,11 @@ class TestOffersHelpers(unittest.TestCase):
         self.assertIn("not offered", check_offer_launch({"opus": 1}, "sonnet", []) or "")
         self.assertIn("offered limit (1/1", check_offer_launch({"opus": 1}, "claude-opus-5", ["opus"]) or "")
         self.assertIsNone(check_offer_launch({"opus": 2}, "claude-opus-5", ["opus"]))
+        # A running sub-agent with no recorded model must not slip past the allowance (#12704).
+        self.assertIsNotNone(check_offer_launch({"opus": 1}, "opus", [None]))
+        self.assertIsNotNone(check_offer_launch({"opus": 1}, "opus", [""]))
+        self.assertIsNotNone(check_offer_launch({"opus": 1, "sonnet": 1}, "opus", [None]))
+        self.assertIsNone(check_offer_launch({"opus": 2, "sonnet": 1}, "opus", [None]))
 
     def test_computed_free_with_default_level_table(self) -> None:
         table = LevelTable.from_config(None)
