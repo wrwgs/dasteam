@@ -1552,9 +1552,11 @@ def archive_key(specs: dict[str, dict[str, Any]], build: str, roots: dict[str, s
 
 def _archive_spec(base: dict[str, Any], sid: str, action: str, key: str, roots: dict[str, str],
                   **more: Any) -> dict[str, Any]:
-    """The spec of a pack or fetch row of build `base` (`archive`): one core, its own command key
-    (its history is its own, not the build's), the build's outputs as its writes, each named by
-    its repository (`archive.rooted`; an output in none keeps its path, and the pack refuses it)."""
+    """The spec of a pack or fetch row of build `base` (`archive`): one core declared for
+    admission before history is learned (exempt from `shard_cpu_cap_factor`, since
+    `archive_parts.workers()` bounds its own pool), its own command key (its history is its own,
+    not the build's), the build's outputs as its writes, each named by its repository
+    (`archive.rooted`; an output in none keeps its path, and the pack refuses it)."""
     first_s = first_estimate_s(action, more.pop("out_bytes", None))
     cmd = ["dasteam-archive", action, "--key", key, *(a for label, t in roots.items() for a in ("--root", f"{label}={t}"))]
     if action == "pack":
@@ -3535,9 +3537,11 @@ class _Plan:
 
     def _cpu_capped(self, c: CandidateShard, worker: str | None, est: PlanEstimate) -> PlanEstimate:
         """`est`, an estimate of `c`, under the CPU limit `worker` sets it; an apply's with the cores
-        every apply counts."""
+        every apply counts; an archive's pack or fetch runs without that limit."""
         if c.spec.get("apply"):
             return replace(est, cores=APPLY_CORES)
+        if c.spec.get("archive"):
+            return est
         return est.cpu_capped(shard_cpu_cap(self._cpu_cap_factors.get(worker, 0.0), c.spec["cores"]))
 
     def _hosts_of(self, c: CandidateShard) -> list[_WorkerState]:

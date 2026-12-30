@@ -508,7 +508,9 @@ class QueueWorker:
         # its class's share (`QueueConfig.class_cpu_share`; an older dispatcher sends none).
         share = max(1.0, float(spec.get("admitted_cores") or spec.get("cores", 1))) * float(spec.get("class_share", 1.0))
         # Its own CPU limit, where this machine's config sets one, is by the cores it declared.
-        cpu_cap = self.qcfg.shard_cpu_cap(float(spec.get("cores", 1)))
+        # Archive pack/fetch shards run a bounded pool of our own (`archive_parts.workers()`), so
+        # `cores = 1` must not cap them at the 2-core floor.
+        cpu_cap = None if spec.get("archive") else self.qcfg.shard_cpu_cap(float(spec.get("cores", 1)))
         unit = self.containment.create_unit(token, mem_cap_gib=cap_gib, cores=share, cpu_cap_cores=cpu_cap)
         shard_env = self.shard_env(spec, out_dir)
 

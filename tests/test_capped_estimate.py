@@ -116,6 +116,20 @@ class TestPlan(unittest.TestCase):
                 two = self.planned([_view("adagio", 24.0, shard_cpu_cap_factor=FACTOR)], shards=3, model=model)
                 self.assertEqual(len(two.starts), 2)
 
+    def test_archive_shards_are_planned_without_the_cap(self) -> None:
+        for action in ("pack", "fetch"):
+            with self.subTest(action=action):
+                spec = {**_spec(action, cores=1, expected_s=20.0), "archive": action,
+                        "key_exact": f"queue-archive:{action}", "key_family": f"queue-archive:{action}"}
+                est = PlanEstimate(typical_gib=0.5, bound_gib=0.5, mean_gib=None, cores=6.0, expected_s=20.0,
+                                   src="model")
+                got = plan(jobs=[_job("j", [spec])], running=[], accounts=Accounts(), history=History([]),
+                           cfg=QueueConfig(mem_reserve_gib=0.0), now=NOW,
+                           workers=[_view("adagio", 16.0, shard_cpu_cap_factor=FACTOR)],
+                           estimate=lambda c, worker: est)
+                [c] = got.starts
+                self.assertEqual((c.need_cores, c.est.cores, c.expected_s, c.est.cpu_stretch), (6.0, 6.0, 20.0, 1.0))
+
     def test_placement_weighs_the_longer_run(self) -> None:
         # Another host's cores are free in 200 s: 200 + 590 s there, against 590 x 1.47 = 870 s here.
         for model in (True, False):
