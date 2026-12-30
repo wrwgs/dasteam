@@ -10,6 +10,7 @@ Join with `--role manager` and wait with `msg wait --manager --status "..." --fr
 | When | Do | Never |
 |---|---|---|
 | A member declares free slots (`member_capacity`, naming their levels; the Stop hook names those unanswered at each of your turn ends) | Assign work: `msg task add --to <Member> --title "..." [--prio high\|medium\|low]`. When there is none: `msg standby <Member>` (wakes no one) | Leaving it unanswered; asking the architect to rank each free slot |
+| A member hands you the watch of a queue job | Take it (`queue wait <id>` in the background, or `--notify` mails you); on the result, close the item or give the fix to whoever is free | Leaving the member's slot on the watch |
 | You have no next item for anyone | Ask the architect once for the order of the open work | A mail per slot |
 | A member is idle (`member_idle`: no activity, job or sub-agent for 30 minutes) | Give it work, or ask why | |
 | A request reaches you by mail | Make it a task of whoever does it | Work without a task |
