@@ -341,8 +341,7 @@ class TestOffersStoreAndMigration(unittest.TestCase):
         code, out, _ = self.msg("--as", "Atlas")
         self.assertEqual((code, len(out.splitlines())), (0, 1))
         self.assertIn("not recorded", out)
-        self.assertEqual(self.msg("--as", "Atlas", "opus=2,", "sonnet=4")[0], 64)  # an empty entry
-        code, out, _ = self.msg("--as", "Atlas", "opus=2,sonnet=4")
+        code, out, _ = self.msg("--as", "Atlas", "opus=2,", "sonnet=4")  # written with a space
         self.assertEqual((code, len(out.splitlines())), (0, 1))
         self.assertTrue(out.startswith("Atlas: sub-agent allowance opus=2 (1 running), sonnet=4 (0 running); set by itself 20"), out)
         self.assertEqual(self.store.member_offers(agent="Atlas")["offers"], {"opus": 2, "sonnet": 4})

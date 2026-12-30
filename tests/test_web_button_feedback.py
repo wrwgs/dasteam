@@ -38,6 +38,7 @@ EXPECTED_WIRED_FUNCS = frozenset({
     "shellOpen",
     "shellClose",
     "submitAdd",
+    "memberAllowance",
     "addBrowse",
     "fileSave",
     "openFile",
@@ -647,7 +648,7 @@ const lastToast = () => byId.toast.children.at(-1);
 
   // 7. submitAdd: busy + choice disabled -> done toast when popup closes.
   const addA = {
-    team: { topic: "t1" }, template: "", saved: {},
+    team: { topic: "t1" }, template: "", saved: {}, offerRows: [],
     f: { name: { value: "Nova" }, cli: { value: "claude" }, role: { value: "developer" }, cwd: { value: "/tmp" },
          model: { value: "" }, args: { value: "" }, proxy: { value: "" }, host: { value: "" }, prompt: { value: "" } },
     choice: new Node("select"), button: new Node("button"), note: new Node("span"), form: new Node("form"),
