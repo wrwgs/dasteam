@@ -129,7 +129,7 @@ def _cut(found: list[tuple[tarfile.TarInfo, str]]) -> Iterator[_Part]:
     yield part
 
 
-def _compress(part: _Part, command: list[str]) -> bytes:
+def _compress(part: _Part, command: list[str]) -> tuple[bytes, bytes]:
     z = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
     assert z.stdin is not None and z.stdout is not None
     _widen(z.stdin, z.stdout)
@@ -166,7 +166,8 @@ def _compress(part: _Part, command: list[str]) -> bytes:
         rc = z.wait()
     if rc != 0:
         raise Refused(f"{command[0]} exited {rc}")
-    return got[0]
+    data = got[0]
+    return data, hashlib.sha256(data).digest()
 
 
 def _widen(*pipes: Any) -> None:
@@ -241,18 +242,17 @@ def _write(fd: int, data: bytes | bytearray | memoryview) -> None:
 
 def write(out: BinaryIO, found: list[tuple[tarfile.TarInfo, str]], command: list[str]) -> tuple[list[Any], str, list[bytes]]:
     """Write the tar of `found` (`members`) to `out` in parts, each compressed by `command`;
-    returns the record's `parts`, the whole-archive sha256 hex digest, and per-part sha256 digests."""
+    returns the record's `parts`, the whole-archive sha256 hex digest (plain digest for a single
+    part, sha256 of the concatenated part digests for multiple parts), and per-part sha256 digests."""
     listed: list[Any] = []
-    whole = hashlib.sha256()
     digests: list[bytes] = []
-    pending: deque[tuple[_Part, Future[bytes]]] = deque()
+    pending: deque[tuple[_Part, Future[tuple[bytes, bytes]]]] = deque()
 
     def take() -> None:
         part, done = pending.popleft()
-        data = done.result()
+        data, digest = done.result()
         _write(out.fileno(), data)
-        whole.update(data)
-        digests.append(hashlib.sha256(data).digest())
+        digests.append(digest)
         listed.append([len(data), part.size] if part.contents else len(data))
 
     n = workers()
@@ -266,7 +266,8 @@ def write(out: BinaryIO, found: list[tuple[tarfile.TarInfo, str]], command: list
             take()
     finally:
         pool.shutdown(cancel_futures=True)
-    return listed, whole.hexdigest(), digests
+    whole_hex = digests[0].hex() if len(digests) == 1 else hashlib.sha256(b"".join(digests)).hexdigest()
+    return listed, whole_hex, digests
 
 
 # --- fetch --------------------------------------------------------------------------------------

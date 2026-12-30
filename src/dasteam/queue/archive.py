@@ -471,14 +471,30 @@ def fetch(cmd: list[str], key: str, roots: dict[str, str], ident: str | None) ->
         unwanted = _unwanted(meta, key, roots, ident)
         if unwanted is not None:
             return False, unwanted
+        size = int(meta.get("size") or 0)
         expected_sha256: str | None = None
         if meta.get("sha256") is not None:
             expected_sha256 = _valid_sha256(meta.get("sha256"))
             if expected_sha256 is None:
                 return False, f"archive {key}: invalid sha256 in record"
+        part_checks: list[tuple[int, bytes]] | None = None
+        if "parts" in meta and meta.get("parts_sha256") is not None:
+            listed = archive_parts.listed(meta["parts"], size)
+            if listed is None:
+                return False, f"archive {key}: its record lists no parts of its {size} bytes"
+            part_hashes = _decode_part_hashes(meta.get("parts_sha256"), len(listed))
+            if part_hashes is None:
+                return False, f"archive {key}: invalid parts_sha256 in record"
+            if len(listed) > 1:
+                if expected_sha256 is not None:
+                    want_whole = hashlib.sha256(b"".join(part_hashes)).hexdigest()
+                    if not hmac.compare_digest(want_whole, expected_sha256):
+                        return False, f"archive {key} sha256 mismatch: record sha256 does not match parts_sha256"
+                part_checks = [(part_size, digest) for (part_size, _), digest in zip(listed, part_hashes)]
+                expected_sha256 = None
         # Parts or not, the stream is one tar (`archive_parts`).
         ok, what = _extract(proc.stdout.fileno(), key, roots, [str(o) for o in meta.get("outputs") or []],
-                            int(meta.get("size") or 0), stop=proc.kill, sha256=expected_sha256)
+                            size, stop=proc.kill, sha256=expected_sha256, part_checks=part_checks)
     finally:
         if not ok and proc.poll() is None:
             proc.kill()  # refused or torn: the rest of its stream is not wanted
@@ -557,12 +573,13 @@ def _extract_parts(links: list[Callable[[], Any]], key: str, roots: dict[str, st
 
 
 def _extract(fd: int, key: str, roots: dict[str, str], outputs: list[str], size: int,
-             stop: Callable[[], None], sha256: str | None = None) -> tuple[bool, str]:
+             stop: Callable[[], None], sha256: str | None = None,
+             part_checks: list[tuple[int, bytes]] | None = None) -> tuple[bool, str]:
     """Decompress the archive stream on `fd` and extract it into `roots` (`fetch`), each member
     under one of the archive's declared `outputs` (`_member_refusal`): whole when
-    exactly `size` bytes came (its record's), its `sha256` matches when given, and both the
-    decompressor and the tar ended well. `stop` ends the stream's source, when extraction stops
-    before its end."""
+    exactly `size` bytes came (its record's), its `sha256` or per-part `part_checks` match when
+    given, and both the decompressor and the tar ended well. `stop` ends the stream's source, when
+    extraction stops before its end."""
     trees = {label: Path(t).resolve() for label, t in roots.items()}
     declared = [hit for o in outputs if (hit := _unroot(o, trees)) is not None]
     n = 0
@@ -570,6 +587,31 @@ def _extract(fd: int, key: str, roots: dict[str, str], outputs: list[str], size:
     assert z.stdin is not None and z.stdout is not None
     got = [0]
     hasher = hashlib.sha256() if sha256 is not None else None
+    part_idx = [0]
+    part_rem = [part_checks[0][0] if part_checks else 0]
+    part_hasher = [hashlib.sha256()] if part_checks else []
+    part_mismatch: list[str] = []
+
+    def feed_parts(chunk: bytes) -> None:
+        if not part_checks or part_mismatch:
+            return
+        view = memoryview(chunk)
+        while view and part_idx[0] < len(part_checks):
+            take = min(len(view), part_rem[0])
+            part_hasher[0].update(view[:take])
+            view = view[take:]
+            part_rem[0] -= take
+            if part_rem[0] == 0:
+                idx = part_idx[0]
+                actual = part_hasher[0].digest()
+                expected = part_checks[idx][1]
+                if not hmac.compare_digest(actual, expected):
+                    part_mismatch.append(f"archive {key} sha256 mismatch in part {idx}")
+                    return
+                part_idx[0] += 1
+                if part_idx[0] < len(part_checks):
+                    part_rem[0] = part_checks[part_idx[0]][0]
+                    part_hasher[0] = hashlib.sha256()
 
     def pump() -> None:
         """The stream into the decompressor, counted."""
@@ -578,6 +620,8 @@ def _extract(fd: int, key: str, roots: dict[str, str], outputs: list[str], size:
                 got[0] += len(chunk)
                 if hasher is not None:
                     hasher.update(chunk)
+                elif part_checks is not None:
+                    feed_parts(chunk)
                 z.stdin.write(chunk)  # type: ignore[union-attr]
         except (BrokenPipeError, OSError):
             pass
@@ -665,6 +709,10 @@ def _extract(fd: int, key: str, roots: dict[str, str], outputs: list[str], size:
         return ok, what
     if got[0] != size:
         return False, f"archive {key} is torn: {got[0]} of its {size} bytes came"
+    if part_mismatch:
+        return False, part_mismatch[0]
+    if part_checks is not None and part_idx[0] != len(part_checks):
+        return False, f"archive {key} sha256 mismatch: incomplete parts ({part_idx[0]} of {len(part_checks)})"
     if hasher is not None and sha256 is not None:
         actual = hasher.hexdigest()
         if not hmac.compare_digest(actual, sha256):

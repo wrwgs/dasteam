@@ -894,7 +894,22 @@ class TestParts(ArchiveCase):
             with self.subTest(bad=bad):
                 self.rewrite(parts_sha256=bad)
                 self.assert_missed(tgt, self.fetch(roots, ident), "invalid parts_sha256")
-        self.assertEqual(len(base64.b64decode(meta["parts_sha256"])), len(meta["parts"]) * 32)
+        raw_parts = base64.b64decode(meta["parts_sha256"])
+        self.assertEqual(len(raw_parts), len(meta["parts"]) * 32)
+        self.assertEqual(meta["sha256"], hashlib.sha256(raw_parts).hexdigest())
+
+    def test_multipart_streamed_flipped_byte_is_refused(self) -> None:
+        self.packed()
+        arc_p, _ = archive.paths(self.archives, self.key())
+        data = bytearray(arc_p.read_bytes())
+        idx = data.index(self.big[4096:4160]) + 10
+        data[idx] ^= 0x01
+        arc_p.write_bytes(data)
+        tgt = self.target()
+        ok, what = archive.fetch(archive.source_command(server(self.archives), self.key()), self.key(),
+                                 {"self": str(tgt)}, self.ident(tgt))
+        self.assertFalse(ok, what)
+        self.assertIn("sha256 mismatch", what)
 
     def test_a_server_that_goes_away_is_a_miss(self) -> None:
         self.packed()
