@@ -103,6 +103,23 @@ class TestWorker(unittest.TestCase):
                          {"one": {"cap_cores": 2.0, "cpu.max": "200000 100000"},
                           "eight": {"cap_cores": 12.0, "cpu.max": "1200000 100000"}})
 
+    def test_archive_shards_are_not_capped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            worker = self.worker(root, CgroupV2Backend(root / "cg" / "dasteam" / "work" / "q"),
+                                 "[queues.default]\nshard_cpu_cap_factor = 1.5\n")
+            for action in ("pack", "fetch"):
+                with self.subTest(action=action):
+                    spec = {"token": action, "job_id": "j", "shard_id": action, "cmd": ["true"], "cwd": td,
+                            "env": {}, "tree": "host", "cores": 1, "archive": action,
+                            "source": {"project": "p", "commit": "0" * 40, "tree": "1" * 40, "root": td}}
+                    with mock.patch("dasteam.queue.worker.subprocess.Popen") as popen:
+                        worker._spawn_attempt(spec, time.time())
+                    unit = json.loads(Path(popen.call_args.args[0][-1]).read_text())["unit"]
+                    self.assertIsNone(unit.get("cap_cores"))
+                    self.assertFalse((Path(unit["cgroup"]) / "cpu.max").exists())
+            worker._release_lock()
+
     def test_without_the_key_no_shard_has_a_quota(self) -> None:
         none = {"cap_cores": None, "cpu.max": None}
         self.assertEqual(self.spawned("[queues.default]\n"), {"one": none, "eight": none})
