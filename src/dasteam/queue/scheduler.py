@@ -3416,6 +3416,7 @@ class _Plan:
     # the outputs fetched to a host that shards use there, the pool units and the jobs running.
     active_writes: list[tuple[WriteScope, list[str]]] = field(default_factory=list)
     outputs: _OutputsInUse = field(default_factory=lambda: _OutputsInUse())
+    fetch_active: bool = False
     keys_started: set[tuple[str | None, str]] = field(default_factory=set)
     running_pools: dict[str, int] = field(default_factory=dict)
     running_jobs: set[str] = field(default_factory=set)
@@ -3695,6 +3696,7 @@ class _Plan:
         # Stage 1: Job-cap & class draining (global)
         self.pool_cands, stage1_blocked = _stage1_jobcap_filter(self.candidates, self.running, self.cfg)
         self.res.blocked_reasons.update(stage1_blocked)
+        self.fetch_active = bool(self.outputs.fetched_written) or any(c.is_fetch for c in self.pool_cands)
 
     def _usable(self, w: _WorkerState, c: CandidateShard) -> bool:
         """Whether `c` may start on `w`: eligible there, and `w` is not draining for an exclusive
@@ -3780,7 +3782,7 @@ class _Plan:
         """How long the shards running in `cand`'s landing tree on `host` hold its start by the files they
         write or read (`_files_conflict`), by their predicted remaining time. Those in another job's
         tree, or in the shared workspace when `cand` writes in a host tree, do not delay it."""
-        if not cand.writes and not cand.fetched and not cand.upstream_reads:
+        if not cand.writes and not cand.fetched and (not cand.upstream_reads or not self.fetch_active):
             return 0.0
         scope = cand.write_scope(host)
         return max((r.remaining_s(self.now) for r in self.running if _files_conflict(cand, scope, r)), default=0.0)
@@ -3801,6 +3803,7 @@ class _Plan:
                     self.outputs.written.append((c.write_scope(), c.writes_on(c.target)))
                 if c.is_fetch:
                     self.outputs.fetched_written.append((c.write_scope(), c.writes_on(c.target)))
+                    self.fetch_active = True
 
     def _files_why(self, cand: CandidateShard) -> str | None:
         """What the files `cand` writes and reads on its host wait for: a shard that writes one of its
@@ -3808,7 +3811,7 @@ class _Plan:
         of fetched outputs, a build that writes them, running or about to (`outputs-written`); and for
         a fetch replacing outputs, shards downstream of builds writing those paths (`outputs-read` /
         `outputs-written`). None: nothing, or a reader whose builds are not there yet, which starts nowhere."""
-        if not cand.writes and not cand.fetched and not cand.upstream_reads:  # most of a backlog
+        if not cand.writes and not cand.fetched and (not cand.upstream_reads or not self.outputs.fetched_written):  # most of a backlog
             return None
         scope, writes, reads = cand.write_scope(), cand.writes_on(cand.target), cand.reads_on(cand.target)
         if writes and any(_write_sets_conflict(scope, writes, s, ws) for s, ws in self.active_writes):
@@ -3947,6 +3950,7 @@ class _Plan:
             self.outputs.upstream_read.append((c.write_scope(w.host), c.upstream_reads))
         if c.is_fetch and writes:
             self.outputs.fetched_written.append((c.write_scope(w.host), writes))
+            self.fetch_active = True
         for pk, pv in (c.spec.get("pools") or {}).items():
             self.running_pools[pk] = self.running_pools.get(pk, 0) + pv
         self.running_jobs.add(c.job_id)
