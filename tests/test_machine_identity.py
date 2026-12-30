@@ -64,6 +64,13 @@ class TestMachineName(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "machine.cache_cap"):
             self.config('[machine]\ncache_cap = -1\n')
 
+    def test_the_address_archives_are_served_at_by_tcp(self) -> None:
+        machine = self.config('[machine]\narchive_tcp = "10.0.0.1:7750-7757"\narchive_tcp_bind = "0.0.0.0"\n').machine
+        self.assertEqual((machine.archive_tcp, machine.archive_tcp_bind), ("10.0.0.1:7750-7757", "0.0.0.0"))
+        self.assertIsNone(self.config("").machine.archive_tcp)
+        with self.assertRaisesRegex(ValueError, "machine.archive_tcp"):
+            self.config('[machine]\narchive_tcp = "somewhere"\n')
+
 
 class TestHostNamesKeepTheirValues(unittest.TestCase):
     """A container's own state keeps the host name (`util.host_name`) even where
@@ -104,15 +111,17 @@ class TestArchiveSend(unittest.TestCase):
     def test_it_runs_exactly_what_source_command_sends(self) -> None:
         source = {"ssh": "dasteam-allegro", "path": "/w/dasteam/src", "python": "/usr/bin/python3",
                   "dir": "/w/state/archives"}
-        cmd = archive.source_command(source, "ab12cd34ef567890")
-        self.assertEqual(cmd[:3], ["ssh", "-o", "BatchMode=yes"])
-        self.assertEqual(self.send(cmd[-1]), shlex.split(cmd[-1]))
+        for action in ("send", "serve"):
+            cmd = archive.source_command(source, "ab12cd34ef567890", action)
+            self.assertEqual(cmd[:3], ["ssh", "-o", "BatchMode=yes"])
+            self.assertEqual(self.send(cmd[-1]), shlex.split(cmd[-1]))
 
     def test_anything_else_is_refused(self) -> None:
         good = shlex.split(archive.source_command(
             {"ssh": "h", "path": "/w/src", "python": "/usr/bin/python3", "dir": "/w/a"}, "ab12cd34ef567890")[-1])
         for argv in (["sh", "-c", "id"], [*good[:-1], "not-hex"], [*good[:7], "/w/../etc", *good[8:]],
-                     [good[0], "PYTHONPATH=rel", *good[2:]], [*good, "extra"]):
+                     [good[0], "PYTHONPATH=rel", *good[2:]], [*good, "extra"],
+                     [*good[:5], "pack", *good[6:]]):
             with self.subTest(argv=argv), self.assertRaises(SystemExit) as cm:
                 self.send(shlex.join(argv))
             self.assertEqual(cm.exception.code, 126)

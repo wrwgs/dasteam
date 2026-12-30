@@ -104,7 +104,7 @@ as an archive fetched over ssh, when that is sooner than building them there
 
 1. **Has its own key pair** for fetching, e.g. `~/.ssh/dasteam-worker` (`ssh-keygen -t ed25519`).
 2. **Lets the peers fetch from it, and nothing else**: each peer's public key goes into its
-   `~/.ssh/authorized_keys` with the forced command, which runs only the archive send a fetching
+   `~/.ssh/authorized_keys` with the forced command, which runs only the archive send or serve a fetching
    worker asks for and refuses anything else with exit 126 (`dasteam install` links it):
 
    ```
@@ -120,6 +120,24 @@ as an archive fetched over ssh, when that is sooner than building them there
 exit 126 and `refused: not the archive send command`: the key is accepted and the forced command
 holds. No single command tests a real fetch: `queue show <id>` shows one as an archive row of a
 job whose shard ran on another machine than the build it needs (`via` `fetch:<source machine>`).
+
+### Archives over plain TCP
+
+On a link that joins the machines alone, a machine may serve its archives without encryption:
+
+```toml
+[machine]
+ssh = "dasteam-mac1"
+archive_tcp = "10.0.0.1:7750-7757"   # this machine's address on that link, and free ports: one per fetch at a time
+# archive_tcp_bind = "0.0.0.0"       # in a container that publishes those ports
+```
+
+A fetch still starts over ssh. The packing server then listens on that address for the time of the
+fetch, for its one archive, and the fetching side gets the port and a one-time token over ssh; each
+side proves that it knows the token before any byte of the archive moves. Nothing is encrypted, so
+whoever can read the link can read the archive, and whoever can change what is on it can change the
+archive. Without the setting, without a free port or when the address cannot be reached, the bytes
+come over ssh. The worker reads the setting at its start.
 
 ## Containment
 

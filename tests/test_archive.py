@@ -16,18 +16,21 @@ import contextlib
 import io
 import json
 import os
+import socket
 import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from typing import Iterator
 from unittest import mock
 
-from dasteam.queue import archive, gittree
+from dasteam.queue import archive, archive_link, archive_parts, gittree
+from dasteam.util import tcp_address
 
 _STAND_IN = """#!{python}
 import sys
@@ -37,7 +40,7 @@ if "-d" in sys.argv[1:]:
     if not data.startswith(magic):
         sys.stderr.write("zstd: not a compressed stream\\n")
         sys.exit(1)
-    sys.stdout.buffer.write(data[len(magic):])
+    sys.stdout.buffer.write(data.replace(magic, b""))  # one frame after the other is one stream
 else:
     sys.stdout.buffer.write(magic + data)
 """
@@ -100,6 +103,8 @@ OUTPUTS = ["self/pkg/.lake"]
 
 
 class ArchiveCase(unittest.TestCase):
+    SERVED = False  # fetch ranges side by side (`archive.fetch_served`), not one stream
+
     def setUp(self) -> None:
         self._td = tempfile.TemporaryDirectory()
         self.tmp = Path(self._td.name)
@@ -125,6 +130,10 @@ class ArchiveCase(unittest.TestCase):
     def fetch(self, roots: dict[str, str], ident: str | None, key: str | None = None) -> tuple[bool, str]:
         """Fetch the archive into `roots` from this test's packing server, over (stand-in) ssh."""
         key = key or self.key()
+        if self.SERVED:
+            got = archive.fetch_served(archive.source_command(server(self.archives), key, "serve"), key, roots, ident)
+            assert got is not None
+            return got
         return archive.fetch(archive.source_command(server(self.archives), key), key, roots, ident)
 
     def ident(self, root: Path) -> str:
@@ -361,7 +370,9 @@ class TestPackUnpack(ArchiveCase):
         tar = subprocess.check_output([archive.ZSTD, "-d", "-c"], input=arc_p.read_bytes())
         data = subprocess.check_output([archive.ZSTD, "-c"], input=tar + bytes(1 << 22))
         arc_p.write_bytes(data)
-        meta_p.write_text(json.dumps({**json.loads(meta_p.read_text()), "size": len(data)}))
+        meta = json.loads(meta_p.read_text())
+        del meta["parts"]  # one stream, as older code packed it
+        meta_p.write_text(json.dumps({**meta, "size": len(data)}))
         tgt = self.target()
         ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
         self.assertTrue(ok, what)
@@ -397,8 +408,9 @@ class TestPackUnpack(ArchiveCase):
 
     def test_the_stream_is_read_from_the_packing_servers_address(self) -> None:
         cmd = archive.source_command({"ssh": "u@m2", "dir": "/d", "python": "/py", "path": "/src"}, "k")
-        self.assertEqual(cmd[:4], ["ssh", "-o", "BatchMode=yes", "u@m2"])
-        self.assertEqual(cmd[4], "env PYTHONPATH=/src /py -m dasteam.queue.archive send --dir /d --key k")
+        self.assertEqual(cmd[:-2], ["ssh", *archive.SSH_OPTIONS])
+        self.assertEqual(cmd[-2], "u@m2")
+        self.assertEqual(cmd[-1], "env PYTHONPATH=/src /py -m dasteam.queue.archive send --dir /d --key k")
 
     def test_the_key_names_no_host_tree_and_no_attempt(self) -> None:
         tgt = self.target()
@@ -456,7 +468,8 @@ class TestProductsOnly(ArchiveCase):
         arc_p, meta_p = archive.paths(self.archives, "k")
         self.archives.mkdir(parents=True, exist_ok=True)
         arc_p.write_bytes(data)
-        meta_p.write_text(json.dumps({"size": len(data), "source": self.built_from, "outputs": outputs}))
+        meta_p.write_text(json.dumps({"size": len(data), "source": self.built_from, "outputs": outputs,
+                                      **({"parts": [len(data)]} if self.SERVED else {})}))
 
     def store_member(self, name: str) -> None:
         """An archive that declares `LAKE` and holds one file, `name`."""
@@ -604,6 +617,257 @@ class TestEvict(ArchiveCase):
         archive.paths(self.archives, "k")[0].unlink()
         archive.evict(self.archives, 10**9)
         self.assertFalse(archive.paths(self.archives, "k")[1].exists())
+
+
+
+class TestPackUnpackServed(TestPackUnpack):
+    """The same, fetched by ranges side by side."""
+
+    SERVED = True
+
+
+class TestProductsOnlyServed(TestProductsOnly):
+    """The same of an archive in parts, extracted by worker processes."""
+
+    SERVED = True
+
+
+class TestParts(ArchiveCase):
+    """An archive of many parts (`archive_parts`), over ssh and over TCP (`archive_link`)."""
+
+    SERVED = True
+    LIB = "pkg/.lake/build/lib"
+
+    def setUp(self) -> None:
+        super().setUp()
+        for patched in (mock.patch.object(archive_parts, "PART_BYTES", 4096), mock.patch.object(archive_link, "SSH_LINKS", 3),
+                        mock.patch.object(archive_link, "SSH_LINKS_BYTES", 0)):
+            patched.start()
+            self.addCleanup(patched.stop)
+        lib = self.home / self.LIB
+        self.big = os.urandom(10_000)
+        (lib / "Big.olean").write_bytes(self.big)  # split: three parts of contents
+        (lib / "Exact.olean").write_bytes(os.urandom(8192))  # split, without padding
+        for i in range(8):
+            (lib / f"S{i}.olean").write_bytes(os.urandom(1500))
+        (lib / "Empty.olean").write_bytes(b"")
+        os.link(lib / "Big.olean", lib / "Hard.olean")
+        os.symlink("Big.olean", lib / "Sym.olean")
+        (lib / "Big.olean").chmod(0o555)
+        os.utime(lib / "Big.olean", (1000, 1000))
+        os.utime(lib, (2000, 2000))
+
+    def packed(self) -> dict:
+        ok, what = self.pack()
+        self.assertTrue(ok, what)
+        return json.loads(archive.paths(self.archives, self.key())[1].read_text())
+
+    def rewrite(self, **changes: object) -> None:
+        meta_p = archive.paths(self.archives, self.key())[1]
+        meta_p.write_text(json.dumps({**json.loads(meta_p.read_text()), **changes}))
+
+    def assert_fetched(self, tgt: Path) -> None:
+        self.assertEqual(sorted(p.name for p in (tgt / self.LIB).iterdir()),
+                         sorted(p.name for p in (self.home / self.LIB).iterdir()))
+        for p in (self.home / self.LIB).iterdir():
+            self.assertEqual((tgt / self.LIB / p.name).read_bytes(), p.read_bytes(), p.name)
+        big = (tgt / self.LIB / "Big.olean").stat()
+        self.assertEqual((stat.S_IMODE(big.st_mode), big.st_mtime, big.st_nlink), (0o755, 1000, 1))
+        self.assertEqual((tgt / self.LIB).stat().st_mtime, 2000)
+        self.assertEqual(os.readlink(tgt / self.LIB / "Sym.olean"), "Big.olean")
+
+    def assert_missed(self, tgt: Path, got: tuple[bool, str], why: str) -> None:
+        """A miss that left whole files only, and no temporary ones."""
+        self.assertFalse(got[0], got[1])
+        self.assertIn(why, got[1])
+        for p in (tgt / "pkg/.lake").rglob("*"):
+            if p.is_file():
+                self.assertEqual(p.read_bytes(), (self.home / p.relative_to(tgt)).read_bytes(), p)
+            self.assertFalse(p.name.startswith(archive_parts.TEMP), p)
+
+    def test_parts_side_by_side_are_the_outputs(self) -> None:
+        meta = self.packed()
+        self.assertEqual([n for _, n in (p for p in meta["parts"] if isinstance(p, list))], [4096, 4096, 2048, 4096, 4096])
+        self.assertEqual(sum(p[0] if isinstance(p, list) else p for p in meta["parts"]), meta["size"])
+        tgt = self.target()
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
+        self.assertTrue(ok, what)
+        self.assertIn("over 3 ssh links", what)
+        self.assert_fetched(tgt)
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))  # over what is there
+        self.assertTrue(ok, what)
+        self.assert_fetched(tgt)
+
+    def test_code_that_knows_no_parts_reads_one_tar(self) -> None:
+        self.packed()
+        tgt = self.target()
+        ok, what = archive.fetch(archive.source_command(server(self.archives), self.key()), self.key(),
+                                 {"self": str(tgt)}, self.ident(tgt))
+        self.assertTrue(ok, what)
+        self.assertEqual((tgt / self.LIB / "Big.olean").read_bytes(), self.big)
+        self.assertEqual((tgt / self.LIB / "Hard.olean").read_bytes(), self.big)
+
+    def test_a_server_that_does_not_serve_is_asked_for_the_stream(self) -> None:
+        # An older forced command refuses `serve`: no answer, and `main` asks for `send`.
+        self.packed()
+        self.assertIsNone(archive.fetch_served(["sh", "-c", "exit 126"], self.key(), {"self": "/x"}, "t"))
+        tgt = self.target()
+        with mock.patch.object(archive, "fetch_served", return_value=None) as served, \
+                mock.patch.dict(os.environ, {archive.IDENT_ENV: self.ident(tgt)}), mock.patch("builtins.print"):
+            rc = archive.main(["fetch", "--from", json.dumps({**server(self.archives), "serve": True}), "--key", self.key(),
+                               "--root", f"self={tgt}"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(served.call_count, 1)
+        self.assertEqual((tgt / self.LIB / "Big.olean").read_bytes(), self.big)
+
+    def test_over_tcp(self) -> None:
+        self.packed()
+        archive_link.publish(self.archives, "127.0.0.1:20000-60000", None)
+        tgt = self.target()
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
+        self.assertTrue(ok, what)
+        self.assertIn(" tcp links", what)
+        self.assert_fetched(tgt)
+        # An address nobody can reach: ssh.
+        archive_link.publish(self.archives, "127.0.0.1:20000-60000", None)
+        tgt = self.target()
+        with mock.patch.object(archive_link.TcpLink, "__init__", side_effect=ConnectionRefusedError()):
+            ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
+        self.assertTrue(ok, what)
+        self.assertIn(" ssh links", what)
+        archive_link.publish(self.archives, None, None)
+        self.assertFalse((self.archives / archive_link.LISTEN).exists())
+
+    def test_tcp_serves_only_who_knows_the_token_and_is_believed_only_with_it(self) -> None:
+        self.packed()
+        archive_link.publish(self.archives, "127.0.0.1:20000-60000", None)
+        first = archive_link.SshLink(archive.source_command(server(self.archives), self.key(), "serve"))
+        self.addCleanup(first.close)
+        first.open()
+        self.assertNotIn("tcp", first.meta)
+        with self.assertRaises(OSError):
+            archive_link.TcpLink({**first.tcp, "token": "0" * 64})
+        with socket.create_connection((first.tcp["host"], first.tcp["port"]), timeout=10) as s:
+            s.sendall(b"0" * 32 + b"\n" + b"0" * 64 + b"\n0 100\n")
+            got = b""
+            with contextlib.suppress(ConnectionResetError):
+                while more := s.recv(4096):
+                    got += more
+        self.assertEqual(len(got), 33)  # its nonce, and nothing else
+        # Another server at that address: the fetching side does not take it for the right one.
+        with socket.create_server(("127.0.0.1", 0)) as other:
+            def answer() -> None:
+                conn, _ = other.accept()
+                with conn:
+                    conn.sendall(b"0" * 32 + b"\n" + b"0" * 64 + b"\n")
+                    conn.recv(4096)
+            t = threading.Thread(target=answer)
+            t.start()
+            with self.assertRaises(OSError):
+                archive_link.TcpLink({**first.tcp, "port": other.getsockname()[1]})
+            t.join()
+
+    def test_parts_that_are_not_the_archives_are_a_miss(self) -> None:
+        meta = self.packed()
+        parts, tgt = meta["parts"], self.target()
+        roots, ident = {"self": str(tgt)}, self.ident(tgt)
+        for wrong in ([], None, "x", parts[:-1], [*parts, 1], [0, *parts], [[parts[0], 5], *parts[1:]], [True, *parts]):
+            with self.subTest(wrong=wrong):
+                self.rewrite(parts=wrong)
+                self.assert_missed(tgt, self.fetch(roots, ident), "lists no parts")
+        i = next(i for i, p in enumerate(parts) if isinstance(p, list))
+        for wrong in ([*parts[:i], [parts[i][0], 4095], *parts[i + 1:]],  # contents of another size
+                      [*parts[:i], parts[i][0], *parts[i + 1:]],  # contents taken for members
+                      [*parts[:-1], [parts[-1], 512]]):  # members taken for contents
+            with self.subTest(wrong=wrong):
+                self.rewrite(parts=wrong)
+                self.assert_missed(tgt, self.fetch(roots, ident), "torn")
+
+    def test_a_damaged_part_is_a_miss(self) -> None:
+        self.packed()
+        arc_p, _ = archive.paths(self.archives, self.key())
+        data = bytearray(arc_p.read_bytes())
+        data[data.index(self.big[4096:4160]) - len(b"ZSTD-STAND-IN\n")] ^= 0xFF  # the second of the split file's
+        arc_p.write_bytes(data)
+        tgt = self.target()
+        self.assert_missed(tgt, self.fetch({"self": str(tgt)}, self.ident(tgt)), "torn")
+        self.assertFalse((tgt / self.LIB / "Big.olean").exists())
+
+    def test_a_server_that_goes_away_is_a_miss(self) -> None:
+        self.packed()
+        size = archive.paths(self.archives, self.key())[0].stat().st_size
+        serve = archive.source_command(server(self.archives), self.key(), "serve")
+        tgt = self.target()
+        cut = self.tmp / "cut.py"  # passes on the first bytes as they come, then ends with its server
+        cut.write_text("import os, shlex, subprocess, sys\n"
+                       "p = subprocess.Popen(shlex.split(sys.argv[1]), stdout=subprocess.PIPE)\n"
+                       f"left = {size // 4}\n"
+                       "while left and (d := os.read(p.stdout.fileno(), left)):\n"
+                       "    os.write(1, d)\n    left -= len(d)\n"
+                       "p.kill()\n")
+        cmd = [sys.executable, str(cut), serve[-1]]
+        got = archive.fetch_served(cmd, self.key(), {"self": str(tgt)}, self.ident(tgt))
+        assert got is not None
+        self.assert_missed(tgt, got, "ended")
+
+    def test_a_server_that_stalls_is_a_miss(self) -> None:
+        meta = self.packed()
+        script = f"import sys, time; print({json.dumps(json.dumps(meta))}, flush=True); time.sleep(60)"
+        tgt = self.target()
+        with mock.patch.object(archive_link, "STALL_S", 0.2):
+            got = archive.fetch_served([sys.executable, "-c", script], self.key(), {"self": str(tgt)}, self.ident(tgt))
+        assert got is not None
+        self.assert_missed(tgt, got, "ended")
+
+    def test_a_member_twice_and_a_link_out_of_the_output_are_refused(self) -> None:
+        name = "self/pkg/.lake/x"
+        for second, why in ((tarfile.REGTYPE, "twice"), (tarfile.FIFOTYPE, "neither a file")):
+            with self.subTest(why=why):
+                tar = io.BytesIO()
+                with tarfile.open(fileobj=tar, mode="w") as tf:
+                    for kind in (tarfile.REGTYPE, second):
+                        m = tarfile.TarInfo(name)
+                        m.type = kind
+                        tf.addfile(m)
+                self.store_archive(tar)
+                ok, what = self.fetch({"self": str(self.target())}, self.built_from, "k")
+                self.assertFalse(ok, what)
+                self.assertIn(why, what)
+        # A link the archive brings, and a member behind it: nothing is written where it leads.
+        away = self.tmp / "away"
+        away.mkdir()
+        tar = io.BytesIO()
+        with tarfile.open(fileobj=tar, mode="w") as tf:
+            for name, to in (("self/pkg/.lake/d", str(away)), ("self/pkg/.lake/d/y", "z")):
+                m = tarfile.TarInfo(name)
+                m.type, m.linkname = tarfile.SYMTYPE, to
+                tf.addfile(m)
+        self.store_archive(tar)
+        ok, what = self.fetch({"self": str(self.target())}, self.built_from, "k")
+        self.assertFalse(ok, what)
+        self.assertEqual(list(away.iterdir()), [])
+
+    def store_archive(self, tar: io.BytesIO) -> None:
+        data = subprocess.check_output([archive.ZSTD, "-c"], input=tar.getvalue())
+        arc_p, meta_p = archive.paths(self.archives, "k")
+        self.archives.mkdir(parents=True, exist_ok=True)
+        arc_p.write_bytes(data)
+        meta_p.write_text(json.dumps({"size": len(data), "source": self.built_from, "outputs": OUTPUTS, "parts": [len(data)]}))
+
+    def test_the_record_of_a_large_archive_stays_one_short_line(self) -> None:
+        m = tarfile.TarInfo("self/x")
+        m.size = 1 << 40
+        with mock.patch.object(archive_parts, "PART_BYTES", 32 << 20):
+            parts = [p.size if not p.contents else [p.size, p.size] for p in archive_parts._cut([(m, "/x")] * 2)]
+        self.assertLess(len(parts), 1100)
+        self.assertLess(len(json.dumps(parts)), 1 << 15)
+
+    def test_the_address_of_archive_tcp(self) -> None:
+        self.assertEqual(tcp_address("10.0.0.1:7000-7007"), ("10.0.0.1", 7000, 7007))
+        self.assertEqual(tcp_address("10.0.0.1:7000"), ("10.0.0.1", 7000, 7000))
+        for bad in ("host:1", "10.0.0.1", "10.0.0.1:0", "10.0.0.1:9-8", "10.1:7000", ":7000"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                tcp_address(bad)
 
 
 if __name__ == "__main__":

@@ -174,7 +174,7 @@ class TestArchiveTransfer(TempDirCase):
         self.assertIn(str(self.tmp / "checkouts"), (self.ws / "result").read_text())
         self.assertEqual((self.row(job, "B#pack@mac2")["state"], self.row(job, f"B@{COORDINATOR}")["state"]),
                          ("done", "done"))
-        self.assertIn("fetched", shard_log(self.store, job, f"B@{COORDINATOR}"))
+        self.assertRegex(shard_log(self.store, job, f"B@{COORDINATOR}"), r"fetched \d+ entries over \d+ ssh links")
         ev = [e["ev"] for e in self.events()]
         self.assertIn("archive_pack", ev)
         self.assertNotIn("archive_miss", ev)
