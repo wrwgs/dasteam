@@ -12,7 +12,9 @@ reads the stream of `send` run here, as the packing server runs it for an ssh co
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -372,7 +374,8 @@ class TestPackUnpack(ArchiveCase):
         arc_p.write_bytes(data)
         meta = json.loads(meta_p.read_text())
         del meta["parts"]  # one stream, as older code packed it
-        meta_p.write_text(json.dumps({**meta, "size": len(data)}))
+        meta.pop("parts_sha256", None)
+        meta_p.write_text(json.dumps({**meta, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()}))
         tgt = self.target()
         ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
         self.assertTrue(ok, what)
@@ -440,6 +443,83 @@ class TestPackUnpack(ArchiveCase):
                                  capture_output=True)
         self.assertEqual(unnamed.returncode, archive.ARCHIVE_MISS_EXIT)
         self.assertIn(b"[machine] ssh", unnamed.stdout)
+
+    def test_pack_records_sha256_and_fetch_verifies_it(self) -> None:
+        ok, what = self.pack()
+        self.assertTrue(ok, what)
+        arc_p, meta_p = archive.paths(self.archives, self.key())
+        data = arc_p.read_bytes()
+        meta = json.loads(meta_p.read_text())
+        self.assertEqual(meta["sha256"], hashlib.sha256(data).hexdigest())
+        raw_parts = base64.b64decode(meta["parts_sha256"])
+        self.assertEqual(len(raw_parts), len(meta["parts"]) * 32)
+        tgt = self.target()
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
+        self.assertTrue(ok, what)
+
+    def test_flipped_byte_is_refused_with_miss_exit(self) -> None:
+        ok, what = self.pack()
+        self.assertTrue(ok, what)
+        arc_p, _ = archive.paths(self.archives, self.key())
+        data = bytearray(arc_p.read_bytes())
+        # Flip a byte inside the file payload so the stand-in zstd frame check does not catch it.
+        idx = data.index(b"olean-A")
+        data[idx] ^= 0x01
+        arc_p.write_bytes(data)
+        tgt = self.target()
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
+        self.assertFalse(ok)
+        self.assertIn("sha256 mismatch", what)
+        env = {**os.environ, archive.IDENT_ENV: self.ident(tgt),
+               "PYTHONPATH": str(Path(archive.__file__).resolve().parents[2])}
+        src = {**server(self.archives), **({"serve": True} if self.SERVED else {})}
+        res = subprocess.run([sys.executable, "-m", "dasteam.queue.archive", "fetch", "--from", json.dumps(src),
+                              "--key", self.key(), "--root", f"self={tgt}"], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, archive.ARCHIVE_MISS_EXIT, res.stdout)
+        self.assertIn("sha256 mismatch", res.stdout)
+
+    def test_missing_sha256_in_older_record_still_works(self) -> None:
+        ok, what = self.pack()
+        self.assertTrue(ok, what)
+        _, meta_p = archive.paths(self.archives, self.key())
+        meta = json.loads(meta_p.read_text())
+        meta.pop("sha256", None)
+        meta.pop("parts_sha256", None)
+        meta_p.write_text(json.dumps(meta))
+        tgt = self.target()
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
+        self.assertTrue(ok, what)
+
+    def test_invalid_sha256_in_record_is_refused(self) -> None:
+        ok, what = self.pack()
+        self.assertTrue(ok, what)
+        _, meta_p = archive.paths(self.archives, self.key())
+        meta = json.loads(meta_p.read_text())
+        meta["sha256"] = "not-a-valid-sha256"
+        meta_p.write_text(json.dumps(meta))
+        tgt = self.target()
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
+        self.assertFalse(ok)
+        self.assertIn("invalid sha256", what)
+
+    def test_single_part_sha256_checked_without_parts_sha256(self) -> None:
+        ok, what = self.pack()
+        self.assertTrue(ok, what)
+        arc_p, meta_p = archive.paths(self.archives, self.key())
+        meta = json.loads(meta_p.read_text())
+        self.assertEqual(len(meta["parts"]), 1)
+        meta.pop("parts_sha256", None)
+        meta_p.write_text(json.dumps(meta))
+        tgt = self.target()
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
+        self.assertTrue(ok, what)
+        data = bytearray(arc_p.read_bytes())
+        data[data.index(b"olean-A")] ^= 0x01
+        arc_p.write_bytes(data)
+        tgt2 = self.target()
+        ok, what = self.fetch({"self": str(tgt2)}, self.ident(tgt2))
+        self.assertFalse(ok)
+        self.assertIn("sha256 mismatch", what)
 
 
 class TestProductsOnly(ArchiveCase):
@@ -792,6 +872,44 @@ class TestParts(ArchiveCase):
         tgt = self.target()
         self.assert_missed(tgt, self.fetch({"self": str(tgt)}, self.ident(tgt)), "torn")
         self.assertFalse((tgt / self.LIB / "Big.olean").exists())
+
+    def test_multipart_tcp_flipped_byte_is_refused(self) -> None:
+        self.packed()
+        archive_link.publish(self.archives, "127.0.0.1:20000-60000", None)
+        self.addCleanup(archive_link.publish, self.archives, None, None)
+        arc_p, _ = archive.paths(self.archives, self.key())
+        data = bytearray(arc_p.read_bytes())
+        idx = data.index(self.big[4096:4160]) + 10
+        data[idx] ^= 0x01
+        arc_p.write_bytes(data)
+        tgt = self.target()
+        self.assert_missed(tgt, self.fetch({"self": str(tgt)}, self.ident(tgt)), "sha256 mismatch")
+        self.assertFalse((tgt / self.LIB / "Big.olean").exists())
+
+    def test_invalid_parts_sha256_is_a_miss(self) -> None:
+        meta = self.packed()
+        tgt = self.target()
+        roots, ident = {"self": str(tgt)}, self.ident(tgt)
+        for bad in ("not-base64!!!", base64.b64encode(b"short").decode("ascii"), 123):
+            with self.subTest(bad=bad):
+                self.rewrite(parts_sha256=bad)
+                self.assert_missed(tgt, self.fetch(roots, ident), "invalid parts_sha256")
+        raw_parts = base64.b64decode(meta["parts_sha256"])
+        self.assertEqual(len(raw_parts), len(meta["parts"]) * 32)
+        self.assertEqual(meta["sha256"], hashlib.sha256(raw_parts).hexdigest())
+
+    def test_multipart_streamed_flipped_byte_is_refused(self) -> None:
+        self.packed()
+        arc_p, _ = archive.paths(self.archives, self.key())
+        data = bytearray(arc_p.read_bytes())
+        idx = data.index(self.big[4096:4160]) + 10
+        data[idx] ^= 0x01
+        arc_p.write_bytes(data)
+        tgt = self.target()
+        ok, what = archive.fetch(archive.source_command(server(self.archives), self.key()), self.key(),
+                                 {"self": str(tgt)}, self.ident(tgt))
+        self.assertFalse(ok, what)
+        self.assertIn("sha256 mismatch", what)
 
     def test_a_server_that_goes_away_is_a_miss(self) -> None:
         self.packed()

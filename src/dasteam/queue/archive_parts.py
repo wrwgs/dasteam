@@ -24,6 +24,8 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import hashlib
+import hmac
 import io
 import multiprocessing
 import multiprocessing.connection
@@ -127,7 +129,7 @@ def _cut(found: list[tuple[tarfile.TarInfo, str]]) -> Iterator[_Part]:
     yield part
 
 
-def _compress(part: _Part, command: list[str]) -> bytes:
+def _compress(part: _Part, command: list[str]) -> tuple[bytes, bytes]:
     z = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
     assert z.stdin is not None and z.stdout is not None
     _widen(z.stdin, z.stdout)
@@ -164,7 +166,8 @@ def _compress(part: _Part, command: list[str]) -> bytes:
         rc = z.wait()
     if rc != 0:
         raise Refused(f"{command[0]} exited {rc}")
-    return got[0]
+    data = got[0]
+    return data, hashlib.sha256(data).digest()
 
 
 def _widen(*pipes: Any) -> None:
@@ -237,16 +240,19 @@ def _write(fd: int, data: bytes | bytearray | memoryview) -> None:
         view = view[os.write(fd, view):]
 
 
-def write(out: BinaryIO, found: list[tuple[tarfile.TarInfo, str]], command: list[str]) -> list[Any]:
+def write(out: BinaryIO, found: list[tuple[tarfile.TarInfo, str]], command: list[str]) -> tuple[list[Any], str, list[bytes]]:
     """Write the tar of `found` (`members`) to `out` in parts, each compressed by `command`;
-    returns the record's `parts`."""
+    returns the record's `parts`, the whole-archive sha256 hex digest (plain digest for a single
+    part, sha256 of the concatenated part digests for multiple parts), and per-part sha256 digests."""
     listed: list[Any] = []
-    pending: deque[tuple[_Part, Future[bytes]]] = deque()
+    digests: list[bytes] = []
+    pending: deque[tuple[_Part, Future[tuple[bytes, bytes]]]] = deque()
 
     def take() -> None:
         part, done = pending.popleft()
-        data = done.result()
+        data, digest = done.result()
         _write(out.fileno(), data)
+        digests.append(digest)
         listed.append([len(data), part.size] if part.contents else len(data))
 
     n = workers()
@@ -260,7 +266,8 @@ def write(out: BinaryIO, found: list[tuple[tarfile.TarInfo, str]], command: list
             take()
     finally:
         pool.shutdown(cancel_futures=True)
-    return listed
+    whole_hex = digests[0].hex() if len(digests) == 1 else hashlib.sha256(b"".join(digests)).hexdigest()
+    return listed, whole_hex, digests
 
 
 # --- fetch --------------------------------------------------------------------------------------
@@ -302,6 +309,7 @@ class _Job:
     temp: str | None = None
     to: int = 0
     contents: int = 0
+    sha256: bytes | None = None
 
 
 @dataclass
@@ -334,7 +342,8 @@ class Extraction:
         root = hasattr(os, "geteuid") and os.geteuid() == 0
         self.owner = tarfile.open(fileobj=io.BytesIO(), mode="w") if root else None  # for `chown`
 
-    def run(self, parts: list[tuple[int, int | None]], links: list[Callable[[], Any]]) -> int:
+    def run(self, parts: list[tuple[int, int | None]], links: list[Callable[[], Any]],
+            part_hashes: list[bytes] | None = None) -> int:
         """Extract `parts` with one worker per entry of `links`, each of which opens that worker's
         link to the archive (`archive_link`). Returns the number of members. Raises when the
         archive is torn, refused or cannot be written; every file it leaves is whole then."""
@@ -349,7 +358,7 @@ class Extraction:
                 p.start()
                 there.close()
                 workers[here] = p
-            return self._dispatch(parts, workers)
+            return self._dispatch(parts, workers, part_hashes)
         finally:
             for here, p in workers.items():
                 here.close()
@@ -368,17 +377,19 @@ class Extraction:
                     if name.startswith(self.temp):
                         os.unlink(f"{beside}/{name}")
 
-    def _dispatch(self, parts: list[tuple[int, int | None]], workers: dict[Any, Any]) -> int:
+    def _dispatch(self, parts: list[tuple[int, int | None]], workers: dict[Any, Any],
+                  part_hashes: list[bytes] | None = None) -> int:
         jobs: deque[_Job] = deque()
         held: dict[int, list[_Job]] = {}  # by the part of the file's header: its contents
         left: dict[int, int] = {}
         at = to = head = 0
         for i, (size, contents) in enumerate(parts):
+            digest = part_hashes[i] if part_hashes is not None else None
             if contents is None:
-                jobs.append(_Job(i, at, size))
+                jobs.append(_Job(i, at, size, sha256=digest))
                 head, to = i, 0
             else:
-                held.setdefault(head, []).append(_Job(head, at, size, "", to, contents))
+                held.setdefault(head, []).append(_Job(head, at, size, "", to, contents, sha256=digest))
                 to += contents
             at += size
         seen: set[Place] = set()
@@ -473,6 +484,8 @@ class Extraction:
                 return
             done = _Done()
             try:
+                if job.sha256 is not None and not hmac.compare_digest(hashlib.sha256(data).digest(), job.sha256):
+                    raise Refused("is torn: sha256 mismatch")
                 if job.temp is None:
                     self._members(data, done)
                 else:
