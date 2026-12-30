@@ -106,7 +106,10 @@ def _write_sets_conflict(
     return scope_a is not None and scope_a == scope_b and write_sets_overlap(writes_a, writes_b)
 
 
-def _files_conflict(cand: CandidateShard, scope: WriteScope, r: RunningShardView) -> bool:
+def _files_conflict(
+    cand: CandidateShard, scope: WriteScope, r: RunningShardView,
+    cand_upstream: list[str] = (),
+) -> bool:
     """Whether `r`, which runs, keeps `cand` from starting where it would write and read in `scope`:
     both write one path, one is a build that writes what the other reads (`fetched_before`), or
     one is a fetch that replaces outputs of a build the other comes after (`upstream_outputs`)."""
@@ -117,7 +120,7 @@ def _files_conflict(cand: CandidateShard, scope: WriteScope, r: RunningShardView
         or (cand.is_build and r.reads and _write_sets_conflict(scope, writes, r.write_scope(), r.reads))
         or (reads and r.is_build and _write_sets_conflict(scope, reads, r.write_scope(), r.writes))
         or (cand.is_fetch and r.upstream_reads and _write_sets_conflict(scope, writes, r.write_scope(), r.upstream_reads))
-        or (cand.upstream_reads and r.is_fetch and _write_sets_conflict(scope, cand.upstream_reads, r.write_scope(), r.writes)))
+        or (cand_upstream and r.is_fetch and _write_sets_conflict(scope, cand_upstream, r.write_scope(), r.writes)))
 
 
 # A shard row's `attempt_host` of an attempt on a worker is this prefix and the worker's name (a
@@ -1301,7 +1304,10 @@ def fetched_before(job: dict[str, Any], spec: dict[str, Any],
             for host, builds in fetched_needed(job, spec, fetched).items()}
 
 
-def upstream_outputs(job: dict[str, Any], spec: dict[str, Any]) -> list[str]:
+def upstream_outputs(
+    job: dict[str, Any], spec: dict[str, Any],
+    upstream_map: dict[str, frozenset[str]] | None = None,
+) -> list[str]:
     """The outputs (named as `execution_writes`) of every build the shard of `spec` comes after,
     directly or through other shards. Empty for an archive row or an apply. Used to keep an archive
     fetch from rewriting outputs that a running shard reads even when the upstream build was built
@@ -1309,7 +1315,8 @@ def upstream_outputs(job: dict[str, Any], spec: dict[str, Any]) -> list[str]:
     if spec.get("archive") or spec.get("apply"):
         return []
     manifest = job["manifest"]
-    before = builds_upstream(manifest).get(spec.get("instance_of") or spec["id"], frozenset())
+    umap = builds_upstream(manifest) if upstream_map is None else upstream_map
+    before = umap.get(spec.get("instance_of") or spec["id"], frozenset())
     if not before:
         return []
 
@@ -2361,8 +2368,6 @@ class CandidateShard:
     writes: list[str] = field(default_factory=list)
     # By host, the outputs fetched there of the builds it comes after (`fetched_before`); None: none.
     fetched: dict[str, list[str]] | None = None
-    # Outputs of all builds it comes after (local or fetched), for conflict checks against fetches.
-    upstream_reads: list[str] = field(default_factory=list)
     # Its build key, when it is a build of a job that shares its checkout (`build_keys`): of the
     # ready builds of one key in one checkout the plan starts one per tick, in its own order.
     build_key: str | None = None
@@ -2978,13 +2983,16 @@ def _fits_beside(
     )
 
 
-def _as_running(c: CandidateShard, worker: str, now: float) -> RunningShardView:
+def _as_running(
+    c: CandidateShard, worker: str, now: float, upstream_reads: list[str] | None = None,
+) -> RunningShardView:
     """`c`, which starts on `worker` now, as a running shard there: it uses no memory yet."""
     est = c.est_on(worker)
     checkout, mapped_gib, _ = candidate_mapped(c, worker=worker)
     return RunningShardView(
         job_id=c.job_id, shard_id=c.shard_id, who=c.who, team=c.team, prio=c.prio, writes=c.writes_on(worker),
-        reads=c.reads_on(worker), is_build=c.is_build, is_fetch=c.is_fetch, upstream_reads=c.upstream_reads,
+        reads=c.reads_on(worker), is_build=c.is_build, is_fetch=c.is_fetch,
+        upstream_reads=list(upstream_reads) if upstream_reads else [],
         pools=dict(c.spec.get("pools") or {}), bound_gib=est.bound_gib, typical_gib=est.typical_gib, mean_gib=est.mean_gib,
         combined_typical_gib=est.combined_typical_gib, combined_bound_gib=est.combined_bound_gib,
         combined_mean_gib=est.combined_mean_gib, checkout=checkout, mapped_gib=mapped_gib, mem_gib=0.0,
@@ -3003,6 +3011,7 @@ def _shadow_time(
     worker: str | None = None,
     held_part: tuple[str | None, float | None, float] | None = None,
     held_write_scope: WriteScope,
+    held_upstream: list[str] = (),
 ) -> float:
     """EASY shadow time: how long until enough running shards have ended for `held` to start on
     `worker` (its estimate there), using unclamped CPU/memory deficits and the same statistical
@@ -3023,7 +3032,7 @@ def _shadow_time(
         if (
             (held.est_on(worker).cores <= cpu or held.spec.get("apply"))
             and need_committed <= room
-            and not any(_files_conflict(held, held_write_scope, p) for p in pending[i:])
+            and not any(_files_conflict(held, held_write_scope, p, held_upstream) for p in pending[i:])
         ):
             break
         t = r.remaining_s(now, 0.0)
@@ -3416,7 +3425,6 @@ class _Plan:
     # the outputs fetched to a host that shards use there, the pool units and the jobs running.
     active_writes: list[tuple[WriteScope, list[str]]] = field(default_factory=list)
     outputs: _OutputsInUse = field(default_factory=lambda: _OutputsInUse())
-    fetch_active: bool = False
     keys_started: set[tuple[str | None, str]] = field(default_factory=set)
     running_pools: dict[str, int] = field(default_factory=dict)
     running_jobs: set[str] = field(default_factory=set)
@@ -3633,7 +3641,6 @@ class _Plan:
                         checkout_key=self._keys(job).scope(spec),
                         writes=execution_writes(job, spec),
                         fetched=fetched_before(job, spec, fetched) if fetched else None,
-                        upstream_reads=upstream_outputs(job, spec),
                         # A build whose checkout other jobs share (`same-key-build` below).
                         build_key=(self._keys(job).builds.get(sh["shard_id"])
                                    if not spec.get("instance_of") else None),
@@ -3696,7 +3703,17 @@ class _Plan:
         # Stage 1: Job-cap & class draining (global)
         self.pool_cands, stage1_blocked = _stage1_jobcap_filter(self.candidates, self.running, self.cfg)
         self.res.blocked_reasons.update(stage1_blocked)
-        self.fetch_active = bool(self.outputs.fetched_written) or any(c.is_fetch for c in self.pool_cands)
+        fetch_active = bool(self.outputs.fetched_written) or any(c.is_fetch for c in self.pool_cands)
+        self.outputs.fetch_active = fetch_active
+        if fetch_active:
+            upstream_by_job: dict[str, dict[str, frozenset[str]]] = {}
+            for c in self.pool_cands:
+                job = self.jobs_by_id[c.job_id]
+                umap = upstream_by_job.get(c.job_id)
+                if umap is None:
+                    umap = upstream_by_job[c.job_id] = builds_upstream(job["manifest"])
+                if up := upstream_outputs(job, c.spec, umap):
+                    self.outputs.upstream_of[(c.job_id, c.shard_id)] = up
 
     def _usable(self, w: _WorkerState, c: CandidateShard) -> bool:
         """Whether `c` may start on `w`: eligible there, and `w` is not draining for an exclusive
@@ -3782,10 +3799,13 @@ class _Plan:
         """How long the shards running in `cand`'s landing tree on `host` hold its start by the files they
         write or read (`_files_conflict`), by their predicted remaining time. Those in another job's
         tree, or in the shared workspace when `cand` writes in a host tree, do not delay it."""
-        if not cand.writes and not cand.fetched and (not cand.upstream_reads or not self.fetch_active):
+        upstream_reads = (self.outputs.upstream_of.get((cand.job_id, cand.shard_id), ())
+                          if self.outputs.fetch_active else ())
+        if not cand.writes and not cand.fetched and not upstream_reads:
             return 0.0
         scope = cand.write_scope(host)
-        return max((r.remaining_s(self.now) for r in self.running if _files_conflict(cand, scope, r)), default=0.0)
+        return max((r.remaining_s(self.now) for r in self.running
+                    if _files_conflict(cand, scope, r, upstream_reads)), default=0.0)
 
     def _note_first_builds(self) -> None:
         """Once the candidates are placed: the builds that may start on their host go before every shard
@@ -3803,7 +3823,7 @@ class _Plan:
                     self.outputs.written.append((c.write_scope(), c.writes_on(c.target)))
                 if c.is_fetch:
                     self.outputs.fetched_written.append((c.write_scope(), c.writes_on(c.target)))
-                    self.fetch_active = True
+                    self.outputs.fetch_active = True
 
     def _files_why(self, cand: CandidateShard) -> str | None:
         """What the files `cand` writes and reads on its host wait for: a shard that writes one of its
@@ -3811,7 +3831,9 @@ class _Plan:
         of fetched outputs, a build that writes them, running or about to (`outputs-written`); and for
         a fetch replacing outputs, shards downstream of builds writing those paths (`outputs-read` /
         `outputs-written`). None: nothing, or a reader whose builds are not there yet, which starts nowhere."""
-        if not cand.writes and not cand.fetched and (not cand.upstream_reads or not self.outputs.fetched_written):  # most of a backlog
+        upstream_reads = (self.outputs.upstream_of.get((cand.job_id, cand.shard_id))
+                          if self.outputs.fetched_written else None)
+        if not cand.writes and not cand.fetched and not upstream_reads:  # most of a backlog
             return None
         scope, writes, reads = cand.write_scope(), cand.writes_on(cand.target), cand.reads_on(cand.target)
         if writes and any(_write_sets_conflict(scope, writes, s, ws) for s, ws in self.active_writes):
@@ -3824,8 +3846,8 @@ class _Plan:
         if reads and cand.builds_in_s <= 0.0 and any(
                 _write_sets_conflict(scope, reads, s, ws) for s, ws in self.outputs.written):
             return "outputs-written"
-        if cand.upstream_reads and self.outputs.fetched_written and cand.builds_in_s <= 0.0 and any(
-                _write_sets_conflict(scope, cand.upstream_reads, s, ws) for s, ws in self.outputs.fetched_written):
+        if upstream_reads and self.outputs.fetched_written and cand.builds_in_s <= 0.0 and any(
+                _write_sets_conflict(scope, upstream_reads, s, ws) for s, ws in self.outputs.fetched_written):
             return "outputs-written"
         return None
 
@@ -3941,16 +3963,18 @@ class _Plan:
         w.applies += bool(c.spec.get("apply"))
         w.exclusive_running += (c.spec.get("pools") or {}).get("exclusive", 0)
         w.starts += 1
-        w.started.append(_as_running(c, w.name, self.now))
+        upstream_reads = (self.outputs.upstream_of.get((c.job_id, c.shard_id))
+                          if self.outputs.fetch_active else None)
+        w.started.append(_as_running(c, w.name, self.now, upstream_reads))
         if writes := c.writes_on(w.host):
             self.active_writes.append((c.write_scope(w.host), writes))
         if reads := c.reads_on(w.host):
             self.outputs.read.append((c.write_scope(w.host), reads))
-        if c.upstream_reads:
-            self.outputs.upstream_read.append((c.write_scope(w.host), c.upstream_reads))
+        if upstream_reads:
+            self.outputs.upstream_read.append((c.write_scope(w.host), upstream_reads))
         if c.is_fetch and writes:
             self.outputs.fetched_written.append((c.write_scope(w.host), writes))
-            self.fetch_active = True
+            self.outputs.fetch_active = True
         for pk, pv in (c.spec.get("pools") or {}).items():
             self.running_pools[pk] = self.running_pools.get(pk, 0) + pv
         self.running_jobs.add(c.job_id)
@@ -3980,6 +4004,8 @@ class _Plan:
                     worker=w.name,
                     held_part=candidate_mapped(holder, worker=w.name),
                     held_write_scope=holder.write_scope(w.host),
+                    held_upstream=(self.outputs.upstream_of.get((holder.job_id, holder.shard_id), ())
+                                   if self.outputs.fetch_active else ()),
                 ),
             )
             for w in elig
@@ -4243,6 +4269,8 @@ class _OutputsInUse:
     written: list[tuple[WriteScope, list[str]]] = field(default_factory=list)
     upstream_read: list[tuple[WriteScope, list[str]]] = field(default_factory=list)
     fetched_written: list[tuple[WriteScope, list[str]]] = field(default_factory=list)
+    upstream_of: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    fetch_active: bool = False
 
 
 @dataclass
