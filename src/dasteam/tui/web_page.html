@@ -957,12 +957,13 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .team { font-size: 13px; padding: 4px 0 6px; }
   .tree .member > .line { min-height: 44px; } .tree .kids .kids .member > .line { min-height: 26px; }
   .member .name { font-size: 16.5px; }
-  .tree .member .age, .member .mfree { font-size: 13px; } .member :is(.mphrase, .mstatus) { font-size: 14px; } .tree:has(.topen) span.mopen { width: 84px; }
+  .tree .member .age, .member .mfree { font-size: 13px; } .member :is(.mphrase, .mstatus) { font-size: 14px; } .tree:has(.topen) span.mopen { width: 80px; }
   .member .fold { min-height: 44px; padding: 5px 12px; font-size: 14px; }
   .state i { width: 10px; height: 10px; }
   .tree .member > .msub .fold { font-size: 14px; }
   .topen { width: 44px; height: 44px; border-radius: 8px; } .topen .tbtn-ico { width: 20px; height: 20px; }
-  .mallow { width: 36px; height: 44px; border-radius: 8px; } .mallow .tbtn-ico { width: 18px; height: 18px; }
+  .member .mend { gap: 5px; padding-left: 0; } .mallow { width: 32px; height: 44px; margin-right: -1px; border-radius: 8px; } .mallow .tbtn-ico { width: 18px; height: 18px; }
+  .tmember.asleep .mallow { display: none; }  /* Start and Remove leave no room for its name */
   #card .mh-head { font-size: 16.5px; } #card .mh-head .mh-role, #card .mh-cli { font-size: 13.5px; }
   #card .mh-state .state, #card .mh-status { font-size: 15px; } #card .mh-label { font-size: 12px; }
 
