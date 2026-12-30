@@ -200,5 +200,67 @@ class TestWhatCounts(unittest.TestCase):
         self.assertEqual(len(run_files(job, by_id["b"], "h2")["writes"]), 1)
 
 
+class TestFetchOverwritesLocalOutputs(unittest.TestCase):
+    """A fetch writes directly into its build's output directory, unlinking and replacing files.
+    Even when an upstream build sharing that directory was built locally (`via=None`), a fetch of
+    another build targeting the same directory must not overlap shards downstream of it."""
+
+    def _fetch_dag(self, jid: str = "j", *, states: dict[str, str] | None = None,
+                   tree: str | None = None) -> dict[str, Any]:
+        specs = [
+            _spec("lib", kind="build", writes=[f"{WS}/lib/out"]),
+            _spec("K1", kind="build", writes=[f"{WS}/k1/out"], after=["lib"]),
+            _spec("K2", kind="build", writes=[f"{WS}/k2/out"], after=["lib"]),
+            _spec("lib-extra", kind="build", writes=[f"{WS}/lib/out"], after=["lib"]),
+            {**_spec("lib-extra#pack@m1", kind="task", writes=[f"{WS}/lib/out"], after=[]),
+             "instance_of": "lib-extra", "archive": "pack"},
+            {**_spec("lib-extra@m2", kind="build", writes=[f"{WS}/lib/out"], after=["lib-extra#pack@m1"]),
+             "instance_of": "lib-extra", "archive": "fetch"},
+        ]
+        all_states = {
+            "lib": "done",
+            "K1": "pending",
+            "K2": "pending",
+            "lib-extra": "pending",
+            "lib-extra#pack@m1": "done",
+            "lib-extra@m2": "pending",
+            **(states or {}),
+        }
+        job = _job(jid, specs, states=all_states, running=True)
+        job["build_hosts"] = [
+            {"build_id": "lib", "host": HOST, "run": f"lib@{HOST}", "state": "done", "via": None},
+            {"build_id": "lib-extra", "host": HOST, "run": f"lib-extra@{HOST}", "state": "pending", "via": FETCHED},
+        ]
+        if tree is not None:
+            job["manifest"]["source"]["tree"] = tree
+        return job
+
+    def test_fetch_waits_for_running_downstream_builds_of_local_lib(self) -> None:
+        job = self._fetch_dag(states={"lib-extra@m2": "ready"})
+        res = _plan([job], [_run(job, "K1"), _run(job, "K2")])
+        self.assertEqual((_started(res), res.blocked_reasons), ([], {("j", "lib-extra@m2"): "outputs-read"}))
+
+    def test_downstream_builds_wait_for_running_fetch_of_local_lib(self) -> None:
+        job = self._fetch_dag(states={"K1": "ready", "K2": "ready"})
+        res = _plan([job], [_run(job, "lib-extra@m2")])
+        self.assertEqual(
+            (_started(res), res.blocked_reasons),
+            ([], {("j", "K1"): "outputs-written", ("j", "K2"): "outputs-written"}),
+        )
+
+    def test_all_three_ready_together_do_not_overlap(self) -> None:
+        job = self._fetch_dag(states={"K1": "ready", "K2": "ready", "lib-extra@m2": "ready"})
+        res = _plan([job])
+        started = set(_started(res))
+        self.assertEqual(started, {"lib-extra@m2"})
+        self.assertEqual(res.blocked_reasons, {("j", "K1"): "outputs-written", ("j", "K2"): "outputs-written"})
+
+    def test_fetch_in_different_checkout_does_not_block(self) -> None:
+        reads = self._fetch_dag("reads")
+        fetches = self._fetch_dag("fetches", states={"lib-extra@m2": "ready"}, tree="3" * 40)
+        res = _plan([reads, fetches], [_run(reads, "K1"), _run(reads, "K2")])
+        self.assertEqual((_started(res), res.blocked_reasons), (["lib-extra@m2"], {}))
+
+
 if __name__ == "__main__":
     unittest.main()
