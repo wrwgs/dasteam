@@ -279,8 +279,9 @@ class TestDiscipline(unittest.TestCase):
     def test_leftover_subagents_are_removed_unless_working(self) -> None:
         for name in ("Hector.done", "Hector.queued", "Hector.listening"):
             self.store.join_session(session_id=f"s-{name}", agent=name, topics=[], status="x")
-        # Keyed by its Claude or Codex sub-agent id, a quiet sub-agent stays: SubagentStop removes
-        # it when it ends. Joined under its parent's session instead, it is removed like the rest.
+        # Keyed by its Claude or Codex sub-agent id, a sub-agent with no listener, no running job,
+        # and no activity past subagent_idle_s is removed even while its parent session stays alive
+        # (a missed SubagentStop must not leave it occupying an allowance slot forever).
         self.store.join_session(session_id="agent-77", agent="Hector.quiet", topics=[], status="x", cli="claude")
         self.store.join_session(session_id="h-sid/proxied", agent="Hector.proxied", topics=[], status="x", cli="claude")
         self.sql("UPDATE sessions SET heartbeat_at = heartbeat_at - 7200 WHERE parent_agent IS NOT NULL")
@@ -289,27 +290,26 @@ class TestDiscipline(unittest.TestCase):
         self.store.submit_job(job_id="j1", queue_name="q", who="Hector.queued", team="team-t", prio="low", label="x", manifest=manifest)
         self.monitor().check_once()
         left = {r["agent"] for r in self.store.who(topic=None, include_all=True) if r.get("parent")}
-        self.assertEqual(left, {"Hector.queued", "Hector.listening", "Hector.quiet"})
+        self.assertEqual(left, {"Hector.queued", "Hector.listening"})
         note = [m for m in self.store.recent_messages(topics=["team-t"]) if "removed sub-agent" in (m["subject"] or "")]
         self.assertEqual(sorted((m["subject"].split()[2].rstrip(":"), m["priority"]) for m in note),
-                         [("Hector.done", "fyi"), ("Hector.proxied", "fyi")])
+                         [("Hector.done", "fyi"), ("Hector.proxied", "fyi"), ("Hector.quiet", "fyi")])
         self.assertTrue(all(m["to"] == ["Hector"] for m in note))
 
     def test_a_subagent_left_by_its_parents_session_is_removed(self) -> None:
-        # Keyed by its CLI's sub-agent id, a quiet sub-agent stays while the parent session that
-        # started it runs; once the parent re-joined in a new session, nothing else removes it.
+        # A quiet sub-agent with no listener, no running job, and no activity past subagent_idle_s
+        # is removed even while the parent session that started it is still active; if the parent
+        # re-joined in a new session, the notice also says so.
         self.store.join_session(session_id="agent-77", agent="Hector.quiet", topics=[], status="x", cli="claude")
         self.store.join_session(session_id="agent-78", agent="Hector.busy", topics=[], status="x", cli="claude")
         t = self.store.add_task(topic="team-t", title="Port walker", owner="Hector.quiet", assigner="Hector")
         self.sql("UPDATE sessions SET heartbeat_at = heartbeat_at - 7200 WHERE parent_agent IS NOT NULL")
         manifest = single_shard_manifest(cmd=["true"], cwd=self.home, no_writes=True)
         self.store.submit_job(job_id="j1", queue_name="q", who="Hector.busy", team="team-t", prio="low", label="x", manifest=manifest)
-        self.monitor().check_once()
 
         def subs() -> set[str]:
             return {r["agent"] for r in self.store.who(topic=None, include_all=True) if r.get("parent")}
 
-        self.assertEqual(subs(), {"Hector.quiet", "Hector.busy"})
         self.store.join_session(session_id="h-new", agent="Hector", topics=["team-t"], role="developer", status="back")
         self.monitor().check_once()
         self.assertEqual(subs(), {"Hector.busy"})  # a running job keeps it
@@ -321,12 +321,12 @@ class TestDiscipline(unittest.TestCase):
         # That one notice is all the parent gets of the removal: the store's own is not added.
         self.assertEqual([m["subject"] for m in self.store.recent_messages(topics=["team-t"]) if m["to"] == ["Hector"]],
                          [note["subject"]])
-        # A sub-agent joined before its parent session was recorded is left alone.
+        # A stale sub-agent joined before its parent session was recorded is also removed.
         self.store.join_session(session_id="agent-79", agent="Hector.old", topics=[], status="x", cli="claude")
         self.sql("UPDATE sessions SET parent_session = NULL, heartbeat_at = heartbeat_at - 7200 WHERE session_id = 'agent-79'")
         self.store.join_session(session_id="h-newer", agent="Hector", topics=["team-t"], role="developer", status="again")
         self.monitor().check_once()
-        self.assertIn("Hector.old", subs())
+        self.assertNotIn("Hector.old", subs())
 
     def test_idle_member_alert_goes_to_the_team_and_resolves(self) -> None:
         self.sql("UPDATE sessions SET last_turn_at = last_turn_at - 3600, status_at = status_at - 3600")
