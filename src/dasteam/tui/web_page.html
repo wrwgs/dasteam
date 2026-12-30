@@ -2750,7 +2750,7 @@ function spendBy(rows, span, key) {
 function tokenTable(head, sums, limit, attrs = () => null, total = null, counts = null) {
   const now = s => !counts ? null : el("td", { class: "tnow",
     text: String((s === total ? [...counts.values()].reduce((a, n) => a + n, 0) : counts.get(s.key)) || "") });
-  const name = s => !counts ? s.key : s.key.replace(/^(claude|gemini)-/, "");
+  const name = s => !counts ? s.key : s.key.replace(/^(claude|gemini|gpt)-/, "");
   const line = (s, a) => el("tr", a, el("td", { title: counts ? s.key : null }, nameToken(name(s))), now(s), el("td", { text: tokenText(s.tokens[0] + s.tokens[2]) }),
     el("td", { class: "tcached", text: tokenText(s.tokens[1]) }), el("td", { text: tokenText(s.tokens[3]) }),
     el("td", { title: !s.unpriced ? null : s.usd == null ? "no list price for this model" : "without the models that have no list price",
