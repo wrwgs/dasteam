@@ -769,6 +769,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 /* Mobile & iOS PWA layout (iPhone / narrow portrait iPad). */
 @media (max-width: 760px) {
   html, body { overflow-x: clip; }
+  html { overflow-anchor: none; }  /* viewAnchor holds the view, in every browser */
   body { font-size: 16px; line-height: 1.45; }
   body[data-popup]:not([data-popup=""]) { overflow: hidden; }
   #backdrop.on { display: block; position: fixed; inset: 0; z-index: 3; background: rgb(0 0 0 / .45); }
@@ -11629,8 +11630,23 @@ function renderStoreOutage(s) {
     setText("livetext", "live");
   }
 }
+// A phone is one long column: a redraw that changes a card's height above the reader would move what
+// they look at. The card with the focus, else the first one in view, stays at its place in the window.
+function viewAnchor() {
+  if (!narrowLayout() || !(window.scrollY > 0)) return null;
+  const cards = [...document.querySelectorAll("main section")].map(node => ({ node, box: node.getBoundingClientRect() }))
+    .filter(c => c.box.height > 0 && c.box.bottom > 0 && c.box.top < window.innerHeight);
+  const at = cards.find(c => c.node.contains(document.activeElement)) || cards[0];
+  return at ? { node: at.node, top: at.box.top } : null;
+}
+function viewHold(at) {
+  if (!at || !at.node.isConnected) return;
+  const by = at.node.getBoundingClientRect().top - at.top;
+  if (Math.abs(by) >= 1) window.scrollBy(0, by);
+}
 function render() {
   if (!snap) return;
+  const at = viewAnchor();
   const s = snap;
   renderStoreOutage(s);
   if (!s.roster) return;
@@ -11658,6 +11674,7 @@ function render() {
     ui.modelDetails], () => renderModelCard(s));
   followCard();
   followJobMenu();
+  viewHold(at);
 }
 
 let pageVersion = null;
