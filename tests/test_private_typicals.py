@@ -15,6 +15,8 @@ from dasteam.config import QueueConfig
 from dasteam.queue.scheduler import History
 
 CFG = QueueConfig(private_memory_admission=True, workload_identity=True)
+# Of these profiles only p0 is keyed by the workload from its first run, the others from the fifth.
+SOME = QueueConfig(private_memory_admission=True, workload_identity=True, workload_identity_profiles=["p0"])
 READS = [0]
 
 
@@ -55,7 +57,7 @@ def spec(row: dict[str, Any]) -> dict[str, Any]:
 
 class MovedHistoryTest(unittest.TestCase):
     def check(self, hist: History, step: int) -> None:
-        fresh = History(list(hist.rows), CFG)
+        fresh = History(list(hist.rows), hist.cfg)
         for r in hist.rows:
             self.assertEqual(hist._private_typicals().typical(r), fresh._private_typicals().typical(r), (step, r["id"]))
         self.assertEqual(hist.private_spread.global_fit(hist.rows, hist._private_scored),
@@ -66,11 +68,11 @@ class MovedHistoryTest(unittest.TestCase):
     def test_every_step_equals_a_history_built_anew(self) -> None:
         for seed in range(4):
             # With few adjusted figures commands come to qualify and stop, and the window at times has none.
-            for adjusted in (0.7, 0.02):
-                with self.subTest(seed=seed, adjusted=adjusted):
+            for adjusted, cfg in ((0.7, CFG), (0.02, CFG), (0.7, SOME), (0.02, SOME)):
+                with self.subTest(seed=seed, adjusted=adjusted, listed=cfg.workload_identity_profiles):
                     rng = random.Random(seed)
                     n = 220
-                    hist = History([mixed(rng, i, adjusted) for i in range(1, n + 1)], CFG)
+                    hist = History([mixed(rng, i, adjusted) for i in range(1, n + 1)], cfg)
                     first = 1
                     for step in range(50):
                         self.check(hist, step)

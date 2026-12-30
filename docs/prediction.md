@@ -158,11 +158,18 @@ Each tagged attempt's history row records the workload key beside the command an
 whether or not the feature is on; a row without one has the command key only and counts toward
 the family and global fallbacks.
 
-**Memory history.** `workload_identity = true` under a queue turns it on, and
-`workload_identity_profiles` names the profiles it applies to (empty: every tagged profile). An
-eligible shard's memory history is keyed by its profile and items digest, with the same family and
-global fallbacks, censoring, reservation target and declaration handling as any shard. CPU and
-duration estimates, kill caps, commands, build keys and log fields are as without it, and so is
+**Memory history.** `workload_identity = true` under a queue turns it on. A
+tagged shard's memory history is then keyed by its profile and items digest, with the same family and
+global fallbacks, censoring, reservation target and declaration handling as any shard:
+
+- of a profile in `workload_identity_profiles` (empty: every tagged profile) from the first run;
+- of any other profile once its workload has 5 measured runs in the window (not ended by a memory path,
+  and with a private peak under private admission). Until then its command's runs plan it, as if untagged.
+  A command key can stand for many workloads (a shell wrapper that ends in `exit $rc` is one command
+  whatever it ran), and its bound is then that of the largest of them: 17 runs of up to 19 GiB among
+  2,097 reserved 19 GiB for each of 2,007 workloads with a median peak of 0.2 GiB.
+
+CPU and duration estimates, kill caps, commands, build keys and log fields are as without it, and so is
 every untagged shard.
 
 These two settings decide only the memory history's key. Admission and containment keep the
@@ -310,7 +317,7 @@ Per queue (`[queues.<name>]` in `config.toml`):
 | `predictor_max_age_s` | 86400 | Weights older than this are stale |
 | `predictor_per_machine` | false | A model vector per machine ([Per-machine vectors](#per-machine-vectors)) |
 | `workload_identity` | false | Key the memory history of tagged shards by their workload |
-| `workload_identity_profiles` | `[]` | Profiles whose tagged shards `workload_identity` applies to. An empty list allows every tagged profile |
+| `workload_identity_profiles` | `[]` | Profiles whose tagged shards `workload_identity` keys by their workload from its first run; those of any other profile from its 5th measured run. An empty list: every tagged profile from the first |
 | `train_hosts` | `[]` | Hosts where `dasteam up` runs the trainer |
 | `train_threads` | 2 | PyTorch threads |
 | `train_replay` | 4 | Older runs replayed per online step (0: none) |

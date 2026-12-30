@@ -1,8 +1,8 @@
 # Copyright (c) 2026 Aptos Foundation
 # SPDX-License-Identifier: Apache-2.0
 """The private typical window of a stored run is keyed as the readers key a shard of its profile:
-`History.row_memory_key` is the key `_exact_keys` files the run under (its last one) and the key
-`_fold_private_rows` scores it against, so a run of a keyed profile is scored from its workload's
+`History._memory_levels` decides the key a shard is planned by, the keys a run is filed under and
+those it is scored against, so a run of a keyed profile is scored from its workload's
 window, which `shard_private_profile` reads, not from its command's."""
 
 from __future__ import annotations
@@ -68,7 +68,6 @@ class PrivateWindowKeyTest(unittest.TestCase):
                 new = hist.rows[-1]
                 # the command has no run of its own and its family has two: only the workload's window
                 self.assertEqual(typical(hist, new), FIRST)
-                self.assertEqual(hist.row_memory_key(new), WORKLOAD)
                 self.assertEqual(sorted(peaks(hist)[WORKLOAD]), sorted([FIRST, FIRST, SECOND]))
 
     def test_the_reader_of_a_spec_asks_the_key_the_run_was_scored_under(self) -> None:
@@ -80,9 +79,9 @@ class PrivateWindowKeyTest(unittest.TestCase):
                 assert profile is not None
                 typical, _upper, source, _mapped = profile
                 self.assertEqual((typical, source), (FIRST, "exact(3)"))
-                self.assertEqual(hist.memory_key(spec), hist.row_memory_key(hist.rows[-1]))
+                self.assertEqual(hist.memory_key(spec), WORKLOAD)
 
-    def test_a_run_of_an_unkeyed_profile_stays_under_its_command(self) -> None:
+    def test_a_workload_with_few_runs_of_a_profile_not_listed_stays_under_its_command(self) -> None:
         for name, cfg in (("other profile listed", QueueConfig(private_memory_admission=True, workload_identity=True,
                                                                workload_identity_profiles=["other"])),
                           ("identity off", QueueConfig(private_memory_admission=True))):
@@ -90,17 +89,15 @@ class PrivateWindowKeyTest(unittest.TestCase):
                 hist = history(cfg)
                 new = hist.rows[-1]
                 self.assertIsNone(typical(hist, new))
-                self.assertNotIn(WORKLOAD, peaks(hist))
-                self.assertEqual(hist.row_memory_key(new), NEW)
                 self.assertEqual(hist.memory_key(spec_of(NEW)), NEW)
 
-    def test_the_key_of_a_run_is_the_last_it_is_filed_under(self) -> None:
+    def test_a_run_is_filed_under_every_key_it_may_be_planned_by(self) -> None:
         for _name, cfg in (*KEYED, ("identity off", QueueConfig()),
                            ("other profile listed", QueueConfig(workload_identity=True,
                                                                 workload_identity_profiles=["other"]))):
             hist = history(cfg)
             for r in hist.rows:
-                self.assertEqual(hist._exact_keys(r)[-1], hist.row_memory_key(r))
+                self.assertLessEqual({k for k, _ in hist._row_levels(r)}, set(hist._exact_keys(r)))
 
     def test_an_apply_row_updates_only_its_own_key(self) -> None:
         spec = apply_spec(spec_of(NEW), "/ws", "host")
@@ -112,7 +109,7 @@ class PrivateWindowKeyTest(unittest.TestCase):
                 last = hist.rows[-1]
                 self.assertEqual(peaks(hist)[APPLY_KEY], [0.03])
                 self.assertEqual(sorted(peaks(hist)[WORKLOAD]), sorted([FIRST, FIRST, SECOND]))
-                self.assertEqual(hist.row_memory_key(last), APPLY_KEY)
+                self.assertEqual(hist._exact_keys(last), (APPLY_KEY,))
 
     def test_advance_folds_a_keyed_run_under_the_same_key(self) -> None:
         for name, cfg in KEYED:

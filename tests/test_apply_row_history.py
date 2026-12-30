@@ -87,12 +87,13 @@ class ApplyRowHistoryTest(unittest.TestCase):
 
     def test_the_condition_of_the_workload_key_is_that_of_the_memory_key(self) -> None:
         row = run_row(writer(), HEAVY_GIB, 0.0)
+        runs = [run_row(writer(), HEAVY_GIB, float(i)) for i in range(5)]  # enough for a profile not listed
         for cfg, enabled in ((QueueConfig(), False),
                              (QueueConfig(workload_identity=True), True),
                              (QueueConfig(workload_identity=True, workload_identity_profiles=[PROFILE]), True),
-                             (QueueConfig(workload_identity=True, workload_identity_profiles=["other"]), False),
+                             (QueueConfig(workload_identity=True, workload_identity_profiles=["other"]), True),
                              (QueueConfig(workload_identity=False, workload_identity_profiles=[PROFILE]), False)):
-            hist = History([row], cfg)
+            hist = History(runs, cfg)
             self.assertEqual(hist.memory_key(writer()) == WORKLOAD, enabled)
             self.assertEqual(hist._exact_keys(row) == (row["key_exact"], WORKLOAD), enabled)
             self.assertEqual(WORKLOAD in hist._by_exact, enabled)

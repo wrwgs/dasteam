@@ -263,8 +263,9 @@ class QueueConfig:
     # the default: a job's memory and CPU do not differ between machines). The weights file
     # records how it was trained; a file trained the other way is invalid (the default applies).
     predictor_per_machine: bool = False
-    # The memory history of a tagged shard (`key_workload`) of these profiles (all with an empty
-    # list) is keyed by its workload, not its command (`History.memory_key`). That is all it
+    # The memory history of a tagged shard (`key_workload`) is keyed by its workload, not its
+    # command (`History.memory_key`): from the first run for these profiles (all with an empty
+    # list), for any other once the workload has 5 measured runs. That is all it
     # decides: the model knows every tagged shard by its workload tokens either way.
     workload_identity: bool = False
     workload_identity_profiles: list[str] = field(default_factory=list)
@@ -309,7 +310,8 @@ class QueueConfig:
     worker: WorkerSettings = field(default_factory=WorkerSettings)
 
     def workload_enabled(self, profile: str | None) -> bool:
-        """Whether a tagged shard of this profile has its memory history keyed by its workload."""
+        """Whether a tagged shard of this profile has its memory history keyed by its workload from the
+        first run (of any other profile: from the fifth measured one, `History.memory_key`)."""
         return self.workload_identity and (
             not self.workload_identity_profiles or profile in self.workload_identity_profiles)
 
