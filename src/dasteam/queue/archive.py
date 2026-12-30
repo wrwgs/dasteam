@@ -71,7 +71,10 @@ output (`_member_refusal`), before it touches the file there.
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -269,6 +272,29 @@ def pack_refusal(roots: dict[str, str], outputs: Iterable[str], built_from: str 
     return text
 
 
+def _valid_sha256(value: Any) -> str | None:
+    """Return lowercase 64-char hex sha256 digest when valid, else None."""
+    if not isinstance(value, str):
+        return None
+    low = value.lower()
+    if len(low) != 64 or any(c not in "0123456789abcdef" for c in low):
+        return None
+    return low
+
+
+def _decode_part_hashes(value: Any, count: int) -> list[bytes] | None:
+    """Decode base64-encoded concatenated 32-byte sha256 digests for `count` parts, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        raw = base64.b64decode(value.encode("ascii"), validate=True)
+    except (UnicodeEncodeError, binascii.Error, ValueError):
+        return None
+    if len(raw) != count * 32:
+        return None
+    return [raw[i:i + 32] for i in range(0, len(raw), 32)]
+
+
 def pack(archive_dir: str | os.PathLike[str], key: str, roots: dict[str, str], outputs: Iterable[str],
          ident: str | None, built_from: str | None) -> tuple[bool, str]:
     """Pack the outputs `outputs` (`rooted` names in the trees `roots`) as archive `key`, when the
@@ -302,14 +328,15 @@ def pack(archive_dir: str | os.PathLike[str], key: str, roots: dict[str, str], o
         named = [(name, hit[0] / hit[1]) for name in sorted(set(outputs)) if (hit := _unroot(name, roots)) is not None]
         found = list(archive_parts.members(named, no_git))
         with open(tmp, "wb") as out:
-            parts = archive_parts.write(out, found, [ZSTD, "-3", "-T1", "-q", "-c"])
+            parts, sha256, part_digests = archive_parts.write(out, found, [ZSTD, "-3", "-T1", "-q", "-c"])
         # No fsync: the archive is made again from its build's outputs whenever it is lost, and a
-        # torn one is refused where it is fetched (`fetch`: its record's size, zstd's frame
+        # torn one is refused where it is fetched (`fetch`: its record's size, sha256, zstd's frame
         # check, the tar's end), after which the build runs there instead.
         size = tmp.stat().st_size
         os.replace(tmp, arc_p)
         meta = {"key": key, "size": size, "source": ident, "outputs": sorted(set(outputs)),
-                "packed_at": round(time.time(), 3), "host": host_name(), "parts": parts}
+                "packed_at": round(time.time(), 3), "host": host_name(), "parts": parts,
+                "sha256": sha256, "parts_sha256": base64.b64encode(b"".join(part_digests)).decode("ascii")}
         meta_tmp = d / f".tmp-{key}-{uuid.uuid4().hex[:8]}.json"
         meta_tmp.write_text(json.dumps(meta), encoding="utf-8")
         os.replace(meta_tmp, meta_p)
@@ -395,15 +422,27 @@ def fetch_served(cmd: list[str], key: str, roots: dict[str, str], ident: str | N
             return False, unwanted
         outputs = [str(o) for o in first.meta.get("outputs") or []]
         size = int(first.meta.get("size") or 0)
+        expected_sha256: str | None = None
+        if first.meta.get("sha256") is not None:
+            expected_sha256 = _valid_sha256(first.meta.get("sha256"))
+            if expected_sha256 is None:
+                return False, f"archive {key}: invalid sha256 in record"
         if "parts" not in first.meta:  # packed by code from before parts
             first.ask(0, size)
             first.end()
-            return _extract(first.fd, key, roots, outputs, size, stop=first.proc.kill)
+            return _extract(first.fd, key, roots, outputs, size, stop=first.proc.kill, sha256=expected_sha256)
         listed = archive_parts.listed(first.meta["parts"], size)
         if listed is None:
             return False, f"archive {key}: its record lists no parts of its {size} bytes"
+        part_hashes: list[bytes] | None = None
+        if first.meta.get("parts_sha256") is not None:
+            part_hashes = _decode_part_hashes(first.meta.get("parts_sha256"), len(listed))
+            if part_hashes is None:
+                return False, f"archive {key}: invalid parts_sha256 in record"
+        elif len(listed) == 1 and expected_sha256 is not None:
+            part_hashes = [bytes.fromhex(expected_sha256)]
         kind, links = archive_link.workers_links(first, cmd, size, min(archive_parts.workers(), len(listed)))
-        ok, what = _extract_parts(links, key, roots, outputs, listed)
+        ok, what = _extract_parts(links, key, roots, outputs, listed, part_hashes=part_hashes)
         return ok, f"{what} over {len(links)} {kind} links" if ok else what
     finally:
         first.close()
@@ -432,9 +471,14 @@ def fetch(cmd: list[str], key: str, roots: dict[str, str], ident: str | None) ->
         unwanted = _unwanted(meta, key, roots, ident)
         if unwanted is not None:
             return False, unwanted
+        expected_sha256: str | None = None
+        if meta.get("sha256") is not None:
+            expected_sha256 = _valid_sha256(meta.get("sha256"))
+            if expected_sha256 is None:
+                return False, f"archive {key}: invalid sha256 in record"
         # Parts or not, the stream is one tar (`archive_parts`).
         ok, what = _extract(proc.stdout.fileno(), key, roots, [str(o) for o in meta.get("outputs") or []],
-                            int(meta.get("size") or 0), stop=proc.kill)
+                            int(meta.get("size") or 0), stop=proc.kill, sha256=expected_sha256)
     finally:
         if not ok and proc.poll() is None:
             proc.kill()  # refused or torn: the rest of its stream is not wanted
@@ -477,7 +521,8 @@ def _member_refusal(m: tarfile.TarInfo, tree: Path, rel: str, outputs: list[tupl
 
 
 def _extract_parts(links: list[Callable[[], Any]], key: str, roots: dict[str, str], outputs: list[str],
-                   parts: list[tuple[int, int | None]]) -> tuple[bool, str]:
+                   parts: list[tuple[int, int | None]],
+                   part_hashes: list[bytes] | None = None) -> tuple[bool, str]:
     """`_extract` of an archive in `parts` (`archive_parts.listed`), side by side, each worker over
     its own one of `links` (`archive_link.workers_links`)."""
     trees = {label: Path(t).resolve() for label, t in roots.items()}
@@ -500,7 +545,7 @@ def _extract_parts(links: list[Callable[[], Any]], key: str, roots: dict[str, st
 
     try:
         n = archive_parts.Extraction(place, linked, [(str(t), o) for t, o in declared],
-                                     [ZSTD, "-d", "-q", "-c"]).run(parts, links)
+                                     [ZSTD, "-d", "-q", "-c"]).run(parts, links, part_hashes=part_hashes)
         return True, f"fetched {n} entries"
     except Refused as e:
         what = str(e)
@@ -512,23 +557,27 @@ def _extract_parts(links: list[Callable[[], Any]], key: str, roots: dict[str, st
 
 
 def _extract(fd: int, key: str, roots: dict[str, str], outputs: list[str], size: int,
-             stop: Callable[[], None]) -> tuple[bool, str]:
+             stop: Callable[[], None], sha256: str | None = None) -> tuple[bool, str]:
     """Decompress the archive stream on `fd` and extract it into `roots` (`fetch`), each member
     under one of the archive's declared `outputs` (`_member_refusal`): whole when
-    exactly `size` bytes came (its record's) and both the decompressor and the tar ended well.
-    `stop` ends the stream's source, when extraction stops before its end."""
+    exactly `size` bytes came (its record's), its `sha256` matches when given, and both the
+    decompressor and the tar ended well. `stop` ends the stream's source, when extraction stops
+    before its end."""
     trees = {label: Path(t).resolve() for label, t in roots.items()}
     declared = [hit for o in outputs if (hit := _unroot(o, trees)) is not None]
     n = 0
     z = subprocess.Popen([ZSTD, "-d", "-q", "-c"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert z.stdin is not None and z.stdout is not None
     got = [0]
+    hasher = hashlib.sha256() if sha256 is not None else None
 
     def pump() -> None:
         """The stream into the decompressor, counted."""
         try:
             while chunk := os.read(fd, 1 << 20):
                 got[0] += len(chunk)
+                if hasher is not None:
+                    hasher.update(chunk)
                 z.stdin.write(chunk)  # type: ignore[union-attr]
         except (BrokenPipeError, OSError):
             pass
@@ -616,6 +665,10 @@ def _extract(fd: int, key: str, roots: dict[str, str], outputs: list[str], size:
         return ok, what
     if got[0] != size:
         return False, f"archive {key} is torn: {got[0]} of its {size} bytes came"
+    if hasher is not None and sha256 is not None:
+        actual = hasher.hexdigest()
+        if not hmac.compare_digest(actual, sha256):
+            return False, f"archive {key} sha256 mismatch: expected {sha256}, got {actual}"
     if rc != 0:
         return False, f"{ZSTD} exited {rc} after {n} entries"
     return True, f"fetched {n} entries"
