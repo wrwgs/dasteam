@@ -909,7 +909,9 @@ class TestBrokenCheckout(_ResultsCase):
         evs = self.broken()
         self.assertEqual([e["requeued"] for e in evs], [True, True, True, False], json.dumps(job["shards"]))
         self.assertEqual((job["state"], w["state"], w["exit_code"]), ("failed", "failed", results.RESULT_EXIT))
-        self.assertIn("gitfile does not point to a valid repository", w["result"]["error"])
+        # Older git (e.g. 2.43 on Ubuntu) says 'not a git repository: .../nowhere'; newer git says
+        # 'gitfile does not point to a valid repository'.
+        self.assertRegex(w["result"]["error"], r"gitfile does not point to a valid repository|not a git repository:")
         hosts = [e["worker"] for e in evs]
         for host in {h for h in hosts if hosts.count(h) >= dispatcher.BROKEN_CHECKOUTS_PER_HOST}:
             self.assertIn(host, job["tree_unusable"])  # that host takes no more of the job's shards
