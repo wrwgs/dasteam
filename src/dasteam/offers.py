@@ -168,9 +168,17 @@ def check_alias_launch(offers: Mapping[str, int], running: int) -> str | None:
 
 
 def count_running_by_offer(offers: Mapping[str, int], running_models: Iterable[str | None]) -> dict[str, int]:
-    """Count running sub-agents matched to each offer key."""
+    """Count running sub-agents matched to each offer key.
+
+    When `offers` has a single entry, a running sub-agent with no recorded model counts against
+    that entry so it cannot hide from the allowance.
+    """
     used: dict[str, int] = {}
+    sole_key = next(iter(offers)) if len(offers) == 1 else None
     for model in running_models:
+        if sole_key is not None and not str(model or "").strip():
+            used[sole_key] = used.get(sole_key, 0) + 1
+            continue
         key = find_offer_key(offers, model)
         if key is not None:
             used[key] = used.get(key, 0) + 1
@@ -215,10 +223,18 @@ def check_offer_launch(
     key = find_offer_key(offers, model)
     if key is None:
         return f"model {str(model).strip()!r} is not offered (offered: {format_offers(offers)})"
-    used = count_running_by_offer(offers, running_models).get(key, 0)
+    running_list = list(running_models)
+    used = count_running_by_offer(offers, running_list).get(key, 0)
     limit = int(offers[key])
-    if used >= limit:
-        return f"model {key!r} is at its offered limit ({used}/{limit} running)"
+    # With multiple offer entries, a running sub-agent with no recorded model might belong to any entry.
+    unknown = sum(1 for m in running_list if not str(m or "").strip()) if len(offers) > 1 else 0
+    if used + unknown >= limit:
+        shown = used + unknown
+        suffix = f", {unknown} model unknown" if unknown else ""
+        return f"model {key!r} is at its offered limit ({shown}/{limit} running{suffix})"
+    total = sum(int(n) for n in offers.values())
+    if len(running_list) >= total:
+        return f"at the sub-agent allowance ({len(running_list)}/{total} running; {format_offers(offers)})"
     return None
 
 
