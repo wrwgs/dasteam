@@ -338,7 +338,8 @@ class TestOffersStoreAndMigration(unittest.TestCase):
         self.assertIn("not recorded", out)
         self.assertEqual(self.msg("--as", "Atlas", "opus=2,", "sonnet=4")[0], 64)  # an empty entry
         code, out, _ = self.msg("--as", "Atlas", "opus=2,sonnet=4")
-        self.assertEqual((code, out), (0, "Atlas: sub-agent allowance opus=2 (1 running), sonnet=4 (0 running)\n"))
+        self.assertEqual((code, len(out.splitlines())), (0, 1))
+        self.assertTrue(out.startswith("Atlas: sub-agent allowance opus=2 (1 running), sonnet=4 (0 running); set by itself 20"), out)
         self.assertEqual(self.store.member_offers(agent="Atlas")["offers"], {"opus": 2, "sonnet": 4})
         self.assertEqual(self.store.managed_member(topic="team", name="Atlas")["offers_history"][-1]["by"], "Atlas")
         self.assertEqual(self.store.recent_messages(topics=["team"], limit=10), [])  # no mail to itself
@@ -352,10 +353,26 @@ class TestOffersStoreAndMigration(unittest.TestCase):
             self.assertEqual((code, len(err.splitlines())), (64, 1), bad)
         self.assertEqual(self.store.member_offers(agent="Atlas")["offers"], {"opus": 2, "sonnet": 4})
 
-        self.assertEqual(self.msg("--as", "Atlas", "0")[1],
-                         "Atlas: sub-agent allowance no sub-agents; 1 running outside it\n")
+        out = self.msg("--as", "Atlas", "0")[1]
+        self.assertTrue(out.startswith("Atlas: sub-agent allowance no sub-agents; 1 running outside it; set by itself 20"), out)
         self.assertEqual(self.store.member_offers(agent="Atlas")["offers"], {})
         self.assertEqual(self.msg("--as", "Loner")[0], 64)
+
+    def test_who_set_the_allowance_is_shown(self) -> None:
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(topic="team", name="Atlas", cli="claude", role="developer", cwd=str(self.home),
+                                      offers={"opus": 1})
+        self.store.join_session(session_id="s-a", agent="Atlas", topics=["team"], cli="claude")
+        by = lambda: ({r["agent"]: r for r in self.store.who(topic="team")}["Atlas"]["offers_by"],
+                      self.store.member_offers(agent="Atlas")["offers_by"])
+        self.assertEqual(by(), (None, None))
+        self.assertIn("; set when added 20", self.msg("--as", "Atlas")[1])
+        self.msg("--as", "Atlas", "opus=5")
+        self.assertEqual(by(), ("Atlas", "Atlas"))
+        mg = Managed(self.store, self.config, tmux=mock.Mock(), host="local", env={})
+        mg.set_offers("Atlas", {"opus": 2})
+        self.assertEqual(by(), ("owner", "owner"))
+        self.assertIn("; set by owner 20", self.msg("--as", "Atlas")[1])
 
     # -- the prompts of a start --
 

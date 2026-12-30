@@ -3831,7 +3831,7 @@ function memberHover(r, c, s) {
       r.standby ? el("span", { class: "muted", text: (free ? " · " : "") + `standing by (${r.standby_by || "manager"}: no work now)` }) : null) : null,
     kv([["task", tasks.length ? `#${tasks[0].id} ${tasks[0].title} (${tasks[0].state.replace("_", " ")})` + (tasks.length > 1 ? `, and ${tasks.length - 1} more` : "") : null],
         ["team", nameToken((r.topics || []).join(", "))], ["sub-agent of", nameToken(r.parent)],
-        ["sub-agents", r.offers ? offersText(r.offers) : null], ["host", nameToken(r.host)],
+        ["sub-agents", r.offers ? offersText(r.offers) + offersSet(r, ago(r.offers_updated_at)) : null], ["host", nameToken(r.host)],
         ["runs on", c && c.runHost ? nameToken(c.runHost) : null], ["session", c && c.sess ? c.sess[0] : null],
         ["prompt cache", r.model || r.last_turn_at ? (r.cache_warm ? "warm" : "cold") : null], ["last turn", ago(r.last_turn_at)]]),
   ];
@@ -11406,6 +11406,12 @@ function addOffersNote(a) {
 // An allowance in words: `astra 2, sol 4`; `no sub-agents` when it allows none.
 function offersText(offers) {
   return Object.entries(offers).filter(([, n]) => n !== 0).map(([m, n]) => `${m} ${n === "" ? "?" : n}`).join(", ") || "no sub-agents";
+}
+// Who set roster row `r`'s allowance and when (`when`, or null): `, set by itself 5m ago`.
+function offersSet(r, when) {
+  if (!when) return "";
+  const by = r.offers_by;
+  return `, set ${!by ? "when added" : by.toLowerCase() === r.agent_key ? "by itself" : "by " + by} ${when}`;
 }
 // The name a sub-agent launch is likely to use for model `id`: `claude-opus-5-5` -> `opus`,
 // `gpt-5.6-astra` -> `astra`; any other id as it is.

@@ -482,11 +482,11 @@ class Managed:
         team = self.team()
         member = self.member(name)
         norm = normalize_offers(offers)
+        sender = (actor or "").strip() or "owner"
         updated = self.store.set_managed_member_offers(
-            topic=team["topic"], name=member["name"], offers=norm, by=actor
+            topic=team["topic"], name=member["name"], offers=norm, by=sender
         )
         offers_text = format_offers(updated.get("offers")) if updated.get("offers") is not None else "none"
-        sender = (actor or "").strip() or "owner"
         msg = self.store.send_message(
             topic=team["topic"],
             sender=sender,
@@ -795,10 +795,13 @@ class Managed:
                         break
         if norm_offers is None and from_member is not None:
             norm_offers = from_member.get("offers")  # a member keeps its sub-agent allowance in another team
+            kept = {"offers_by": from_member["offers_by"]} if from_member.get("offers_by") else {}
+        else:
+            kept = {}
         self._need_server(team, start_server)
         fields: dict[str, Any] = {"cli": cli, "role": role, "cwd": str(path), "model": model or None,
                                   "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None,
-                                  "host": host, "start_token": secrets.token_urlsafe(24), "offers": norm_offers}
+                                  "host": host, "start_token": secrets.token_urlsafe(24), "offers": norm_offers, **kept}
         running = None
         last = None
         if name is None:

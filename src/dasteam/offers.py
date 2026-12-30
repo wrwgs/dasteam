@@ -124,6 +124,14 @@ def load_offers(text: str | None) -> dict[str, int] | None:
         return None
 
 
+def offers_by(history: str | None) -> str | None:
+    """Who made the last change in a stored `offers_history`; None for whoever added the member."""
+    try:
+        return json.loads(history or "[]")[-1].get("by")
+    except (AttributeError, IndexError, TypeError, ValueError):
+        return None
+
+
 def find_offer_key(offers: Mapping[str, int], model: str | None) -> str | None:
     """Return the most specific offer key matching `model` (case-insensitive substring), else None."""
     name = str(model or "").strip().lower()

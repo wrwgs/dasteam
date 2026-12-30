@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from ..offers import load_offers, normalize_offers, offers_json
+from ..offers import load_offers, normalize_offers, offers_by, offers_json
 from ..util import (
     Conflict,
     NotFound,
@@ -36,6 +36,7 @@ class ManagedMixin:
         d["args"] = json.loads(d.get("args") or "[]")
         d["offers"] = load_offers(d.get("offers"))
         d["offers_updated_at"] = d.get("offers_updated_at")
+        d["offers_by"] = offers_by(d.get("offers_history"))
         d["offers_history"] = json.loads(d.get("offers_history") or "[]")
         return d
 
@@ -152,12 +153,14 @@ class ManagedMixin:
         self, *, topic: str, name: str, cli: str, role: str, cwd: str, model: str | None = None,
         args: list[str] | None = None, prompt: str | None = None, proxy: str | None = None, unused: bool = False,
         host: str | None = None, start_token: str | None = None, offers: dict[str, int] | None = None,
+        offers_by: str | None = None,
     ) -> dict[str, Any]:
         """Register a root member of a managed team. Its name is a session name, so it is a root
         member's (no `.`), unique in the team without case. `proxy`: the LLM gateway its CLI's
         launcher takes (`managed.team` checks it, as its CLI). `host`: its configured SSH host,
         None when it runs on the team's host; `start_token`: the credential of this first pane start;
-        `offers`: optional sub-agent model->count map (None = not recorded).
+        `offers`: optional sub-agent model->count map (None = not recorded); `offers_by`: who set it,
+        None for whoever adds the member.
         With `unused` (a name a model proposed for a blank add) the name must also be no member's of
         any team and no session's, retired ones included: checked and registered in one transaction,
         so concurrent adds get distinct names; Conflict when it is taken."""
@@ -174,7 +177,7 @@ class ManagedMixin:
         ts = now_ts()
         offers_str = offers_json(norm_offers)
         offers_ts = ts if norm_offers is not None else None
-        offers_hist = json.dumps([{"offers": norm_offers, "at": ts, "by": None}]) if norm_offers is not None else "[]"
+        offers_hist = json.dumps([{"offers": norm_offers, "at": ts, "by": offers_by}]) if norm_offers is not None else "[]"
         with self._tx(write=True) as conn:
             if conn.execute("SELECT 1 FROM managed_teams WHERE topic = ?", (slug,)).fetchone() is None:
                 raise NotFound(f"{slug} is not a managed team")
@@ -220,7 +223,8 @@ class ManagedMixin:
                 "SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, row["name"])).fetchone())
 
     def member_offers(self, *, agent: str, topic: str | None = None) -> dict[str, Any] | None:
-        """Return `{topic, name, offers, offers_updated_at}` for managed member `agent`, or None."""
+        """Return `{topic, name, offers, offers_updated_at, offers_by}` for managed member `agent`, or None.
+        `offers_by`: who last set them, None for whoever added the member."""
         name = (agent or "").strip()
         if not name or "." in name:
             return None
@@ -228,13 +232,13 @@ class ManagedMixin:
             if topic is not None:
                 slug = validate_topic(topic)[0]
                 row = conn.execute(
-                    "SELECT topic, name, offers, offers_updated_at FROM managed_members "
+                    "SELECT topic, name, offers, offers_updated_at, offers_history FROM managed_members "
                     "WHERE topic = ? AND name = ?",
                     (slug, name),
                 ).fetchone()
             else:
                 row = conn.execute(
-                    "SELECT topic, name, offers, offers_updated_at FROM managed_members "
+                    "SELECT topic, name, offers, offers_updated_at, offers_history FROM managed_members "
                     "WHERE name = ? ORDER BY COALESCE(offers_updated_at, created_at) DESC LIMIT 1",
                     (name,),
                 ).fetchone()
@@ -245,6 +249,7 @@ class ManagedMixin:
             "name": row["name"],
             "offers": load_offers(row["offers"]),
             "offers_updated_at": row["offers_updated_at"],
+            "offers_by": offers_by(row["offers_history"]),
         }
 
     def update_managed_member_start_token(self, *, topic: str, name: str, start_token: str) -> dict[str, Any]:

@@ -67,7 +67,7 @@ const localStorage = {
 const snap = { token: "page-secret-not-for-storage" };
 let activePopup = "addmember";
 const setPopup = x => { activePopup = x; };
-eval(fn("el") + "\n" + ["addRead", "addSaved", "addWrite", "addCard", "addOffersField", "addOfferRow", "addOfferDrop", "addOffers", "addOffersNote", "offersText", "offerModel", "addPromptNote", "addSync", "submitAdd", "addBrowse", "addForgetBrowse", "termGet", "termPost"].map(fn).join("\n"));
+eval(fn("el") + "\n" + ["addRead", "addSaved", "addWrite", "addCard", "addOffersField", "addOfferRow", "addOfferDrop", "addOffers", "addOffersNote", "offersText", "offersSet", "offerModel", "addPromptNote", "addSync", "submitAdd", "addBrowse", "addForgetBrowse", "termGet", "termPost"].map(fn).join("\n"));
 const team = (topic, template) => ({ topic, host: "host", clis: ["claude"], proxies: [], proxy_clis: ["claude"], ssh_hosts: ["box"], prompt_template: template });
 const calls = [], posted = [];
 const listings = {
@@ -188,6 +188,10 @@ enter(again.offerRows[0], "sol", "0");
 assert.deepEqual([addOffers(again), again.offerSum.textContent], [{ sol: 0 }, "no sub-agents"]);
 enter(again.offerRows[0], "sol", "");  // no number: the host refuses it
 assert.deepEqual(addOffers(again), { sol: "" });
+// The hover card says who set it: whoever added the member, the member itself, or another.
+assert.deepEqual([null, "Atlas", "Venus"].map(offers_by => offersSet({ agent_key: "atlas", offers_by }, "5m ago")),
+                 [", set when added 5m ago", ", set by itself 5m ago", ", set by Venus 5m ago"]);
+assert.equal(offersSet({ agent_key: "atlas" }, null), "");
 assert.deepEqual(["claude-opus-5-5", "claude-fable-5-2[1m]", "gpt-5.6-astra", "Gemini 4 Neon (Medium)", "opus", "gpt-4o"].map(offerModel),
                  ["opus", "fable", "astra", "neon", "opus", "gpt-4o"]);
 

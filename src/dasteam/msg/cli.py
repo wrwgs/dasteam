@@ -1187,7 +1187,13 @@ def cmd_offers(*, args, cmd, config, store, tz) -> int | None:
     else:
         text = allowance_text(offers) or "not recorded (record it: `msg offers opus=2,sonnet=4`)"
     other = len(models) - sum(running.values())
-    print(f"{info['name']}: sub-agent allowance {text}" + (f"; {other} running outside it" if other and offers is not None else ""))
+    if other and offers is not None:
+        text += f"; {other} running outside it"
+    if offers is not None and info.get("offers_updated_at"):
+        by = info.get("offers_by")
+        who = "when added" if not by else "by itself" if by.lower() == info["name"].lower() else f"by {by}"
+        text += f"; set {who} {fmt_ts(info['offers_updated_at'], tz)}"
+    print(f"{info['name']}: sub-agent allowance {text}")
     return 0
 
 

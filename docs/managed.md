@@ -136,7 +136,7 @@ A member's record holds how many sub-agents of each model it may run at once (`o
 
 - **Set it** when the member is added: the **sub-agents** row of the Add member popup, or `add --offers opus=2,sonnet=4`. A member moved from another managed team of the host keeps its own unless the add gives one.
 - **Change it** by telling the member in its chat: it records the numbers with `msg offers opus=2,sonnet=4`. Or run `dasteam managed offers NAME opus=2,sonnet=4`, which mails the member the change.
-- **Query it** with `msg offers`, which also shows how many of each run; a sub-agent sees its parent's and cannot change it. The member's hover card on the dashboard shows it too.
+- **Query it** with `msg offers`, which also shows how many of each run; a sub-agent sees its parent's and cannot change it. The member's hover card on the dashboard shows it too. Both say who set it and when: `when added`, `by itself` (a member that ran `msg offers MODEL=N`), or `by` whoever ran `managed offers`.
 
 Every prompt a start gives the CLI (first, resume, reset, move, also one from a template or `--prompt`) ends with the allowance recorded at that moment, in one line; after a compaction the restored context states it. Nothing is added when none is recorded.
 
