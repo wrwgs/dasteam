@@ -236,6 +236,54 @@ class TestOffersStoreAndMigration(unittest.TestCase):
         self.assertEqual(rows["Legacy"]["free_levels"], {6: 5})
         self.assertEqual(capacity_text({"free_levels": {}, "free_computed": True}), "free 0")
 
+    def test_standby_holds_across_wait_rearm_with_offers(self) -> None:
+        from dasteam.daemon.monitor import TeamMonitor
+
+        self.config.monitor["disk_alert_gib"] = 0
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(
+            topic="team", name="Saturn", cli="claude", role="member", cwd=str(self.home),
+            offers={"opus": 1},
+        )
+        self.store.join_session(session_id="s-mars", agent="Mars", topics=["team"], cli="claude", role="manager")
+        self.store.join_session(session_id="s-sat", agent="Saturn", topics=["team"], cli="claude", role="member")
+        # Member declared --free 0 while offers still compute L6=1.
+        self.store.declare_free(agent="Saturn", free=0, session_id="s-sat")
+        mon = TeamMonitor(self.store, self.config, manager="Mars", topic="team", mem_alert_gib=0.0,
+                          listener_grace_s=1e9)
+        mon.check_once()
+        self.assertEqual(
+            [a["dedup_key"] for a in self.store.list_alerts() if a["kind"] == "member_capacity"],
+            ["member_capacity:saturn:L6=1"],
+        )
+
+        # Manager puts Saturn on standby: effective capacity is L6=1, not declared 0.
+        res = self.store.set_standby(agent="Saturn", by="Mars")
+        self.assertEqual(res["free"], "L6=1")
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_capacity"], [])
+
+        # Re-arming `msg wait --free L6=1` keeps standby and fires no repeat alert.
+        rearm = self.store.declare_free(agent="Saturn", free={6: 1}, session_id="s-sat")
+        self.assertTrue(rearm["standby"])
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_capacity"], [])
+
+        # Declaring --free 0 while offers still compute L6=1 also keeps standby.
+        zero = self.store.declare_free(agent="Saturn", free=0, session_id="s-sat")
+        self.assertTrue(zero["standby"])
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_capacity"], [])
+
+        # Increasing offers above standby_free clears standby and alerts on the new capacity.
+        self.store.set_managed_member_offers(topic="team", name="Saturn", offers={"opus": 2}, by="Mars")
+        mon.check_once()
+        self.assertEqual(
+            [a["dedup_key"] for a in self.store.list_alerts() if a["kind"] == "member_capacity"],
+            ["member_capacity:saturn:L6=2"],
+        )
+        after = self.store.declare_free(agent="Saturn", free={6: 2}, session_id="s-sat")
+        self.assertFalse(after["standby"])
+
     def test_subagent_guard_enforces_offers(self) -> None:
         self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
         self.store.add_managed_member(
