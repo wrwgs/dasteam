@@ -784,23 +784,48 @@ class SessionsMixin:
     )
 
     @staticmethod
-    def _set_free_params(free: int) -> tuple[int, ...]:
-        return (free,) * 7
+    def _set_free_params(free: int, standby_total: int | None = None) -> tuple[int, ...]:
+        check = free if standby_total is None else standby_total
+        return (free, check, check, check, check, check, check)
 
-    @staticmethod
-    def _apply_free(conn: sqlite3.Connection, *, agent_key: str, session_id: str | None, free: dict[int, int],
+    def _effective_offers_free(self, conn: sqlite3.Connection, agent_key: str, ts: float) -> dict[int, int] | None:
+        """For a member with recorded `offers`, compute its free slots by level from `offers`
+        minus live sub-agents (matching `who()`). Returns None when no offers are recorded."""
+        row = conn.execute(
+            "SELECT offers FROM managed_members WHERE LOWER(name) = ? AND offers IS NOT NULL "
+            "ORDER BY COALESCE(offers_updated_at, created_at) DESC LIMIT 1",
+            (agent_key,),
+        ).fetchone()
+        if not row:
+            return None
+        parsed_off = load_offers(row["offers"])
+        if parsed_off is None:
+            return None
+        models = [
+            r["model"] for r in conn.execute(
+                "SELECT model FROM sessions WHERE parent_agent = ? AND state = 'active' AND heartbeat_at >= ?",
+                (agent_key, ts - LIVE_SUBAGENT_S),
+            ).fetchall()
+        ]
+        return computed_free_from_offers(self.config.levels, parsed_off, models)
+
+    def _apply_free(self, conn: sqlite3.Connection, *, agent_key: str, session_id: str | None, free: dict[int, int],
                     ts: float) -> bool:
         """Record that the member has the free slots `free` (level -> count) now, with the standby
-        rule on their total (`_SET_FREE_SQL`). The declaration also fixes the member's slot limits:
+        rule on their total (`_SET_FREE_SQL`). For a member with recorded `offers`, the standby rule
+        compares against its offers-computed total rather than the manual declaration so re-arming
+        `msg wait --free` does not undo standby. The declaration also fixes the member's slot limits:
         at each level its free slots plus its live sub-agents there now, which sub-agents that end
         return their slots up to (`_follow_subagents`). Returns whether the member is still on standby."""
         where, params = ("session_id = ?", (session_id,)) if session_id else ("agent = ? AND state = 'active'", (agent_key,))
         live = SessionsMixin._live_subagents(conn, agent_key)
         limits = {lv: free.get(lv, 0) + live.get(lv, 0) for lv in {*free, *live}}
+        computed = self._effective_offers_free(conn, agent_key, ts)
+        standby_total = sum(computed.values()) if computed is not None else None
         conn.execute(
             f"UPDATE sessions SET {SessionsMixin._SET_FREE_SQL}, free_levels = ?, free_at = ?, slot_limits = ? "
             f"WHERE parent_agent IS NULL AND {where}",
-            (*SessionsMixin._set_free_params(sum(free.values())), free_json(free), ts, free_json(limits), *params),
+            (*SessionsMixin._set_free_params(sum(free.values()), standby_total), free_json(free), ts, free_json(limits), *params),
         )
         row = conn.execute(f"SELECT MAX(standby_at IS NOT NULL) FROM sessions WHERE parent_agent IS NULL AND {where}",
                            params).fetchone()
@@ -916,24 +941,36 @@ class SessionsMixin:
             raise UsageError(f"{agent_disp} is a sub-agent: its parent ({agent_key.split('.', 1)[0]}) stands by")
         ts = now_ts()
         with self._tx(write=True) as conn:
-            n = conn.execute(
-                "UPDATE sessions SET standby_free = free_slots, standby_at = ?, standby_by = ? "
-                "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
-                (ts, by_disp, agent_key),
-            ).rowcount
-            if not n:
-                raise UsageError(f"{agent_disp} has no active session")
-            row = conn.execute(
-                "SELECT free_levels FROM sessions WHERE agent = ? AND state = 'active' AND parent_agent IS NULL "
-                "ORDER BY free_slots DESC LIMIT 1",
-                (agent_key,),
-            ).fetchone()
+            computed = self._effective_offers_free(conn, agent_key, ts)
+            if computed is not None:
+                n = conn.execute(
+                    "UPDATE sessions SET standby_free = ?, standby_at = ?, standby_by = ? "
+                    "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
+                    (sum(computed.values()), ts, by_disp, agent_key),
+                ).rowcount
+                if not n:
+                    raise UsageError(f"{agent_disp} has no active session")
+                free_disp = format_free(computed)
+            else:
+                n = conn.execute(
+                    "UPDATE sessions SET standby_free = free_slots, standby_at = ?, standby_by = ? "
+                    "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
+                    (ts, by_disp, agent_key),
+                ).rowcount
+                if not n:
+                    raise UsageError(f"{agent_disp} has no active session")
+                row = conn.execute(
+                    "SELECT free_levels FROM sessions WHERE agent = ? AND state = 'active' AND parent_agent IS NULL "
+                    "ORDER BY free_slots DESC LIMIT 1",
+                    (agent_key,),
+                ).fetchone()
+                free_disp = format_free(load_free(row[0] if row else None))
             conn.execute(
                 "UPDATE alerts SET resolved_at = ? WHERE kind IN ('member_capacity', 'member_idle') AND agent = ? "
                 "AND resolved_at IS NULL",
                 (ts, agent_key),
             )
-        return {"agent": agent_disp, "free": format_free(load_free(row[0] if row else None)), "standby_at": ts,
+        return {"agent": agent_disp, "free": free_disp, "standby_at": ts,
                 "standby_by": by_disp}
 
     def touch_turn(
@@ -1704,7 +1741,14 @@ class SessionsMixin:
                 "offers": offers_val,
                 "offers_updated_at": offers_at_val,
                 "offers_by": offers_who,
-                "standby": sd.get("standby_at") is not None,
+                "standby": (
+                    sd.get("standby_at") is not None
+                    and not (
+                        free_computed
+                        and sd.get("standby_free") is not None
+                        and sum(free_levels_val.values()) > int(sd["standby_free"])
+                    )
+                ),
                 "standby_by": sd.get("standby_by"),
                 "transcript_path": sd.get("transcript_path"),
                 "down": sd.get("down_cause"),
