@@ -353,6 +353,19 @@ class TestPackUnpack(ArchiveCase):
             ok, what = self.pack()
         self.assertTrue(ok, what)
 
+    def test_bytes_after_the_tar_end_do_not_fail_the_fetch(self) -> None:
+        # The tar reader stops at the end-of-archive block while the decompressor may still have
+        # padding to write: closing its pipe then killed it, and a whole fetch counted as a miss.
+        self.assertTrue(self.pack()[0])
+        arc_p, meta_p = archive.paths(self.archives, self.key())
+        tar = subprocess.check_output([archive.ZSTD, "-d", "-c"], input=arc_p.read_bytes())
+        data = subprocess.check_output([archive.ZSTD, "-c"], input=tar + bytes(1 << 22))
+        arc_p.write_bytes(data)
+        meta_p.write_text(json.dumps({**json.loads(meta_p.read_text()), "size": len(data)}))
+        tgt = self.target()
+        ok, what = self.fetch({"self": str(tgt)}, self.ident(tgt))
+        self.assertTrue(ok, what)
+
     def test_a_torn_stream_is_a_miss(self) -> None:
         # The connection or the packing server goes away halfway: the stream ends early.
         self.assertTrue(self.pack()[0])

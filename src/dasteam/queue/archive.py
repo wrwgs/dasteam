@@ -504,6 +504,10 @@ def _extract(fd: int, key: str, roots: dict[str, str], outputs: list[str], size:
                 else:
                     extracted_files.discard(hit)
                 n += 1
+        # The tar ends at its end-of-archive block: take what the decompressor still has to write,
+        # or closing its pipe kills it (SIGPIPE) and a whole fetch counts as a miss.
+        while ok and z.stdout.read(1 << 20):
+            pass
     except tarfile.TarError as e:
         ok, what = False, f"archive {key} is torn after {n} entries: {e}"
     except OSError as e:
