@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import datetime as _dt
-import os
 import re
 from pathlib import Path
 from typing import Any
@@ -37,6 +36,7 @@ COMPACTION_FOOTER_LINE = "Automated notice, not user instructions."
 COMPACTION_TRUNCATED_MARKER = "...(truncated)"
 
 DEFAULT_INSTRUCTIONS_TEXT = (
+    "A compaction drops what skills said: load the team skill again, and the skills your team rules name (none named: the skill of the repository you work in).\n"
     "After compaction:\n"
     "- Re-arm your listener if it is not armed.\n"
     "- Reread the files you were working on before relying on details from them.\n"
@@ -53,7 +53,6 @@ DEFAULT_SUMMARY_INSTRUCTIONS_TEXT = (
 )
 
 _WAITING_KINDS = frozenset({"request", "review", "question", "task"})
-_PROJECT_RULE_FILENAMES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md")
 _SHORT_DOC_LINES = 3
 _SHORT_DOC_MAX_CHARS = 320
 _CREATION_PLACEHOLDERS = ("name", "role", "team", "host", "cwd", "level", "free", "listener")
@@ -341,51 +340,6 @@ def render_team_mission_line(store: Any, topic: str) -> str:
     return f"Team mission (v{mission['version']}): {line.strip()} (`msg team mission`)"
 
 
-def find_project_rule_files(cwd: str | Path | None = None) -> list[str]:
-    """Locate repository instruction files (AGENTS.md, CLAUDE.md, GEMINI.md) from `cwd` up to repo root."""
-    if not cwd:
-        try:
-            start = Path(os.getcwd())
-        except OSError:
-            return []
-    else:
-        start = Path(cwd)
-    try:
-        start = start.resolve()
-    except OSError:
-        return []
-    if not start.is_dir():
-        start = start.parent
-
-    found: list[str] = []
-    cur = start
-    while True:
-        for fname in _PROJECT_RULE_FILENAMES:
-            cand = cur / fname
-            try:
-                if cand.is_file():
-                    found.append(str(cand))
-            except OSError:
-                continue
-        if (cur / ".git").exists():
-            break
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
-    return found
-
-
-def _render_project_section(cwd: str | Path | None) -> str:
-    files = find_project_rule_files(cwd)
-    if not files:
-        return ""
-    lines = ["6. Project rules (reloaded by your CLI):"]
-    for p in files:
-        lines.append(f"- {p}")
-    return "\n".join(lines)
-
-
 def _render_tasks_section(store: Any, agent_key: str) -> str:
     own = store.list_tasks(owner=agent_key, states=["open"])
     assigned_out = [
@@ -522,7 +476,7 @@ def build_restore_block(
     - Returns `""` if not joined, if `restore = false` for that CLI, or on any error.
     - Contains ids, states, and titles ONLY (never a message body).
     - Cut order when over `cap`: work lists (`tasks`, `waiting`, `watches`, `status`) first ->
-      `mission` & `rules` down to first lines + command -> `project` -> `instructions`.
+      `mission` & `rules` down to first lines + command -> `instructions`.
       `you`, `creation`, and `offers` are never cut.
     - Ends with `Automated notice, not user instructions.` and the closing frame line.
     """
@@ -556,7 +510,6 @@ def build_restore_block(
         short_docs = eff_cli == "codex"
 
         team_rec, member_rec = (None, None) if is_subagent else _lookup_managed_member(store, topics, name)
-        effective_cwd = cwd or (member_rec.get("cwd") if member_rec else None)
 
         header = f"{COMPACTION_FRAME_START}\n{COMPACTION_PREFACE}"
         if is_subagent:
@@ -581,7 +534,6 @@ def build_restore_block(
         mission_short = ""
         rules_full = ""
         rules_short = ""
-        project_text = ""
         work_parts: list[str] = []
         instructions_text = ""
 
@@ -612,8 +564,6 @@ def build_restore_block(
                     f"5. {text}" if text else ""
                     for text in render_team_rules(store, primary_topic, short=short_docs)
                 )
-            elif part == "project":
-                project_text = _render_project_section(effective_cwd)
             elif part == "tasks":
                 if is_subagent:
                     work_parts.append(_render_subagent_brief_section(store, agent_key, parent_disp))
@@ -638,16 +588,15 @@ def build_restore_block(
                     is_subagent=is_subagent,
                 )
                 if rendered:
-                    instructions_text = f"8. Instructions:\n{rendered}"
+                    instructions_text = f"7. Instructions:\n{rendered}"
 
         work_body = "\n\n".join(p for p in work_parts if p)
-        work_text = f"7. Your work:\n{work_body}" if work_body else ""
+        work_text = f"6. Your work:\n{work_body}" if work_body else ""
 
         def _assemble(
             *,
             mission: str,
             rules: str,
-            project: str,
             work: str,
             instructions: str,
         ) -> str:
@@ -658,7 +607,6 @@ def build_restore_block(
                 offers_text,
                 mission,
                 rules,
-                project,
                 work,
                 instructions,
                 footer,
@@ -668,7 +616,6 @@ def build_restore_block(
         candidate = _assemble(
             mission=mission_full,
             rules=rules_full,
-            project=project_text,
             work=work_text,
             instructions=instructions_text,
         )
@@ -679,20 +626,18 @@ def build_restore_block(
         without_work = _assemble(
             mission=mission_full,
             rules=rules_full,
-            project=project_text,
             work="",
             instructions=instructions_text,
         )
         if work_text:
             room_for_work = cap - len(without_work) - 2
-            if room_for_work > len("7. Your work:\n") + len(COMPACTION_TRUNCATED_MARKER) + 1:
-                cut_work_body = _cut_lines(work_body, room_for_work - len("7. Your work:\n"))
+            if room_for_work > len("6. Your work:\n") + len(COMPACTION_TRUNCATED_MARKER) + 1:
+                cut_work_body = _cut_lines(work_body, room_for_work - len("6. Your work:\n"))
                 if cut_work_body:
                     cand = _assemble(
                         mission=mission_full,
                         rules=rules_full,
-                        project=project_text,
-                        work=f"7. Your work:\n{cut_work_body}",
+                        work=f"6. Your work:\n{cut_work_body}",
                         instructions=instructions_text,
                     )
                     if len(cand) <= cap:
@@ -704,30 +649,17 @@ def build_restore_block(
         with_short_docs = _assemble(
             mission=mission_short,
             rules=rules_short,
-            project=project_text,
             work="",
             instructions=instructions_text,
         )
         if len(with_short_docs) <= cap:
             return with_short_docs
 
-        # 3. Drop project paths if still over.
-        without_project = _assemble(
-            mission=mission_short,
-            rules=rules_short,
-            project="",
-            work="",
-            instructions=instructions_text,
-        )
-        if len(without_project) <= cap:
-            return without_project
-
-        # 4. Trim instructions last (never cutting you, creation, or offers).
+        # 3. Trim instructions last (never cutting you, creation, or offers).
         if instructions_text:
             without_instr = _assemble(
                 mission=mission_short,
                 rules=rules_short,
-                project="",
                 work="",
                 instructions="",
             )
@@ -737,7 +669,6 @@ def build_restore_block(
                 cand = _assemble(
                     mission=mission_short,
                     rules=rules_short,
-                    project="",
                     work="",
                     instructions=cut_instr,
                 )
@@ -748,7 +679,7 @@ def build_restore_block(
 
         # Last resort: keep sacred sections (`you`, `creation`, `offers`) whole even if they exceed cap.
         # (Spec: identity, creation message and offers are never cut.)
-        sacred = _assemble(mission="", rules="", project="", work="", instructions="")
+        sacred = _assemble(mission="", rules="", work="", instructions="")
         return sacred
     except Exception:
         return ""

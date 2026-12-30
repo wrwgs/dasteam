@@ -95,7 +95,7 @@ class CompactionCodexHooksTests(unittest.TestCase):
         self.assertIn("1. You: Mars (role=developer, team=core,", ctx)
         self.assertIn(f"#{task['id']} [assigned] Wire Codex hooks", ctx)
         self.assertIn("Check Codex hook schema", ctx)
-        self.assertIn("8. Instructions:\n", ctx)
+        self.assertIn("7. Instructions:\n", ctx)
         self.assertIn("transcript: /tmp/codex.jsonl", ctx)
         self.assertIn(COMPACTION_FOOTER_LINE, ctx)
         self.assertTrue(ctx.endswith(COMPACTION_FRAME_END))

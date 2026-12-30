@@ -73,7 +73,6 @@ DEFAULT_RESTORE_PARTS = (
     "offers",
     "mission",
     "rules",
-    "project",
     "tasks",
     "waiting",
     "watches",

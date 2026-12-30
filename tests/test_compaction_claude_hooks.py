@@ -94,7 +94,7 @@ class CompactionClaudeHooksTests(unittest.TestCase):
         self.assertIn("1. You: Saturn (role=developer, team=core,", ctx)
         self.assertIn(f"#{task['id']} [assigned] Wire Claude hooks", ctx)
         self.assertIn("Check hook schema", ctx)
-        self.assertIn("8. Instructions:\n", ctx)
+        self.assertIn("7. Instructions:\n", ctx)
         self.assertIn("transcript: /tmp/t.jsonl", ctx)
         self.assertIn(COMPACTION_FOOTER_LINE, ctx)
         self.assertTrue(ctx.endswith(COMPACTION_FRAME_END))

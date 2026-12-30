@@ -28,7 +28,6 @@ from dasteam.compaction import (
     COMPACT_HOOK_TIMEOUT_S,
     HOOK_STORE_TIMEOUT_S,
     build_restore_block,
-    find_project_rule_files,
 )
 from dasteam.config import DEFAULT_RESTORE_MAX_CHARS, DEFAULT_RESTORE_PARTS, load_config
 from dasteam.daemon.server import ALLOWED_RPC_METHODS
@@ -155,25 +154,26 @@ class TestCompactionFrameAndMissionRules(unittest.TestCase):
         self.assertIn("Build reliable multi-agent coordination.", block)
         self.assertIn("Keep hooks fail-open.", block)
         self.assertIn("#131671", block)
-        self.assertIn("AGENTS.md", block)
-        self.assertIn("CLAUDE.md", block)
+        self.assertNotIn("Project rules", block)
+        self.assertNotIn("AGENTS.md", block)
+        self.assertNotIn("CLAUDE.md", block)
         self.assertIn("Fix framed block", block)
 
-        # Verify section ordering.
+        # Verify section ordering and verbatim reload-skills first line under Instructions.
+        skills_line = (
+            "A compaction drops what skills said: load the team skill again, "
+            "and the skills your team rules name (none named: the skill of the repository you work in)."
+        )
+        self.assertIn(f"7. Instructions:\n{skills_line}\n", block)
         positions = [
             block.index("1. You:"),
             block.index("2. Created with:"),
             block.index("4. Team mission"),
             block.index("5. Team rules"),
-            block.index("6. Project rules"),
-            block.index("7. Your work:"),
-            block.index("8. Instructions:"),
+            block.index("6. Your work:"),
+            block.index("7. Instructions:"),
         ]
         self.assertEqual(positions, sorted(positions))
-
-        # Project lookup stops at .git.
-        found = find_project_rule_files(sub)
-        self.assertEqual(len(found), 2)
 
     def test_creation_uses_filled_template_when_no_explicit_prompt(self) -> None:
         self._join(agent="Bob", sid="sess-bob", role="developer", cli="claude")
