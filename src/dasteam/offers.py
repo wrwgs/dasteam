@@ -143,6 +143,30 @@ def find_offer_key(offers: Mapping[str, int], model: str | None) -> str | None:
     return max(matches, key=len)
 
 
+# A sub-agent that ended without leaving stays `active` in the store; without a sign of life for this long
+# it no longer counts against its parent's allowance.
+LIVE_SUBAGENT_S = 3600.0
+
+
+def running_models(rows: Iterable[Mapping[str, Any]], now: float) -> list[str | None]:
+    """The models of those of `rows` (`subagent_sessions`) heard from within LIVE_SUBAGENT_S."""
+    return [r.get("model") for r in rows
+            if r.get("heartbeat_at") is None or now - float(r["heartbeat_at"]) <= LIVE_SUBAGENT_S]
+
+
+# What agy's launch tool takes as a model: an alias of its own, which names no model an allowance could match.
+# Such a launch is checked against the number of sub-agents allowed in all.
+AGY_MODEL_ALIASES = ("inherit", "flash_lite", "flash", "pro")
+
+
+def check_alias_launch(offers: Mapping[str, int], running: int) -> str | None:
+    """`check_offer_launch` for a launch that names no model: only the total counts."""
+    total = sum(int(n) for n in offers.values())
+    if running < total:
+        return None
+    return f"at the sub-agent allowance ({running}/{total} running; {format_offers(offers) or 'none allowed'})"
+
+
 def count_running_by_offer(offers: Mapping[str, int], running_models: Iterable[str | None]) -> dict[str, int]:
     """Count running sub-agents matched to each offer key."""
     used: dict[str, int] = {}

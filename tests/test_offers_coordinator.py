@@ -459,5 +459,19 @@ class TestOffersStoreAndMigration(unittest.TestCase):
             add.assert_not_called()
 
 
+class TestLiveSubagents(unittest.TestCase):
+    def test_a_silent_sub_agent_stops_counting(self) -> None:
+        from dasteam.offers import LIVE_SUBAGENT_S, running_models
+        rows = [{"model": "opus", "heartbeat_at": 10_000.0}, {"model": "old", "heartbeat_at": 10_000.0 - LIVE_SUBAGENT_S - 1},
+                {"model": "older-store"}]
+        self.assertEqual(running_models(rows, 10_000.0), ["opus", "older-store"])
+
+    def test_an_agy_alias_is_checked_by_number_only(self) -> None:
+        from dasteam.offers import check_alias_launch
+        self.assertIsNone(check_alias_launch({"neon": 1}, 0))
+        self.assertIn("1/1", check_alias_launch({"neon": 1}, 1))
+        self.assertIsNotNone(check_alias_launch({}, 0))
+
+
 if __name__ == "__main__":
     unittest.main()
