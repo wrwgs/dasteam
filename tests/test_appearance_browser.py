@@ -1330,7 +1330,7 @@ const server = http.createServer((req, res) => {
     check(await page.locator("#machinebody tr.mrow").count() === 3, "all three machines on phone");
     check(await page.locator("#machinebody th.mcode").isHidden() && await page.locator("#machinebody th", { hasText: "CPU" }).isVisible()
           && await page.locator("#machinebody th", { hasText: "Free disk" }).isVisible(), "Code hides first on the phone; CPU, memory and free disk stay");
-    // A card narrower than 410 px has no room for a row's name, figures and chart: the chart goes, the figures stay.
+    // A card narrower than 440 px has no room for a row's name, figures and chart: the chart goes, the figures stay.
     check(await page.locator("#machinebody tr.mrow").nth(1).locator(".mcpu").isHidden()
           && await page.locator("#machinebody th", { hasText: "Last hour" }).isHidden(), "the narrow phone sheet gives up the CPU chart");
     const phoneHeights = await page.locator("#machinebody tr.mrow").evaluateAll(rows => rows.map(row => row.offsetHeight));
