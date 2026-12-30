@@ -41,7 +41,7 @@ from typing import Any
 
 from .subagent_hook import _agy_field, agy_subagent_origin
 from ..config import DasteamConfig
-from ..offers import check_offer_launch, running_models
+from ..offers import AGY_MODEL_ALIASES, check_alias_launch, check_offer_launch, running_models
 from ..store.client import open_store
 from ..subagents import add_task_hint, is_brief, is_helper, unserved
 from ..util import AGENT_RE, OPEN_TASK_STATES
@@ -138,6 +138,9 @@ def _offer_refusal(store: Any, parent: str, tool_input: dict[str, Any]) -> str |
         return None
     model = tool_input.get("model") or tool_input.get("Model")
     running = running_models(store.subagent_sessions(parent=parent), time.time())
+    alias = str(model or "").strip().lower()
+    if alias in AGY_MODEL_ALIASES or (not alias and (store.get_session(agent=parent) or {}).get("cli") == "agy"):
+        return check_alias_launch(offer_info["offers"], len(running))
     return check_offer_launch(offer_info["offers"], model, running)
 
 
