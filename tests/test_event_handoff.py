@@ -25,7 +25,7 @@ from dasteam.daemon.server import start_daemon
 from dasteam.platform.containment import PosixPgidBackend
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.bell import Bell, dispatcher_bell, ring
-from dasteam.queue.dispatcher import Dispatcher
+from dasteam.queue.dispatcher import Dispatcher, reachable_event_urls
 from dasteam.queue.manifest import single_shard_manifest, validate_manifest
 from dasteam.queue.worker import WORKER_STALE_S, QueueWorker, worker_state_key
 from dasteam.store.client import RemoteStore
@@ -467,6 +467,45 @@ class TestEventHandoff(unittest.TestCase):
                 srv2.server_close()
                 dt1.join(timeout=2.0)
                 dt2.join(timeout=2.0)
+                store.close()
+
+    def test_a_tunnelled_worker_is_reached_through_another_workers_address(self) -> None:
+        lan, loop = "http://10.0.0.1:7742", "http://127.0.0.1:7742"
+        far = {"events_url": loop, "host": "far"}
+        self.assertEqual(reachable_event_urls({"a": far, "b": {"events_url": lan, "host": "b"}, "c": {"host": "here"}}, "here"),
+                         {"a": lan, "b": lan})
+        self.assertEqual(reachable_event_urls({"a": far}, "here"), {}, "none to reach it by: the heartbeat finds its commands")
+        for name in ("localhost", "[::1]", "127.0.0.5"):
+            self.assertEqual(reachable_event_urls({"a": {**far, "events_url": f"http://{name}:1"}}, "here"), {})
+        self.assertEqual(reachable_event_urls({"a": {**far, "host": "here"}}, "here"), {"a": loop})
+        named = "http://store.example:7742"
+        self.assertEqual(reachable_event_urls({"a": {**far, "events_url": named}}, "here"), {"a": named})
+
+    def test_a_command_for_a_tunnelled_worker_is_pushed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            cfg = load_config(home=Path(os.path.realpath(td)) / "home", allow_unsafe_fs=True)
+            srv, broker = start_daemon(cfg, host="127.0.0.1", port=0)
+            dt = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            dt.start()
+            url = f"http://127.0.0.1:{srv.server_address[1]}"
+            store = LocalStore(cfg)
+            disp = Dispatcher(store, cfg, queue_name="default")
+            q = broker.subscribe()
+            try:
+                # The tunnel's port is closed on the dispatcher's host; "near" reaches the server.
+                disp._sync_worker_events({"near": {"events_url": url},
+                                          "far": {"events_url": "http://127.0.0.1:9", "host": "elsewhere"}})
+                self.assertEqual(list(disp._event_threads), [url])
+                disp._set_worker_cmd("far", {"t": 1.0})
+                self.assertEqual(q.get(timeout=2.0)["key"], "worker:far:cmd")
+                self.assertEqual(store.get_queue_meta(queue_name="default", key="worker:far:cmd"), {"t": 1.0})
+            finally:
+                disp._stop = True
+                disp._stop_worker_events(join_timeout=2.0)
+                broker.close()
+                srv.shutdown()
+                srv.server_close()
+                dt.join(timeout=2.0)
                 store.close()
 
     def test_shared_endpoint_survives_one_worker_leaving_and_retires_when_last_leaves(self) -> None:

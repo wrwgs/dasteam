@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+import ipaddress
 import math
 import os
 import selectors
@@ -17,6 +18,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..config import DasteamConfig, QueueConfig, shard_cpu_cap
 from ..file_links import link_host, stamp_local_paths
@@ -226,6 +228,36 @@ WORKER_CPU_FIELDS = (
     ("outside_busy", "outside_busy_cores"),
     ("cpu_throttled_cores", "throttled_cores"),
 )
+
+
+def reachable_event_urls(workers: dict[str, dict[str, Any]], here: str) -> dict[str, str]:
+    """By worker, the event server (`events_url`) the dispatcher on host `here` writes its commands
+    through. A loopback address names the worker's own machine (its end of a tunnel), so of a worker
+    on another host it is not used: such a worker gets the address another worker advertises, the
+    first by name, or none when there is no other. Every advertised server serves this queue's
+    store, since the workers' states came through it. A worker that reports no host keeps its own."""
+    urls: dict[str, str] = {}
+    behind: list[str] = []
+    for wname, state in sorted(workers.items()):
+        url = state.get("events_url")
+        if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+            continue
+        if _is_loopback(url) and state.get("host") not in (None, here):
+            behind.append(wname)
+        else:
+            urls[wname] = url
+    shared = next(iter(urls.values()), None)
+    if shared is not None:
+        urls.update(dict.fromkeys(behind, shared))
+    return urls
+
+
+def _is_loopback(url: str) -> bool:
+    try:
+        name = urlsplit(url).hostname or ""
+        return name == "localhost" or ipaddress.ip_address(name).is_loopback
+    except ValueError:  # a host name
+        return False
 
 
 def cpu_contended(wstate: dict[str, Any]) -> bool:
@@ -858,10 +890,7 @@ class Dispatcher:
         """Track each online worker's event daemon, subscribing once per active endpoint and retiring stale ones."""
         self._reap_event_threads()
         active_urls: dict[str, list[str]] = {}
-        for wname, state in workers.items():
-            url = state.get("events_url")
-            if not isinstance(url, str) or not url.startswith(("http://", "https://")):
-                continue
+        for wname, url in reachable_event_urls(workers, host_name()).items():
             active_urls.setdefault(url, []).append(wname)
 
         stale_urls = [url for url in self._event_threads if url not in active_urls]
