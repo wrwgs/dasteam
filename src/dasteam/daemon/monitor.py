@@ -17,7 +17,6 @@ from typing import Any
 
 from .. import github_usage, scratch
 from ..adapters.screen import RESET_MAX, sanitize_line
-from ..adapters.subagent_hook import keyed_by_subagent_id
 from ..adapters.transcript import session_outage
 from ..config import DasteamConfig
 from ..fans.install import START as FAN_SERVICE_START
@@ -513,11 +512,10 @@ class TeamMonitor:
                     )
 
         # 3c. Leftover sub-agents: registered, no listener, no running job and no activity for
-        # subagent_idle_s. A finished sub-agent that never retired is removed (its open tasks go to
-        # its parent) and its parent told, without waking it. One keyed by its CLI's sub-agent id
-        # only once the parent session that started it has ended (`_parent_session_ended`): until
-        # then SubagentStop removes it when it ends, and it may be working quietly (a long build, a
-        # long turn); after that no SubagentStop of a live session will come for it.
+        # subagent_idle_s. A finished sub-agent whose SubagentStop or retire never arrived is
+        # removed (its open tasks go to its parent) and its parent told, without waking it —
+        # even when keyed by its CLI's sub-agent id and its parent kept the same session id
+        # across restarts. If the parent session that started it has ended, the notice says so.
         everyone = self.store.who(topic=None, include_all=True)
         tops = {r["agent_key"]: r for r in everyone if not r.get("parent")}
         self._active_jobs = self.store.list_jobs(active_only=True, limit=500)  # this pass's (`_down_detail`)
@@ -527,8 +525,6 @@ class TeamMonitor:
                 if not sub.get("parent") or sub["state"] in ("done", "retired") or sub["listening"]:
                     continue
                 orphaned = self._parent_session_ended(sub, tops)
-                if keyed_by_subagent_id(sub) and not orphaned:
-                    continue
                 if float(sub["age_s"]) < self.subagent_idle_s or sub["agent_key"] in active_who:
                     continue
                 moved = self.store.leave_session(agent=sub["agent"], notify_parent=False).get("tasks") or []  # told below
