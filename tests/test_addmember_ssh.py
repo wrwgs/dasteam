@@ -219,7 +219,17 @@ class TestRestartOnAnotherHost(SSHMemberCase):
 
     def answer(self, argv: list[str], timeout_s: float, cap: int) -> tuple[int | None, bytes, str]:
         self.asked.append(argv)
-        return self.answers[shlex.split(argv[-1])[2]]
+        words = shlex.split(argv[-1])
+        return self.answers["old" if words[0] == "sh" else words[2]]
+
+    def on_box(self, cli_pid: int | None = 4242) -> None:
+        """Hermes runs on `box`, whose own name is `box-os`; the transcripts are shared."""
+        self.store.set_managed_member_host(topic="alpha", name="Hermes", host="box")
+        self.store.join_session(session_id=self.SID, agent="Hermes", topics=["alpha"], cli="claude", host="box-os",
+                                cli_pid=cli_pid)
+        self.transcript()
+        self.answers["old"] = (0, b"box-os\ngone\n", "")
+        self.mg.grace_s = self.mg.poll_s = 0.0
 
     def transcript(self) -> None:
         d = self.claude / "projects" / "p"
@@ -282,6 +292,62 @@ class TestRestartOnAnotherHost(SSHMemberCase):
         self.assertIsNone(self.mg._stop.call_args.args[0]["host"])  # stopped as what it ran as
         self.assertIsNone(self.member()["host"])
         self.mg.tmux.respawn.assert_not_called()
+
+    def test_back_to_the_teams_own_host(self) -> None:
+        self.on_box()
+        res = self.mg.restart("Hermes", host="local")
+        self.assertEqual((res["started"], res["host"]), (True, "local"))
+        self.assertNotIn("old_cli_unchecked", res)
+        self.assertEqual([a[-2] for a in self.asked], ["box"])  # only whether the old CLI is gone
+        self.assertIn("kill -0 4242", self.asked[0][-1])
+        m = self.member()
+        self.assertIsNone(m["host"])
+        _, cwd, argv = self.mg.tmux.respawn.call_args.args
+        self.assertEqual((cwd, argv), (self.tmp.name, self.mg.run_argv("alpha", "Hermes", fresh=False,
+                                                                      start_token=m["start_token"])))
+        self.assertEqual(self.mg.tmux.respawn.call_args.kwargs["env"], {"DASTEAM_MANAGED_START": m["start_token"]})
+
+    def test_back_is_refused_before_anything_ends(self) -> None:
+        self.on_box()
+        self.mg._stop = mock.Mock()  # type: ignore[method-assign]
+        with mock.patch("dasteam.managed.team.transcript_here", return_value=False), \
+                self.assertRaisesRegex(UsageError, "no readable transcript on local"):
+            self.mg.restart("Hermes", host="local")
+        with mock.patch("dasteam.managed.team.Path.is_dir", return_value=False), \
+                self.assertRaisesRegex(UsageError, "no such directory on local"):
+            self.mg.restart("Hermes", host="local")
+        self.mg._stop.assert_not_called()
+        self.assertEqual(self.member()["host"], "box")
+
+    def test_an_old_cli_that_still_runs_there_keeps_the_member_there(self) -> None:
+        self.on_box()
+        self.answers["old"] = (0, b"box-os\nruns\n", "")
+        with self.assertRaisesRegex(UsageError, r"pid 4242\) still runs on box"):
+            self.mg.restart("Hermes", host="local")
+        self.assertEqual(self.member()["host"], "box")
+        self.mg.tmux.respawn.assert_not_called()
+
+    def test_an_old_host_that_cannot_tell_does_not_hold_the_member(self) -> None:
+        self.on_box()
+        for reply, why in (((255, b"", "refused"), "box: box does not answer: refused"),
+                           ((None, b"", ""), "timeout"),
+                           ((0, b"elsewhere\nruns\n", ""), "ran on box-os, not on elsewhere")):
+            self.store.set_managed_member_host(topic="alpha", name="Hermes", host="box")
+            self.answers["old"] = reply
+            with self.subTest(why=why):
+                self.assertIn(why, self.mg.restart("Hermes", host="local")["old_cli_unchecked"])
+                self.assertIsNone(self.member()["host"])
+
+    def test_without_a_recorded_process_the_old_host_is_not_asked(self) -> None:
+        self.on_box(cli_pid=None)
+        self.assertIn("not recorded", self.mg.restart("Hermes", host="local")["old_cli_unchecked"])
+        self.assertEqual(self.asked, [])
+
+    def test_the_question_to_the_old_host_runs_in_a_shell(self) -> None:
+        self.on_box(cli_pid=os.getpid())
+        self.mg.restart("Hermes", host="local")
+        out = subprocess.run(["/bin/sh", "-c", self.asked[0][-1]], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(out.split(), [os.uname().nodename, "runs"])
 
     def test_fresh_needs_no_transcript(self) -> None:
         self.answers["resumable"] = (0, b'{"resume": null}', "")

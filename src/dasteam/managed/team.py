@@ -752,15 +752,23 @@ class Managed:
         last = self.store.cli_session(agent=m["name"], cli=m["cli"])
         return adapter(m["cli"]).resume_id(last) if last and transcript_here(last) else None
 
-    def _check_resumable_on(self, topic: str, host: str, m: dict[str, Any]) -> None:
-        """Refuse unless member `m`'s recorded conversation can resume on the execution host `host`:
-        one bounded `ssh HOST dasteam managed resumable`, which looks for the transcript there."""
-        host = self.remote_host(topic, host)
-        name = m["name"]
+    def _check_resumable_on(self, topic: str, host: str | None, m: dict[str, Any]) -> None:
+        """Refuse unless member `m`'s recorded conversation can resume on the execution host `host`
+        (None: this one, where the transcript is looked for directly)."""
+        name, where = m["name"], host or self.host
         wanted = adapter(m["cli"]).resume_id(self.store.cli_session(agent=name, cli=m["cli"]))
         if wanted is None:
-            raise UsageError(f"{name} has no recorded {m['cli']} conversation to resume on {host} "
+            raise UsageError(f"{name} has no recorded {m['cli']} conversation to resume on {where} "
                              f"(--fresh starts a new one there)")
+        found = self.resumable(topic, name) if host is None else self._remote_resumable(topic, host, name)
+        if found != wanted:
+            raise UsageError(f"{name}'s conversation {wanted} has no readable transcript on {where}: it cannot resume "
+                             f"there (--fresh starts a new one)")
+
+    def _remote_resumable(self, topic: str, host: str, name: str) -> Any:
+        """`resumable` as the execution host `host` answers it: one bounded `ssh HOST dasteam managed
+        resumable`, which looks for the transcript there."""
+        host = self.remote_host(topic, host)
         command = shlex.join(["dasteam", "managed", "resumable", name, "--team", topic])
         options = [opt for value in SSH_DIRS_OPTIONS for opt in ("-o", value)]
         try:
@@ -777,9 +785,37 @@ class Managed:
             res = None
         if not isinstance(res, dict) or "resume" not in res:
             raise UsageError(f"{host} answered `managed resumable` with something else")
-        if res["resume"] != wanted:
-            raise UsageError(f"{name}'s conversation {wanted} has no readable transcript on {host}: it cannot resume "
-                             f"there (--fresh starts a new one)")
+        return res["resume"]
+
+    def _check_ended_on(self, topic: str, host: str, m: dict[str, Any], last: Mapping[str, Any] | None) -> str | None:
+        """After the SSH connection of member `m`'s CLI on `host` ended: refuse while the process
+        recorded in its session `last` still runs there after the grace period, since two CLIs would
+        then write one conversation. None when it is gone, else why that is not known: a host that is
+        down must not keep its member."""
+        pid = int((last or {}).get("cli_pid") or 0)
+        if last is None or pid <= 1:
+            return "its process is not recorded"
+        script = f"uname -n; if kill -0 {pid} 2>/dev/null; then echo runs; else echo gone; fi"
+        options = [opt for value in SSH_DIRS_OPTIONS for opt in ("-o", value)]
+        deadline = time.monotonic() + self.grace_s
+        while True:
+            try:
+                rc, out, reason = self.run_bounded(
+                    ["ssh", *options, self.remote_host(topic, host), shlex.join(["sh", "-c", script])],
+                    SSH_DIRS_TIMEOUT_S, SSH_DIRS_MAX_BYTES)
+            except (OSError, UsageError) as e:  # no ssh here, or `host` is no longer configured
+                return str(e)
+            said = out.decode("utf-8", "replace").split()
+            if rc != 0 or len(said) < 2 or said[-1] not in ("runs", "gone"):
+                return f"{host} does not answer: {reason or ('timeout' if rc is None else f'exit {rc}')}"
+            if said[-2] != last.get("host"):  # the process id is another host's
+                return f"its last recorded process ran on {last.get('host')}, not on {said[-2]}"
+            if said[-1] == "gone":
+                return None
+            if time.monotonic() >= deadline:
+                raise UsageError(f"{m['name']}'s CLI (pid {pid}) still runs on {host} after its SSH connection ended: "
+                                 f"end it there, then repeat this command ({m['name']} stays registered on {host})")
+            time.sleep(self.poll_s)
 
     def _pane_env(self, member: dict[str, Any]) -> dict[str, str] | None:
         """A local pane carries its start credential in its environment; SSH carries it inline."""
@@ -1174,29 +1210,40 @@ class Managed:
 
     def restart(self, name: str, *, fresh: bool = False, host: str | None = None,
                 start_server: bool = True) -> dict[str, Any]:
-        """Stop, then start. With `host`, a configured SSH host, the member runs there from now on:
-        refused, before anything ends, unless its working directory is there and (without `fresh`)
-        its recorded conversation can resume there."""
+        """Stop, then start. With `host`, a configured SSH host or this host's own name, the member
+        runs there from now on: refused, before anything ends, unless its working directory is there
+        and (without `fresh`) its recorded conversation can resume there. A CLI that leaves an SSH
+        host is looked for there before the new one starts; `old_cli_unchecked` says why it could not be."""
         if host is None:
             self.stop(name)
             return self.start(name, fresh=fresh, start_server=start_server)
         topic = self.team()["topic"]
         m = self.member(name)
-        host = self.remote_host(topic, host)
-        try:
-            self.remote_dirs(topic, host, m["cwd"])
-        except NotFound as e:
-            raise UsageError(f"{m['name']}'s working directory: {e}") from None
+        to = None if host == self.host else self.remote_host(topic, host)  # None: registered as local
+        if to is None:
+            if not Path(m["cwd"]).is_dir():
+                raise UsageError(f"{m['name']}'s working directory: {m['cwd']}: no such directory on {self.host}")
+        else:
+            try:
+                self.remote_dirs(topic, to, m["cwd"])
+            except NotFound as e:
+                raise UsageError(f"{m['name']}'s working directory: {e}") from None
         if not fresh:
-            self._check_resumable_on(topic, host, m)
+            self._check_resumable_on(topic, to, m)
+        old = m.get("host")
+        last = self.store.cli_session(agent=m["name"], cli=m["cli"])
+        unchecked = None
         # Registered before the CLI ends, so a store that cannot do it (older code) ends nothing.
-        self.store.set_managed_member_host(topic=topic, name=m["name"], host=host)
+        self.store.set_managed_member_host(topic=topic, name=m["name"], host=to)
         try:
             self._stop(m)
+            if old and old != to:
+                unchecked = self._check_ended_on(topic, old, m, last)
         except BaseException:
-            self.store.set_managed_member_host(topic=topic, name=m["name"], host=m.get("host"))
+            self.store.set_managed_member_host(topic=topic, name=m["name"], host=old)
             raise
-        return {**self.start(m["name"], fresh=fresh, start_server=start_server), "host": host}
+        return {**self.start(m["name"], fresh=fresh, start_server=start_server), "host": host,
+                **({"old_cli_unchecked": f"{old}: {unchecked}"} if unchecked else {})}
 
     def reset(self, name: str, *, start_server: bool = True) -> dict[str, Any]:
         """Stop the member's CLI when it runs (as `stop`: a hung CLI ends on SIGTERM), then start a
