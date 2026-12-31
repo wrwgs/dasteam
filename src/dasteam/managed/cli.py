@@ -84,6 +84,10 @@ def add_parser(sub: Any) -> None:
         _team_option(px)
         if cmd in ("start", "restart"):
             px.add_argument("--fresh", action="store_true", help="a new conversation with the first prompt")
+        if cmd == "restart":
+            px.add_argument("--host", metavar="SSH_HOST",
+                            help="run it on this configured SSH host from now on, resuming its conversation; refused, "
+                                 "with nothing stopped, when its transcript is not readable there")
     prs = ms.add_parser("restore", help="after a host restart: recreate the server and every session, resume each CLI")
     _team_option(which := prs.add_mutually_exclusive_group())
     which.add_argument("--all", dest="all_teams", action="store_true", help="every managed team of the host")
@@ -108,6 +112,10 @@ def add_parser(sub: Any) -> None:
                                      "caller closes it (what another host's bridge relays)")
     pch.add_argument("name")
     pch.add_argument("--team", required=True)
+    prb = ms.add_parser("resumable", help="whether a member's recorded conversation can resume on this host, as JSON "
+                                          "(what `restart --host` asks the new host)")
+    prb.add_argument("name")
+    prb.add_argument("--team", required=True)
     pat = ms.add_parser("attach", help="attach this terminal to a member's session")
     pat.add_argument("name")
     _team_option(pat)
@@ -201,6 +209,9 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             return 0
         if cmd == "chat":
             return serve_chat(store, config, validate_topic(args.team)[0], args.name)
+        if cmd == "resumable":
+            print(json.dumps({"resume": mg.resumable(validate_topic(args.team)[0], args.name)}))
+            return 0
         if cmd == "read":
             try:
                 author = {k: getattr(args, k) for k in ("cli", "session", "transcript", "as_of")} if args.as_of else None
@@ -257,8 +268,10 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             out = res
             text = f"{res['name']}: sub-agent allowance set to {offers_str} (mailed #{res['notified_message_id']})"
         elif cmd in ("start", "restart"):
-            res = getattr(mg, cmd)(args.name, fresh=args.fresh)
-            out, text = res, f"{res['name']}: started ({'fresh' if args.fresh else 'resuming'})"
+            on = {"host": args.host} if cmd == "restart" and args.host is not None else {}
+            res = getattr(mg, cmd)(args.name, fresh=args.fresh, **on)
+            out, text = res, (f"{res['name']}: started ({'fresh' if args.fresh else 'resuming'})"
+                              + (f" on {res['host']}" if on else ""))
         elif cmd == "reset":
             res = mg.reset(args.name)
             out, text = res, f"{res['name']}: started (reset: a new conversation with the reset prompt)"

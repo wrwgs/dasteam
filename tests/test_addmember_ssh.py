@@ -22,6 +22,7 @@ from unittest import mock
 
 from dasteam.cli import run_cli
 from dasteam.config import load_config
+from dasteam.daemon.server import ALLOWED_RPC_METHODS
 from dasteam.managed.bridge import Bridge
 from dasteam.managed.team import DIR_LIST_MAX, Managed, join_refusal
 from dasteam.managed.tmux import SSH_LOGIN_SCRIPT, Pane, Tmux
@@ -192,6 +193,126 @@ class TestCommandAndRegistration(SSHMemberCase):
         self.assertEqual(rc, 0)
         self.assertEqual(cls.return_value.add.call_args.kwargs["host"], "box")
         cls.return_value.add.assert_called_once()
+
+
+class TestRestartOnAnotherHost(SSHMemberCase):
+    """`dasteam managed restart NAME --host H`: the conversation goes along, or nothing ends."""
+
+    SID = "11111111-2222-3333-4444-555555555555"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.claude = Path(self.tmp.name) / "claude"
+        patch = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.claude)})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.store.add_managed_member(topic="alpha", name="Hermes", cli="claude", role="architect", cwd=self.tmp.name,
+                                      start_token="old-start")
+        self.store.join_session(session_id=self.SID, agent="Hermes", topics=["alpha"], cli="claude", host="old-host")
+        self.mg.tmux.running.return_value = True
+        self.mg.tmux.session_name.return_value = "Hermes"
+        self.mg.tmux.panes.return_value = {"Hermes": mock.Mock(dead=True)}
+        self.answers = {"dirs": (0, listing(self.tmp.name), ""),
+                        "resumable": (0, json.dumps({"resume": self.SID}).encode(), "")}
+        self.asked: list[list[str]] = []
+        self.mg.run_bounded = self.answer  # type: ignore[method-assign]
+
+    def answer(self, argv: list[str], timeout_s: float, cap: int) -> tuple[int | None, bytes, str]:
+        self.asked.append(argv)
+        return self.answers[shlex.split(argv[-1])[2]]
+
+    def transcript(self) -> None:
+        d = self.claude / "projects" / "p"
+        d.mkdir(parents=True)
+        (d / f"{self.SID}.jsonl").write_text("{}\n")
+
+    def member(self) -> dict:
+        return self.store.managed_member(topic="alpha", name="Hermes")
+
+    def run_argv_here(self) -> list[str]:
+        with mock.patch("dasteam.managed.team.os.execvpe") as ex, mock.patch("dasteam.managed.team.os.chdir"), \
+                redirect_stdout(io.StringIO()):
+            self.mg.run("alpha", "Hermes")
+        return ex.call_args.args[1]
+
+    def test_it_moves_and_later_restarts_stay_there(self) -> None:
+        res = self.mg.restart("hermes", host="box")
+        self.assertEqual((res["started"], res["host"]), (True, "box"))
+        self.assertEqual([(a[-2], shlex.split(a[-1])) for a in self.asked],
+                         [("box", ["dasteam", "managed", "dirs", self.tmp.name, "--json"]),
+                          ("box", ["dasteam", "managed", "resumable", "Hermes", "--team", "alpha"])])
+        for _ in range(2):
+            m = self.member()
+            self.assertEqual(m["host"], "box")
+            self.assertNotEqual(m["start_token"], "old-start")
+            argv = self.mg.tmux.respawn.call_args.args[2]
+            self.assertEqual(argv, self.mg.run_argv("alpha", "Hermes", fresh=False, host="box", cwd=self.tmp.name,
+                                                    start_token=m["start_token"]))
+            self.mg.restart("Hermes")
+        self.assertEqual(len(self.asked), 2)  # a plain restart asks nothing
+
+    def test_refused_before_anything_ends(self) -> None:
+        self.mg._stop = mock.Mock()  # type: ignore[method-assign]
+        good = dict(self.answers)
+        for command, reply, why in (
+                ("resumable", (0, b'{"resume": null}', ""), "no readable transcript on box"),
+                ("resumable", (0, b'{"resume": "another"}', ""), "no readable transcript on box"),
+                ("resumable", (0, b"hello", ""), "something else"),
+                ("resumable", (64, b"", "invalid choice"), "cannot say.*invalid choice"),
+                ("resumable", (None, b"", ""), "does not answer"),
+                ("dirs", (1, b"", "dasteam managed: no such directory"), "working directory"),
+                ("dirs", (255, b"", "refused"), "does not answer")):
+            self.answers = {**good, command: reply}
+            with self.subTest(why=why), self.assertRaisesRegex(UsageError, why):
+                self.mg.restart("Hermes", host="box")
+        with self.assertRaisesRegex(UsageError, "not a configured SSH host"):
+            self.mg.restart("Hermes", host="global")
+        self.answers = good
+        with mock.patch.object(self.store, "set_managed_member_host", side_effect=UsageError("unknown method")), \
+                self.assertRaisesRegex(UsageError, "unknown method"):
+            self.mg.restart("Hermes", host="box")
+        self.mg._stop.assert_not_called()
+        self.mg.tmux.respawn.assert_not_called()
+        self.assertEqual((self.member()["host"], self.member()["start_token"]), (None, "old-start"))
+
+    def test_a_cli_that_does_not_end_keeps_its_host(self) -> None:
+        self.mg._stop = mock.Mock(side_effect=UsageError("did not exit"))  # type: ignore[method-assign]
+        with self.assertRaisesRegex(UsageError, "did not exit"):
+            self.mg.restart("Hermes", host="box")
+        self.assertIsNone(self.mg._stop.call_args.args[0]["host"])  # stopped as what it ran as
+        self.assertIsNone(self.member()["host"])
+        self.mg.tmux.respawn.assert_not_called()
+
+    def test_fresh_needs_no_transcript(self) -> None:
+        self.answers["resumable"] = (0, b'{"resume": null}', "")
+        self.mg.restart("Hermes", host="box", fresh=True)
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("--fresh", self.mg.tmux.respawn.call_args.args[2][-1])
+
+    def test_the_new_host_resumes_what_it_can_read(self) -> None:
+        self.assertIsNone(self.mg.resumable("alpha", "Hermes"))
+        self.assertNotIn("--resume", self.run_argv_here())
+        self.transcript()
+        self.assertEqual(self.mg.resumable("alpha", "Hermes"), self.SID)
+        argv = self.run_argv_here()
+        self.assertEqual(argv[argv.index("--resume") + 1], self.SID)
+
+    def test_the_commands(self) -> None:
+        self.transcript()
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = run_cli(["--home", str(self.config.home), "managed", "resumable", "Hermes", "--team", "alpha"])
+        self.assertEqual((rc, json.loads(out.getvalue())), (0, {"resume": self.SID}))
+        with mock.patch("dasteam.managed.cli.Managed") as cls, redirect_stdout(io.StringIO()) as said:
+            cls.return_value.restart.return_value = {"name": "Hermes", "started": True, "host": "box"}
+            rc = run_cli(["--home", str(self.config.home), "managed", "restart", "Hermes", "--host", "box"])
+        self.assertEqual((rc, said.getvalue()), (0, "Hermes: started (resuming) on box\n"))
+        cls.return_value.restart.assert_called_once_with("Hermes", fresh=False, host="box")
+
+    def test_the_store_method_is_served(self) -> None:
+        self.assertIn("set_managed_member_host", ALLOWED_RPC_METHODS)
+        with self.assertRaises(NotFound):
+            self.store.set_managed_member_host(topic="alpha", name="Nobody", host="box")
 
 
 class TestShellOnTheExecutionHost(SSHMemberCase):
