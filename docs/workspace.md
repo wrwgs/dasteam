@@ -21,7 +21,7 @@ You need macOS or Linux, Python 3.11 or later (with `python3-venv` on Debian and
 [`scripts/create-workspace`](../scripts/create-workspace) with the directory and your repositories:
 
 ```bash
-git clone https://github.com/wrwgs/dasteam.git ~/my-team/dasteam
+git clone https://github.com/aptos-labs/dasteam.git ~/my-team/dasteam
 ~/my-team/dasteam/scripts/create-workspace ~/my-team OWNER/app OWNER/library
 ```
 

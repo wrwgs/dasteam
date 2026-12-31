@@ -36,7 +36,7 @@ from .team_docs import TeamDocsMixin
 SCHEMA_VERSION = 61
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
-FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
+FLOOR_RELEASE = "a dasteam from before the schema floor (aptos-labs/dasteam PR #268), which migrates it to 50"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS topics (

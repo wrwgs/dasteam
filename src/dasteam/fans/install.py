@@ -29,7 +29,7 @@ START = "sudo systemctl enable --now dasteam-fand"  # what starts the service, n
 UNIT_TEXT = f"""\
 [Unit]
 Description=dasteam fan control
-Documentation=https://github.com/wrwgs/dasteam/blob/main/docs/fans.md
+Documentation=https://github.com/aptos-labs/dasteam/blob/main/docs/fans.md
 After=systemd-modules-load.service
 ConditionPathExists={fand.DEFAULT_CONFIG}
 StartLimitIntervalSec=300

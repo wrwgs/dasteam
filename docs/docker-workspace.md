@@ -21,7 +21,7 @@ computer. Run [`scripts/create-docker-workspace`](../scripts/create-docker-works
 checkout with a name and your repositories:
 
 ```bash
-git clone https://github.com/wrwgs/dasteam.git
+git clone https://github.com/aptos-labs/dasteam.git
 dasteam/scripts/create-docker-workspace my-team OWNER/app OWNER/library --memory 24g
 ```
 
