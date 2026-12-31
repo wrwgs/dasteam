@@ -29,9 +29,11 @@ from ..util import (
     normalize_role,
     now_ts,
     OPEN_TASK_STATES,
+    OWN_SLOT_ROLES,
     STAFFING_ROLES,
     UsageError,
     VALID_ROLES,
+    WAITING_STATUS_RE,
     validate_agent,
     validate_kind,
     validate_topic,
@@ -747,8 +749,9 @@ class SessionsMixin:
                 applied_sid = sid
             res: dict[str, Any] = {"agent": agent_disp, "status": clean, "state": state, "updated_at": ts}
             if free is not None and state == "active":
-                res["free"] = format_free(free)
-                res["standby"] = self._apply_free(conn, agent_key=agent_key, session_id=applied_sid, free=free, ts=ts)
+                res["standby"], own = self._apply_free(conn, agent_key=agent_key, session_id=applied_sid, free=free, ts=ts)
+                res["free"] = format_free(own or free)
+                res["own_slot"] = bool(own)
             return res
 
     def _clean_free(self, agent_key: str, free: Any) -> dict[int, int]:
@@ -776,8 +779,8 @@ class SessionsMixin:
             self._check_replaced(conn, session_id)
             sid = session_id if session_id and conn.execute(
                 "SELECT 1 FROM sessions WHERE session_id = ? AND state = 'active'", (session_id,)).fetchone() else None
-            standby = self._apply_free(conn, agent_key=agent_key, session_id=sid, free=free, ts=ts)
-        return {"agent": agent_disp, "free": format_free(free), "standby": standby}
+            standby, own = self._apply_free(conn, agent_key=agent_key, session_id=sid, free=free, ts=ts)
+        return {"agent": agent_disp, "free": format_free(own or free), "standby": standby, "own_slot": bool(own)}
 
     # A new total of free slots, and the standby rule with it: a manager's standby (`set_standby`)
     # holds while the member has no more free slots than when it was given; it ends when the member
@@ -815,19 +818,72 @@ class SessionsMixin:
         ]
         return computed_free_from_offers(self.config.levels, parsed_off, models)
 
+    @staticmethod
+    def _work_in_hand(conn: sqlite3.Connection, ts: float, agent_key: str | None = None) -> dict[str, set[str]]:
+        """What decides whether a member's own slot is free (`_own_slot`), as sets of member keys
+        (only `agent_key` when given): `parents` have a live sub-agent, `given` a task assigned and
+        not yet accepted, `working` one acked or in progress, `waits` a queued or running job or a
+        watched PR or workflow run of their own, `full` as many tasks as their WIP limit allows."""
+        def keys(sql: str, col: str, *params: Any) -> set[str]:
+            if agent_key is not None:
+                sql, params = f"{sql} AND {col} = ?", (*params, agent_key)
+            return {str(r[0]) for r in conn.execute(sql, params).fetchall()}
+
+        wip = ",".join("?" for _ in WIP_STATES)
+        return {
+            "parents": keys("SELECT DISTINCT parent_agent FROM sessions WHERE parent_agent IS NOT NULL "
+                            "AND state = 'active' AND heartbeat_at >= ?", "parent_agent", ts - LIVE_SUBAGENT_S),
+            "given": keys("SELECT DISTINCT owner FROM tasks WHERE state = 'assigned'", "owner"),
+            "working": keys(f"SELECT DISTINCT owner FROM tasks WHERE state IN ({wip})", "owner", *WIP_STATES),
+            "waits": keys("SELECT DISTINCT LOWER(who) FROM jobs WHERE state IN ('queued', 'running')", "LOWER(who)")
+            | keys("SELECT DISTINCT agent FROM pr_watches WHERE 1", "agent")
+            | keys("SELECT DISTINCT agent FROM run_watches WHERE 1", "agent"),
+            "full": keys("SELECT DISTINCT l.agent FROM wip_limits l WHERE l.wip_limit <= (SELECT COUNT(*) FROM tasks t "
+                         f"WHERE t.owner = l.agent AND t.topic = l.topic AND t.state IN ({wip}))", "l.agent", *WIP_STATES),
+        }
+
+    def _own_slot(self, session: dict[str, Any], work: dict[str, set[str]]) -> dict[int, int]:
+        """The own slot of a member that works alone, `{its level: 1}`, when it is free, else `{}`.
+        Free: its role does assigned work (OWN_SLOT_ROLES), it has no live sub-agent and no task
+        assigned, acked or in progress. A blocked task does not hold the slot; nor does one in
+        progress while the member's status says it waits and a job or watch of its own is open,
+        within its WIP limit. A member that is down, or whose level is unknown, offers none."""
+        key = session["agent"]
+        if (session.get("parent_agent") or "." in key or session.get("state") != "active" or session.get("down_cause")
+                or (session.get("role") or "member") not in OWN_SLOT_ROLES
+                or key in work["parents"] or key in work["given"] or key in work["full"]):
+            return {}
+        if key in work["working"] and not (
+                key in work["waits"] and WAITING_STATUS_RE.match(str(session.get("status") or ""))):
+            return {}
+        level = session_level(self.config.levels, session)
+        return {} if level is None else {level: 1}
+
+    def _own_slot_now(self, conn: sqlite3.Connection, agent_key: str, ts: float,
+                      session_id: str | None = None) -> dict[int, int]:
+        """`_own_slot` of one member: of session `session_id`, else of its newest active one."""
+        row = conn.execute(
+            "SELECT * FROM sessions WHERE agent = ? AND state = 'active' AND (? IS NULL OR session_id = ?) "
+            "ORDER BY joined_at DESC, rowid DESC LIMIT 1", (agent_key, session_id, session_id)).fetchone()
+        return self._own_slot(dict(row), self._work_in_hand(conn, ts, agent_key)) if row else {}
+
     def _apply_free(self, conn: sqlite3.Connection, *, agent_key: str, session_id: str | None, free: dict[int, int],
-                    ts: float) -> bool:
+                    ts: float) -> tuple[bool, dict[int, int]]:
         """Record that the member has the free slots `free` (level -> count) now, with the standby
         rule on their total (`_SET_FREE_SQL`). For a member with recorded `offers`, the standby rule
         compares against its offers-computed total rather than the manual declaration so re-arming
         `msg wait --free` does not undo standby. The declaration also fixes the member's slot limits:
         at each level its free slots plus its live sub-agents there now, which sub-agents that end
-        return their slots up to (`_follow_subagents`). Returns whether the member is still on standby."""
+        return their slots up to (`_follow_subagents`). A member that works alone and declares none
+        while its own slot is free offers that slot all the same (`_own_slot`): the roster shows it
+        and the standby rule counts it. Returns whether the member is still on standby, and that
+        slot (`{}` when it does not apply)."""
         where, params = ("session_id = ?", (session_id,)) if session_id else ("agent = ? AND state = 'active'", (agent_key,))
         live = SessionsMixin._live_subagents(conn, agent_key)
         limits = {lv: free.get(lv, 0) + live.get(lv, 0) for lv in {*free, *live}}
         computed = self._effective_offers_free(conn, agent_key, ts)
-        standby_total = sum(computed.values()) if computed is not None else None
+        own = {} if (free if computed is None else computed) else self._own_slot_now(conn, agent_key, ts, session_id)
+        standby_total = sum(own.values()) if own else sum(computed.values()) if computed is not None else None
         conn.execute(
             f"UPDATE sessions SET {SessionsMixin._SET_FREE_SQL}, free_levels = ?, free_at = ?, slot_limits = ? "
             f"WHERE parent_agent IS NULL AND {where}",
@@ -835,7 +891,7 @@ class SessionsMixin:
         )
         row = conn.execute(f"SELECT MAX(standby_at IS NOT NULL) FROM sessions WHERE parent_agent IS NULL AND {where}",
                            params).fetchone()
-        return bool(row and row[0])
+        return bool(row and row[0]), own
 
     @staticmethod
     def _live_subagents(conn: sqlite3.Connection, parent_key: str) -> dict[int, int]:
@@ -948,6 +1004,10 @@ class SessionsMixin:
         ts = now_ts()
         with self._tx(write=True) as conn:
             computed = self._effective_offers_free(conn, agent_key, ts)
+            declared = conn.execute("SELECT MAX(free_slots) FROM sessions WHERE agent = ? AND state = 'active' "
+                                    "AND parent_agent IS NULL", (agent_key,)).fetchone()[0]
+            if not (declared if computed is None else computed):
+                computed = self._own_slot_now(conn, agent_key, ts) or computed
             if computed is not None:
                 n = conn.execute(
                     "UPDATE sessions SET standby_free = ?, standby_at = ?, standby_by = ? "
@@ -1663,6 +1723,7 @@ class SessionsMixin:
                     "AND heartbeat_at >= ?", (ts - LIVE_SUBAGENT_S,)
                 ).fetchall():
                     sub_models_by_parent.setdefault(str(r["parent_agent"]).lower(), []).append(r["model"])
+            in_hand = self._work_in_hand(conn, ts, name_key)
 
         local_host = host_name()
         live_listeners_by_agent: dict[str, list[dict[str, Any]]] = {}
@@ -1718,6 +1779,8 @@ class SessionsMixin:
                 free_computed = False
                 offers_val = offers_who = None
                 offers_at_val = None
+            own_slot = self._own_slot(sd, in_hand) if not free_levels_val and eff_state in LIVE_STATES else {}
+            free_levels_val = free_levels_val or own_slot
 
             by_agent[ag] = {
                 "agent": sd["agent_disp"],
@@ -1744,13 +1807,14 @@ class SessionsMixin:
                 "free_levels": free_levels_val,
                 "free_at": sd.get("free_at"),
                 "free_computed": free_computed,
+                "own_slot": bool(own_slot),
                 "offers": offers_val,
                 "offers_updated_at": offers_at_val,
                 "offers_by": offers_who,
                 "standby": (
                     sd.get("standby_at") is not None
                     and not (
-                        free_computed
+                        (free_computed or own_slot)
                         and sd.get("standby_free") is not None
                         and sum(free_levels_val.values()) > int(sd["standby_free"])
                     )

@@ -35,6 +35,7 @@ from ..store.db import LocalStore
 from ..subagents import add_task_hint
 from ..util import (
     CAPACITY_EXEMPT_ROLES,
+    WAITING_STATUS_RE,
     StoreBusy,
     StoreUnavailable,
     UnknownMethod,
@@ -57,10 +58,6 @@ DOWN_RESET_GRACE_S = 600.0
 # checks individually and the distribution every 100 checks instead (about one summary per 50 minutes).
 SLOW_CHECK_S = 1.0
 CHECK_SUMMARY_EVERY = 100
-
-# A status saying its member waits (see the team skill): not idle while it waits on something the
-# monitor can see (`_waits_on`).
-WAITING_STATUS_RE = re.compile(r"\s*(?:waiting|blocked on|standing by)\b", re.IGNORECASE)
 
 # Task states that alert (`task_stuck`) when a task stays in them without change for task_stuck_s,
 # with what its owner should do.

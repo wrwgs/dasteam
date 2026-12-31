@@ -76,6 +76,12 @@ STAFFING_ROLES = ("manager", "architect")
 # Roles that declare no spare capacity: architects run no sub-agents. A manager declares its free
 # slots like a member (its capacity alert goes to itself).
 CAPACITY_EXEMPT_ROLES = ("architect",)
+# Roles that do assigned work themselves: without sub-agents and work in hand, the member's own
+# slot is free (`SessionsMixin._own_slot`). A coordinator only delegates.
+OWN_SLOT_ROLES = ("member", "developer", "reviewer", "operator")
+
+# A status saying its member waits (see the team skill).
+WAITING_STATUS_RE = re.compile(r"\s*(?:waiting|blocked on|standing by)\b", re.IGNORECASE)
 
 
 def declares_capacity(session: dict[str, Any]) -> bool:

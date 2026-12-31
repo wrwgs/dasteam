@@ -137,6 +137,8 @@ A sub-agent is a member named `<parent>.<name>`, joined with `--as <parent>.<nam
 
 **Free slots.** A root member or manager declares how much more work it can take, by level: `msg wait|check|status --free L7=1,L6=2` (`0` when none). Architects and sub-agents do not declare. `msg wait` refuses to start without `--free` for those who must. While a live member has free slots and is not on standby, the monitor raises `member_capacity` to the managers (a manager's own, to that manager). A manager answers by assigning a task (which resets the member's free slots) or with `msg standby <member>` (no work for now; holds until the member declares more). A task may name its least level; a slot fits it when its level is at least the task's.
 
+**A member's own slot.** A developer, reviewer, operator or plain member that has no live sub-agent and no other free slot offers its own, `L<its level>=1`, while it has no task assigned, acked or in progress. The store derives it, so it appears when a task ends and overrides a declared `0` (`msg` then says so). A blocked task does not hold the slot, nor does one in progress while the member's status says it waits (`waiting on ...`) and a queue job or a watched PR or run of its own is open. It still shows `0` with a live sub-agent, at its WIP limit, while its CLI is down, or when its level is unknown (its model not in the table and no `--level`). Managers, architects and coordinators have no own slot.
+
 Free slots follow sub-agents between declarations: a new sub-agent takes a slot at its level, one that ends gives it back, capped by the last declaration and the WIP limit. `msg who` and the dashboard show `[free L7=1,L6=2]`, `[free 0]` or `[standby]`.
 
 ## Members down and takeover
