@@ -456,8 +456,12 @@ def _set_status(store: Any, config: DasteamConfig, agent: str | None, topics: li
     """Set the caller's status (`msg status`, `msg wait --status`), with its spare capacity when given."""
     if _is_done(text):
         _kept_trees(store, config, agent or "", [])
-    return store.update_status(agent=agent or "", status=text, session_id=sid,
-                               topic=topics[0] if topics else None, free=free)
+    res = store.update_status(agent=agent or "", status=text, session_id=sid,
+                              topic=topics[0] if topics else None, free=free)
+    if res.get("own_slot"):
+        print(f"msg: you have no sub-agents and no task in progress, so your own slot is free: --free {res['free']}",
+              file=sys.stderr)
+    return res
 
 
 def _own_cli_process(sid: str | None) -> int | None:
