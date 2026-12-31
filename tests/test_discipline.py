@@ -544,7 +544,8 @@ class TestDiscipline(unittest.TestCase):
         self.assertIn("a sub-agent's free slots are its parent's to declare (hector)", err)
         self.store.leave_session(session_id="hs-sid")
 
-        # An idle member told to stand by is not flagged idle; new work ends the standby.
+        # An idle member told to stand by is not flagged idle; assigning work keeps standby
+        # until that task closes (Venus #164903).
         self.sql("UPDATE sessions SET last_turn_at = last_turn_at - 3600, status_at = status_at - 3600")
         self.monitor().check_once()
         self.assertEqual({a["agent"] for a in self.store.list_alerts() if a["kind"] == "member_idle"}, {"hector"})
@@ -552,7 +553,9 @@ class TestDiscipline(unittest.TestCase):
         self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_idle"], [])
         self.monitor().check_once()
         self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_idle"], [])
-        self.store.add_task(topic="team-t", title="next", owner="Hector", assigner="Priam")
+        t = self.store.add_task(topic="team-t", title="next", owner="Hector", assigner="Priam")
+        self.assertTrue(next(r for r in self.store.who(topic="team-t") if r["agent"] == "Hector")["standby"])
+        self.store.update_task(task_id=t["id"], state="done", actor="Hector")
         self.assertFalse(next(r for r in self.store.who(topic="team-t") if r["agent"] == "Hector")["standby"])
 
     def test_wait_delivery_does_not_clear_idle_and_flags_unresponsive_loop(self) -> None:
