@@ -10,6 +10,14 @@ machine (read-only), show the options that fit it, ask which one, install, verif
 
 The rest of this file is for developing DasTeam itself.
 
+## Operating a live installation
+For agents that run an installation teams are using.
+- **Deploy checkout:** do not edit, commit, switch or fetch in the checkout the installation runs from. Do your own work in a worktree. Never test against the live database.
+- **Secrets:** print variable names only. Never print or store tokens, account emails or ids.
+- **Sessions:** no managed-session tests on a host with a live team, no test input into a live session, and a member is never restarted from its own session.
+- **Deploys:** before a deploy that refreshes the dashboard or drops CLIs to a terminal, ask the owner (`msg ask-owner`) and wait for the answer: unsent edits are lost. Relaxed while the owner says they are away.
+- **Claims:** a claim of a result comes with what was not verified.
+
 ## Live-Linked Caution
 This is about a checkout that running teams use; a fresh clone is not one until it is installed from.
 Active containers symlink `~/.local/bin/{dasteam,msg,queue}`, CLI skills, and Stop hooks **directly to this checkout**. Edits to `src/dasteam/`, `bin/`, or `skills/` take effect immediately across running sessions. Never test against the live `$DASTEAM_HOME` database — always use a temporary directory (`--home` or `tempfile.TemporaryDirectory()`).
