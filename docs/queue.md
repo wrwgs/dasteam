@@ -316,7 +316,7 @@ A failed command whose log has Lake's `permission denied (error code: 13)` follo
 dasteam: perm_denied <path> mode=0444 nlink=2 ino=123 uid=1000 mtime=1766700000 size=18 symlink=no; directory <dir> mode=0755 ...
 ```
 
-(`absent` for a path that no longer exists; `unreadable (<reason>)` where `lstat` itself failed), and its receipt and the `end` event carry the same as `perm_denied`, a list of at most 8 objects: `path`, `mode` (octal permission bits), `nlink`, `ino`, `uid`, `mtime` (seconds), `size`, `symlink`, or `absent` or `error`, and `parent`, the same for the directory. Only a failed shard whose log has the error gets the field (about nine events in 25 hours); it is absent otherwise.
+(`absent` for a path that no longer exists; `unreadable (<reason>)` where `lstat` itself failed), and its receipt and the `end` event carry the same as `perm_denied`, a list of at most 8 objects: `path`, `mode` (octal permission bits), `nlink`, `ino`, `uid`, `mtime` (seconds), `size`, `symlink`, or `absent` or `error`, and `parent`, the same for the directory. Only a failed shard whose log has the error gets the field (about nine events in 25 hours); it is absent otherwise. A shard that failed this way beside another of its job is run again ([scheduling.md](scheduling.md#placement), "A build that collided with another").
 
 ## Queue settings
 

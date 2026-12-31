@@ -1292,6 +1292,31 @@ def execution_writes(job: dict[str, Any], spec: dict[str, Any]) -> list[str]:
     return list(derive(manifest, ("execution_writes", declared), make))
 
 
+def collided_paths(manifest: dict[str, Any], perm_denied: Any) -> list[str]:
+    """The `.lake` directories, named as `execution_writes`, of the files in the job's checkouts that a
+    failed attempt's `perm_denied` records name (`runner.record_perm_denied`)."""
+    src = manifest.get("source")
+    src = src if isinstance(src, dict) else {}
+    labels = {str(src.get("project")): "self",
+              **{str(r.get("project")): f"repos/{name}" for name, r in (src.get("repositories") or {}).items()}}
+    got = set()
+    for rec in perm_denied if isinstance(perm_denied, list) else []:
+        parts = str(rec.get("path") or "").split("/") if isinstance(rec, dict) else []
+        if ".checkouts" not in parts:
+            continue
+        project, _, *there = [*parts[parts.index(".checkouts") + 1:], "", ""]
+        if project in labels and ".lake" in there:
+            got.add("/".join([labels[project], *there[:there.index(".lake") + 1]]))
+    return sorted(got)
+
+
+def collided_writes(job: dict[str, Any], spec: dict[str, Any]) -> list[str]:
+    """What the shard of `spec` writes beside its declared outputs, as a collision with another shard
+    of its job showed (`Dispatcher._collided`), named as `execution_writes`."""
+    noted = job.get("collided_writes")
+    return noted.get(spec.get("instance_of") or spec["id"], []) if noted else []
+
+
 def fetched_builds(job: dict[str, Any]) -> dict[str, frozenset[str]]:
     """By host, the job's builds whose outputs came there by fetch, not by a build there."""
     got: dict[str, set[str]] = {}
@@ -1351,7 +1376,8 @@ def upstream_outputs(
 
 def run_files(job: dict[str, Any], spec: dict[str, Any], host: str) -> dict[str, Any]:
     """What the run of `spec` on `host` writes and reads there, as the fields of its `RunningShardView`."""
-    writes, there = execution_writes(job, spec), fetched_before(job, spec).get(host, [])
+    writes = [*execution_writes(job, spec), *collided_writes(job, spec)]
+    there = fetched_before(job, spec).get(host, [])
     up = upstream_outputs(job, spec)
     is_fetch = spec.get("archive") == "fetch"
     if spec.get("kind") == "build":
@@ -3666,7 +3692,7 @@ class _Plan:
                         pin=self._pin(job),
                         tree_unusable=frozenset(job.get("tree_unusable") or ()),
                         checkout_key=self._keys(job).scope(spec),
-                        writes=execution_writes(job, spec),
+                        writes=[*execution_writes(job, spec), *collided_writes(job, spec)],
                         fetched=fetched_before(job, spec, fetched) if fetched else None,
                         # A build whose checkout other jobs share (`same-key-build` below).
                         build_key=(self._keys(job).builds.get(sh["shard_id"])
@@ -4493,7 +4519,7 @@ class _Placement:
                 requires=frozenset(spec.get("requires") or ()),
                 pin=self.plan._pin(job), tree_unusable=frozenset(job.get("tree_unusable") or ()),
                 checkout_key=self.plan._keys(job).scope(spec),
-                writes=execution_writes(job, spec))
+                writes=[*execution_writes(job, spec), *collided_writes(job, spec)])
             got.estimator = self.plan._estimator(got)
         return got
 

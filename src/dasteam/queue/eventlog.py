@@ -54,6 +54,9 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 - `checkout_broken`: a shard's writes did not come back and its worker found the checkout
   broken (`checkout`, its id; `reason`) and removed it; `requeued` says whether the shard runs
   again in another checkout (else it failed, `attempt`, `worker`, `job`, `shard`).
+- `write_collision`: a failed shard was refused a file that another shard of its job wrote at the same
+  time (`paths`: the `.lake` directories; `beside`: the shards that ran there; `perm_denied` as in
+  `end`); `requeued` says whether it runs again (then it has no `end` event), not beside them.
 - `preempt`: a running shard evicted by aggregate memory pressure (`host_floor`, `cgroup_floor`,
   `cgroup_psi`, or `cgroup_oom`) and re-queued cleanly (`requeued: true`, idempotent shards).
 - `wait`: a waiting shard's reason changed (`old` -> `new`, `old` null when it starts waiting);
