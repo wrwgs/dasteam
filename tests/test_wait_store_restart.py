@@ -302,6 +302,100 @@ class TestWaitStoreRestart(unittest.TestCase):
             if proc.stderr is not None:
                 proc.stderr.close()
 
+    def _rotate(self, daemon: _DaemonProcess, *, refused_s: float = 1.0) -> None:
+        """Restart `daemon` with a new token; the clients' config gets it only after they were refused."""
+        daemon.stop()
+        daemon.token = "new-token"
+        daemon.start()
+        time.sleep(refused_s)
+        (self.home / "config.toml").write_text('daemon_token = "new-token"\n', encoding="utf-8")
+
+    def _client(self, cli: str, daemon: _DaemonProcess, *args: str, env_token: str | None = None) -> subprocess.Popen[str]:
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "bin" / cli), "--home", str(self.home), "--url", daemon.url, *args],
+            env=_clean_env(self.home, token=env_token), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, text=True,
+        )
+
+        def end() -> None:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate()
+
+        self.addCleanup(end)
+        return proc
+
+    def test_listeners_survive_a_token_change(self) -> None:
+        """`msg wait` (token from the config, or from its environment), `queue wait` and `dasteam watch`
+        started with the old token go on with the new one."""
+        self.store.join_session(session_id="s-2", agent="Enver", topics=["t"], status="coding")
+        self.store.declare_free(agent="Enver", free=0, session_id="s-2")
+        self.store.join_session(session_id="s-3", agent="Watcher", topics=["t"], status="coding")
+        job = self.store.submit_job(queue_name="default", who="Worker", team="t", prio="medium", manifest={
+            "workspace": str(self.home), "shards": [{"id": "a", "kind": "task", "cmd": ["true"], "after": []}]})
+        (self.home / "config.toml").write_text('daemon_token = "old-token"\n', encoding="utf-8")
+        daemon = self._start_daemon(token="old-token")
+        wait = ("--topic", "t", "wait", "--status", "waiting", "--free", "0", "--debounce", "0")
+        procs = {
+            "msg wait": self._client("msg", daemon, "--as", "Worker", "--session", "s-1", *wait),
+            "msg wait (env)": self._client("msg", daemon, "--as", "Enver", "--session", "s-2", *wait,
+                                           env_token="old-token"),
+            "dasteam watch": self._client("dasteam", daemon, "watch", "--cli", "codex", "--as", "Watcher", "--topic",
+                                          "t", "--session", "s-3", "--thread", "x", "--dry-run", "--debounce", "0"),
+            "queue wait": self._client("queue", daemon, "wait", job["id"], "--slice", "60"),
+        }
+        for sid in ("s-1", "s-2", "s-3"):
+            _until(lambda: self.store.active_listeners(session_id=sid), f"the listener of {sid}")
+        time.sleep(1.5)  # `queue wait` leaves no trace in the store: let it read the job
+        self._rotate(daemon)
+        self.store.send_message(topic="t", sender="Lead", to=["Worker", "Enver", "Watcher"], kind="note", body="rotated")
+        with self.store._tx(write=True) as conn:  # no dispatcher runs here to end the job
+            conn.execute("UPDATE jobs SET state = 'done' WHERE id = ?", (job["id"],))
+        for name in ("msg wait", "msg wait (env)", "queue wait"):
+            with self.subTest(name):
+                out, err = procs[name].communicate(timeout=DEADLINE_S)
+                self.assertEqual(procs[name].returncode, 0, err)
+                self.assertIn(job["id"] if name == "queue wait" else "rotated", out)
+                self.assertIn("reconnected to store", err)
+                self.assertNotIn("Traceback", err)
+                self.assertNotIn("-token", out + err)
+        watch = procs["dasteam watch"]
+        assert watch.stdout is not None
+        line = watch.stdout.readline()
+        self.assertIn("1 new mailbox message(s) for Watcher", line, "" if line else watch.communicate(timeout=5.0)[1])
+        watch.kill()  # a signal would wait for the end of its event stream
+        _, err = watch.communicate(timeout=5.0)
+        self.assertIn("reconnected to store", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_a_refused_token_is_one_line(self) -> None:
+        """A client that never reached the store with its token fails at once, with one line."""
+        (self.home / "config.toml").write_text('daemon_token = "wrong-token"\n', encoding="utf-8")
+        daemon = self._start_daemon(token="right-token")
+        for proc in (self._client("msg", daemon, "--as", "Worker", "--session", "s-1", "--topic", "t", "wait",
+                                  "--status", "w", "--free", "0"),
+                     self._client("queue", daemon, "wait", "j1"),
+                     self._client("dasteam", daemon, "watch", "--cli", "codex", "--as", "Worker", "--topic", "t",
+                                  "--session", "s-1", "--thread", "x", "--dry-run")):
+            _, err = proc.communicate(timeout=DEADLINE_S)
+            self.assertEqual(proc.returncode, 69, err)
+            self.assertEqual(len(err.splitlines()), 1, err)
+            self.assertIn("unauthorized", err)
+
+    def test_a_refusal_is_retried_for_a_bounded_time(self) -> None:
+        from dasteam.msg import service
+        from dasteam.util import StoreUnavailable, Unauthorized
+
+        with redirect_stderr(io.StringIO()):
+            b = service.WaitBackoff()
+            with self.assertRaises(Unauthorized):
+                b.on_error(Unauthorized("unauthorized"))
+            b = service.WaitBackoff()
+            b.on_error(StoreUnavailable("down"))
+            b.on_error(Unauthorized("unauthorized"))
+            with mock.patch.object(service, "REFUSED_RETRY_S", 0.0), self.assertRaises(Unauthorized):
+                b.on_error(Unauthorized("unauthorized"))
+
     def test_real_daemon_restart_delivers_mail_sent_during_outage(self) -> None:
         """Mail written to the DB while the store daemon was down is delivered immediately on reconnect."""
         daemon = self._start_daemon()

@@ -96,6 +96,16 @@ checks to change with the holder. `dasteam status` names the host that holds the
 | `trainer` | training pauses | the dispatcher keeps the last weights |
 | `daemon` | every remote client's calls | clients retry; a worker silent for 30 s is stale |
 
+**Listeners and the store token.** `msg wait`, `queue wait` and `dasteam watch` wait out a restart
+of the store server, and a change of its token: refused after they had reached the store (or found
+it down), they read `daemon_token` from the config files again (then `DASTEAM_TOKEN`) and retry for
+up to 10 minutes, then end with one line. So write the new `daemon_token` to each machine's
+`config.toml` within that time, also where the old one came from `DASTEAM_TOKEN`, which a running
+process cannot see change. A token given with `--token` is not read again. A listener refused at
+its first call ends at once with one line. Everything else reads the token at its start: change
+the token where the store server gets it, restart `daemon`, then the daemons and workers of every
+machine, and start sessions that carry the old `DASTEAM_TOKEN` again.
+
 ## Logs
 
 Each daemon `dasteam up` starts writes to `$DASTEAM_HOME/logs`: `serve-<host>.log`,

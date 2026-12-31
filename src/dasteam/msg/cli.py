@@ -70,7 +70,7 @@ from ..util import (
 from ..util import emit_json as _emit_json, split_csv as _split_csv
 from ..daemon.github import parse_pr_ref, parse_run_ref, require_poller
 from .service import (
-    TRANSIENT_STORE_ERRORS,
+    LISTENER_RETRY_ERRORS,
     WaitBackoff,
     export_topic_markdown,
     format_artifact_line,
@@ -1559,7 +1559,7 @@ def cmd_wait(*, args, cmd, config, store, tz) -> int | None:
     startup_slice_s = wait_slice_s(hint_agent, args.slice) if not args.timeout else 0.0
     startup_limit_s = args.timeout or startup_slice_s
     stop_event = threading.Event()
-    backoff = WaitBackoff()
+    backoff = WaitBackoff(store)
     with handle_stop_signals(stop_event.set):
         while True:
             if stop_event.is_set():
@@ -1578,7 +1578,7 @@ def cmd_wait(*, args, cmd, config, store, tz) -> int | None:
                     store.declare_free(agent=agent or "", free=args.free, session_id=sid)
                 backoff.on_success()
                 break
-            except TRANSIENT_STORE_ERRORS as e:
+            except LISTENER_RETRY_ERRORS as e:
                 delay = backoff.on_error(e)
                 if startup_limit_s > 0:
                     rem = startup_limit_s - (time.monotonic() - start_mono)

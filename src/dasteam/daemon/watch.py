@@ -15,7 +15,7 @@ from typing import Any
 
 from ..adapters.codex import wake_codex_thread
 from ..config import DasteamConfig
-from ..msg.service import _guard_local, format_message_headline
+from ..msg.service import LISTENER_RETRY_ERRORS, WaitBackoff, _guard_local, format_message_headline
 from ..store.client import RemoteStore
 from ..store.db import LocalStore
 from ..util import StoreBusy, UsageError, host_name, mailbox_command
@@ -59,16 +59,8 @@ def run_codex_watcher(
     except ValueError:
         pass
 
-    store.register_listener(
-        listener_id=listener_id,
-        agent=agent,
-        topics=topics,
-        mode=mode,
-        session_id=session_id,
-        host=host_name(),
-        pid=os.getpid(),
-    )
-
+    registered = False
+    backoff = WaitBackoff(store, name="dasteam watch")  # waits out a store restart or token change
     last_hb = time.monotonic()
     last_woken_id = 0
     guard = LocalServerGuard(store, config.local, session_id=session_id)
@@ -77,10 +69,16 @@ def run_codex_watcher(
         while not stop:
             try:
                 now_m = time.monotonic()
+                if not registered:
+                    store.register_listener(
+                        listener_id=listener_id, agent=agent, topics=topics, mode=mode,
+                        session_id=session_id, host=host_name(), pid=os.getpid(),
+                    )
+                    registered = True
                 if now_m - last_hb >= heartbeat_interval_s:
                     # A session that left (retired, done, or removed) has nobody to wake: a
                     # watcher left running would only raise codex_wake_failed alerts.
-                    sess = store.get_session(session_id)
+                    sess = store.get_session(session_id=session_id)
                     if not sess or sess.get("state") != "active":
                         print(f"dasteam watch: session of {agent} has ended; stopping", file=sys.stderr, flush=True)
                         return 0
@@ -100,6 +98,7 @@ def run_codex_watcher(
                     session_id=session_id,
                     wake_all=wake_all,
                 )
+                backoff.on_success()
                 msgs = probe.get("messages") or []
                 newest_id = max((int(m["id"]) for m in msgs), default=0)
                 if newest_id > last_woken_id and msgs:
@@ -121,7 +120,7 @@ def run_codex_watcher(
                     more = f" (+{len(msgs) - 5} more)" if len(msgs) > 5 else ""
                     prompt = (
                         f"Agent notification: {len(msgs)} new mailbox message(s) for {agent}{more}. "
-                        f"Run `{mailbox_command('check', store.get_session(session_id))}` to report and read, "
+                        f"Run `{mailbox_command('check', store.get_session(session_id=session_id))}` to report and read, "
                         f"then handle.\n" + "\n".join(headlines)
                     )
                     if dry_run:
@@ -153,9 +152,10 @@ def run_codex_watcher(
                         break
                 else:
                     time.sleep(0.75)
-            except StoreBusy:
-                # Transient: the store stayed locked past its busy timeout.
-                time.sleep(0.75)
+            except LISTENER_RETRY_ERRORS as e:
+                if once and not isinstance(e, StoreBusy):
+                    raise
+                time.sleep(backoff.on_error(e))
         return 0
     finally:
         try:
