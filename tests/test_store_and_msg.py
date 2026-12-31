@@ -54,6 +54,27 @@ class TestStoreAndMsg(unittest.TestCase):
         self.store = LocalStore(self.cfg)  # at the floor: opened as it is
         self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
 
+    def test_a_new_store_opened_by_several_at_once_is_current_for_each(self) -> None:
+        """The roles of `serve` open a new home's store together: none may find it half created."""
+        failed: list[Exception] = []
+
+        def open_it(cfg, gate: threading.Barrier) -> None:
+            gate.wait(timeout=30)
+            try:
+                LocalStore(cfg).close()
+            except Exception as e:
+                failed.append(e)
+
+        for i in range(10):
+            cfg = load_config(home=Path(self.tmp.name) / f"new-{i}", allow_unsafe_fs=True)
+            gate = threading.Barrier(4)
+            threads = [threading.Thread(target=open_it, args=(cfg, gate)) for _ in range(4)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(failed, [])
+
     def test_migrate_50_to_51_adds_approval_msg_id_and_lapses_ended_pending_rows(self) -> None:
         self.store.close()
         conn = sqlite3.connect(self.cfg.db_path)
