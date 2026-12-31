@@ -192,15 +192,19 @@ BENIGN_RE = re.compile(
 # Online Resource History Learner
 # ------------------------------------------------------------------
 
+# The source of a private profile made of a workload's few own runs (`History.private_admission_profile`).
+WORKLOAD_LEVEL = "workload"
+
+
 def declared_mem_gib(typical: float, upper: float, source: str, declared: Any) -> tuple[float, float, str]:
     """A shard's (typical, upper, source) memory after its declared `mem_gib`, if any: a measured
-    estimate (`source` `exact`, `family` or `model`) is capped by the declaration; any other
+    estimate (`source` `exact`, `workload`, `family` or `model`) is capped by the declaration; any other
     (`global-dist`, `cold-default`) is replaced by it. The floors of the estimate come before, so a
     declaration may go below them."""
     if declared is None:
         return typical, upper, source
     decl = float(declared)
-    measured = source.startswith(("exact", "family", "model"))
+    measured = source.startswith(("exact", WORKLOAD_LEVEL, "family", "model"))
     if measured and upper <= decl:
         return typical, upper, source
     return (min(typical, decl) if measured else decl), decl, "declared"
@@ -827,6 +831,12 @@ class History:
             return None
         return tuple(float(self._private_peak(r)) for r in peaks), mapped  # type: ignore[arg-type]
 
+    def _own_private_level(self, spec: dict[str, Any]) -> tuple[tuple[float, ...], float] | None:
+        """`_level_private` of the workload of `spec` while it has too few runs to be the memory key
+        (`_memory_levels`); None for a shard whose memory key is not decided by that."""
+        workload, least = self._memory_levels(spec.get("profile"), spec)[0]
+        return self._of_runs(False, workload, "level_private", self._level_private) if least > 1 else None
+
     def _global_private_level(self) -> tuple[float, int, float] | None:
         """The global private level `(typical, n, mapped)`: of the last `W_ALL` non-censored
         private peaks of all commands (rows the private spread scores, `_private_scored`), `n`
@@ -874,7 +884,7 @@ class History:
     def private_admission_profile(self, spec: dict[str, Any]) -> tuple[float, float, str, float] | None:
         """`(typical, upper, source, mapped)` for `spec`, whether or not admission uses it.
 
-        The levels are ordered, exact > family > global, and the first that qualifies is the
+        The levels are ordered, exact > workload > family > global, and the first that qualifies is the
         command's, whether or not it has a completed run of its own. The private typical and
         the mapped expectation come from the same level: the command's own runs when those include an adjusted mapped figure, else its family's when the family
         has one and at least three private peaks, else the global level's
@@ -886,9 +896,19 @@ class History:
         family rule would have planned from earlier peaks, not against the stored combined
         `typ_gib`. No private spread fit, and the profile is None. The bound is at least the
         command's censored private floor (`censored_private_floor_gib`), whichever level
-        qualifies."""
+        qualifies.
+
+        The workload level is for a command without such runs whose workload has some, though fewer
+        than the `FEW_MIN` that make it the memory key: the upper bound is then the largest of their
+        private peaks (at most the shard's cap), with no spread and no bound of the family."""
         key = self.memory_key(spec)
         exact = self._of_runs(False, key, "level_private", self._level_private)
+        if exact is None and (own := self._own_private_level(spec)) is not None:
+            peaks, mapped = own
+            typical = max(0.25, round(float(statistics.median(peaks)), 3))
+            cap = self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
+            upper = max(typical, min(round(max(peaks), 3), cap), self.censored_private_floor_gib(spec))
+            return typical, upper, f"{WORKLOAD_LEVEL}({len(peaks)})", mapped
         family = None if exact is not None else self._of_runs(True, spec["key_family"], "level_private", self._level_private)
         if exact is not None or (family is not None and len(family[0]) >= 3):
             peaks, mapped = exact if exact is not None else family  # type: ignore[misc]
@@ -2190,7 +2210,7 @@ def _memory_fields(
     split = p_src == "private"
     return {"typical_gib": p_typical, "bound_gib": p_bound, "mean_gib": p_mean, "src": p_src,
             "mapped_gib": mapped, "checkout": charge, "combined_typical_gib": typical if split else None,
-            "combined_bound_gib": bound if split else None, "combined_mean_gib": mean if split else None}
+            "combined_bound_gib": max(bound, p_bound) if split else None, "combined_mean_gib": mean if split else None}
 
 
 def _history_memory(history: History, spec: dict[str, Any], src: str) -> dict[str, Any]:
@@ -2265,7 +2285,8 @@ def private_plan_memory(
     level qualifies, and there is a charge key. The key is the git checkout of `cwd`,
     or the job workspace when `cwd` is outside one (`checkout.charge_key`). `bound` is
     the private spread after the shard's declaration, then the minimum of that and
-    `combined_bound_gib` (the combined reservation of this same start). The caller
+    `combined_bound_gib` (the combined reservation of this same start), which does not
+    cut a workload's own runs: it comes from the command's family then. The caller
     reserves that bound and charges `mapped` once on `charge_key`. None keeps the
     combined reservation and adds no tree charge: the flag is off, the level does
     not qualify, or there is neither a checkout nor a workspace."""
@@ -2278,8 +2299,10 @@ def private_plan_memory(
         return None
     typical, bound, _ = declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
     bound = max(bound, history.censored_private_floor_gib(spec))
-    bound = min(bound, float(combined_bound_gib))
-    mean = history.mem_mean_gib(history.memory_key(spec), spec["key_family"])
+    own = source.startswith(WORKLOAD_LEVEL)
+    if not own:
+        bound = min(bound, float(combined_bound_gib))
+    mean = history.mem_mean_gib(spec["key_workload"] if own else history.memory_key(spec), spec["key_family"])
     return typical, bound, mean, mapped, charge
 
 

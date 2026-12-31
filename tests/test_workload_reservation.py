@@ -11,7 +11,7 @@ from typing import Any
 
 from dasteam.config import QueueConfig
 from dasteam.queue.mem_spread import FEW_MIN, KILL_OWN
-from dasteam.queue.scheduler import MEMORY_KILL_EXIT, History
+from dasteam.queue.scheduler import MEMORY_KILL_EXIT, History, default_plan_estimate
 
 FAMILY = "profile:lean"
 WRAPPER = f"{FAMILY}|exit $rc"
@@ -98,6 +98,32 @@ class WorkloadReservationTest(unittest.TestCase):
         hist = History([*others, *own], history().cfg)
         typical = hist._private_typicals().typical
         self.assertEqual([typical(r) for r in hist.rows[-2:]], [4.0, 1.0])
+
+    def test_a_new_command_reserves_the_largest_of_the_few_own_runs_of_its_workload(self) -> None:
+        """Not what its family's light runs say, whose combined reservation does not cut it either."""
+        lights = [run(1000 + i, f"o{i}", LIGHT) for i in range(60)]
+        shard = {**spec("w"), "key_exact": f"{FAMILY}|new", "cwd": "/tmp", "workspace": "/tmp"}
+        family = History(lights, history().cfg)
+        self.assertLess(default_plan_estimate(family, shard).bound_gib, 1.0)
+        for sizes, mean in (([5.0], None), ([4.0, 5.0, 3.0, 4.5], 4.25)):
+            own = [run(i, "w", gib, command=f"{FAMILY}|old") for i, gib in enumerate(sizes)]
+            hist = History([*own, *lights], history().cfg)
+            self.assertLess(hist.shard_mem_profile_gib(shard)[1], 5.0)
+            est = default_plan_estimate(hist, shard)
+            self.assertEqual((est.src, est.bound_gib, est.combined_bound_gib), ("private", 5.0, 5.0))
+            self.assertEqual(est.mean_gib, mean)
+            self.assertEqual(default_plan_estimate(hist, {**shard, "mem_gib": 2.0}).bound_gib, 2.0)
+
+    def test_a_smaller_own_run_also_replaces_the_level_of_the_family(self) -> None:
+        shard = {**spec("w"), "key_exact": f"{FAMILY}|new"}
+        profile = history(run(0, "w", 1.0)).private_admission_profile(shard)
+        self.assertEqual(profile, (1.0, 1.0, "workload(1)", 0.1))
+
+    def test_a_kill_of_the_new_command_keeps_the_own_runs_and_its_floor(self) -> None:
+        shard = {**spec("w"), "key_exact": f"{FAMILY}|new"}
+        for reached, bound in ((2.0, 5.0), (25.0, 25.0)):
+            hist = history(run(0, "w", 5.0), run(1, "w", reached, command=f"{FAMILY}|new", kill=KILL_OWN))
+            self.assertEqual(hist.private_admission_profile(shard)[1:3], (bound, "workload(1)"))
 
 
 if __name__ == "__main__":

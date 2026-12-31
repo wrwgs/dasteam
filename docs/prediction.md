@@ -164,7 +164,9 @@ global fallbacks, censoring, reservation target and declaration handling as any 
 
 - of a profile in `workload_identity_profiles` (empty: every tagged profile) from the first run;
 - of any other profile once its workload has 5 measured runs in the window (not ended by a memory path,
-  and with a private peak under private admission). Until then its command's runs plan it, as if untagged.
+  and with a private peak under private admission). Until then its command's runs plan it, as if untagged;
+  under private admission, where the command has no such run, the workload's 1 to 4 own runs come before
+  the family: the shard reserves the largest of their private peaks.
   A command key can stand for many workloads (a shell wrapper that ends in `exit $rc` is one command
   whatever it ran), and its bound is then that of the largest of them: 17 runs of up to 19 GiB among
   2,097 reserved 19 GiB for each of 2,007 workloads with a median peak of 0.2 GiB.
@@ -217,8 +219,9 @@ With `private_memory_admission = true` (default false), a qualifying shard reser
 its private peaks, and the queue charges mapped files once per checkout:
 
 - **Level.** The private typical and the mapped expectation come from one level, the first that
-  qualifies (exact, family, global), whether or not the command has a completed run: its own runs
-  when they include an `rss_adjusted` mapped figure; else its family, when the family has one and
+  qualifies (exact, workload, family, global), whether or not the command has a completed run: its own
+  runs when they include an `rss_adjusted` mapped figure; else the 1 to 4 runs of its workload, when
+  they do ([Tagged workload identity](#tagged-workload-identity)); else its family, when the family has one and
   at least three non-censored private peaks; else the global level, the median of the last 2,000
   non-censored private peaks and the largest adjusted mapped figure among the runs read, made
   again with the global private fit (every 200 runs recorded). `rss_conservative` rows and rows
@@ -234,6 +237,8 @@ its private peaks, and the queue charges mapped files once per checkout:
   rounding), not with the stored combined `typ_gib`; a run with no such typical is not scored, so a
   command on the global level is bounded by the global private fit of the runs scored at their own
   or their family's level. The order statistic applies once the command's own window defines one.
+  The workload level has no spread: its bound is the largest private peak of its runs, at most the
+  shard's cap, and the combined reservation, which is then the family's, does not cut it.
   A censored run floors its bound: at the private size it recorded when split, else at the total
   size it reached.
 - **Charge key.** The git checkout the shard's `cwd` belongs to (a `.git` directory or a
