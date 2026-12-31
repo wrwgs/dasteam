@@ -19,6 +19,12 @@ from ..util import (
     validate_agent,
     validate_topic,
 )
+from .sessions import SessionsMixin
+
+# A name (`{0}`: a column) that is member `:key` or one of its sub-agents (`<key>.<name>`).
+_NAMED = "(LOWER({0}) = :key OR substr(LOWER({0}), 1, length(:key) + 1) = :key || '.')"
+# The same for columns that hold lower-case keys and are indexed: a range ('/' follows '.').
+_KEYED = "({0} = :key OR ({0} > :key || '.' AND {0} < :key || '/'))"
 
 
 class ManagedMixin:
@@ -161,9 +167,10 @@ class ManagedMixin:
         None when it runs on the team's host; `start_token`: the credential of this first pane start;
         `offers`: optional sub-agent model->count map (None = not recorded); `offers_by`: who set it,
         None for whoever adds the member.
-        With `unused` (a name a model proposed for a blank add) the name must also be no member's of
-        any team and no session's, retired ones included: checked and registered in one transaction,
-        so concurrent adds get distinct names; Conflict when it is taken."""
+        With `unused` (a name a model proposed for a blank add) the name must also be no
+        existing member's of any team (`team_member_names`); what is left of a retired member who
+        had it is cut off from the new one (`_recycle_name`): checked, cut off and registered in one
+        transaction, so concurrent adds get distinct names; Conflict when it is taken."""
         slug, _ = validate_topic(topic)
         _, disp = validate_agent(name)
         if "." in disp:
@@ -185,11 +192,11 @@ class ManagedMixin:
             if old is not None:
                 raise Conflict(f"{old['name']} is already a member of managed team {slug}")
             if unused:
-                taken = conn.execute("SELECT name FROM managed_members WHERE name = ?", (disp,)).fetchone() or \
-                    conn.execute("SELECT agent_disp AS name FROM sessions WHERE agent = ? LIMIT 1",
-                                  (disp.lower(),)).fetchone()
+                taken = conn.execute(f"SELECT name FROM ({self._EXISTING_SQL}) WHERE LOWER(name) = ? LIMIT 1",
+                                     (disp.lower(),)).fetchone()
                 if taken is not None:
-                    raise Conflict(f"{taken['name']} is taken: a member or a session has that name")
+                    raise Conflict(f"{taken['name']} is taken: a member has that name")
+                self._recycle_name(conn, disp.lower(), slug, ts)
             conn.execute(
                 "INSERT INTO managed_members(topic, name, cli, role, cwd, model, args, prompt, proxy, host, "
                 "start_token, offers, offers_updated_at, offers_history, created_at) "
@@ -199,6 +206,52 @@ class ManagedMixin:
             )
             return self._managed_member_dict(conn.execute(
                 "SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, disp)).fetchone())
+
+    # The members that exist now, of every team, active or sleeping: registered in a managed team, or
+    # joined and not retired (`msg leave`, for a restart, keeps a member; `msg retire` and removal end it).
+    # A session left before a later one retired is no sign of life.
+    _EXISTING_SQL = ("SELECT name, created_at AS t, topic, NULL AS topics_json FROM managed_members "
+                     "UNION ALL SELECT agent_disp AS name, COALESCE(joined_at, last_turn_at) AS t, NULL AS topic, topics_json "
+                     "FROM sessions s WHERE parent_agent IS NULL AND instr(agent, '.') = 0 AND (state = 'active' OR (state != 'done' "
+                     "AND NOT EXISTS (SELECT 1 FROM sessions d WHERE d.agent = s.agent AND d.state = 'done' "
+                     "AND d.retired_at >= COALESCE(s.retired_at, 0))))")
+
+    def _recycle_name(self, conn: Any, key: str, topic: str, ts: float) -> None:
+        """Cut a new member `key` of `topic` off from a retired one who had the name. Its sessions go,
+        so no start resumes its conversation, and their ids count as replaced: its CLI, should it
+        still run, is refused rather than taken for the new member. Mail
+        sent before now, to it or its sub-agents, counts as read. Its open alerts resolve, and its
+        limits, quiet marks, watches and queue-room requests go. Open tasks still in its name (it was
+        removed with them) go to the backlog. The record stays under the name: messages, closed tasks,
+        jobs and status history; so do a job still running and an open owner question, whose result and
+        answer reach the new member."""
+        p = {"key": key, "topic": topic, "ts": ts}
+        used = conn.execute(f"SELECT 1 FROM sessions WHERE {_KEYED.format('agent')} UNION ALL "
+                            f"SELECT 1 FROM cursors WHERE {_KEYED.format('agent')} UNION ALL "
+                            f"SELECT 1 FROM message_recipients WHERE {_KEYED.format('recipient')} LIMIT 1", p).fetchone()
+        if used is not None:
+            conn.execute(
+                "INSERT INTO cursors(agent, topic, last_seq, last_fyi_seq, updated_at) "
+                "SELECT n.agent, n.topic, n.seq, n.seq, :ts FROM ("
+                " SELECT u.agent, u.topic, (SELECT COALESCE(MAX(seq), 0) FROM messages WHERE topic = u.topic) AS seq FROM ("
+                f"  SELECT r.recipient AS agent, m.topic FROM message_recipients r JOIN messages m ON m.id = r.message_id "
+                f"  WHERE {_KEYED.format('r.recipient')}"
+                f"  UNION SELECT agent, topic FROM cursors WHERE {_KEYED.format('agent')}"
+                "  UNION SELECT :key, :topic) u) n WHERE true "
+                "ON CONFLICT(agent, topic) DO UPDATE SET last_seq = excluded.last_seq, "
+                "last_fyi_seq = excluded.last_fyi_seq, updated_at = excluded.updated_at", p)
+        mine = f"SELECT session_id FROM sessions WHERE {_KEYED.format('agent')}"
+        conn.execute(f"INSERT OR IGNORE INTO replaced_sessions {mine}", p)
+        for table in ("listener_waiters", "stop_hook_state", "sessions"):
+            conn.execute(f"DELETE FROM {table} WHERE session_id IN ({mine})", p)
+        conn.execute(f"UPDATE alerts SET resolved_at = :ts WHERE resolved_at IS NULL "
+                     f"AND ({_NAMED.format('agent')} OR {_NAMED.format('owner')})", p)
+        for table in ("listeners", "wip_limits", "quiet_members"):
+            conn.execute(f"DELETE FROM {table} WHERE {_KEYED.format('agent')}", p)
+        conn.execute(f"DELETE FROM queue_room_waiters WHERE mailed_at IS NULL AND {_NAMED.format('who')}", p)
+        SessionsMixin._drop_member_records(conn, key)
+        SessionsMixin._hand_on(conn, SessionsMixin._open_tasks(conn, key, subagents=True), to=None, actor=key,
+                               reason="its owner is gone and a new member has the name", ts=ts, reset=False)
 
     def set_managed_member_offers(
         self, *, topic: str, name: str, offers: dict[str, int] | None, by: str | None = None,
@@ -290,28 +343,32 @@ class ManagedMixin:
                                 (validate_topic(topic)[0],)).fetchall()
             return [self._managed_member_dict(r) for r in rows]
 
-    def team_member_names(self, *, topic: str) -> list[str]:
-        """The names of team `topic`'s members, without case duplicates, in order of first
-        appearance: its managed members and every root member that had a session in it, retired
-        included. A blank add takes its name's theme from them."""
-        slug = validate_topic(topic)[0]
+    def team_member_names(self, *, topic: str | None = None) -> list[str]:
+        """The names of the members of team `topic` (None: of every team) that exist now, active or
+        sleeping, without case duplicates, in order of first appearance: managed members, and root
+        members that joined and have not retired. A blank add takes its name's theme from a team's,
+        and may take none of them."""
+        slug = validate_topic(topic)[0] if topic is not None else None
         with self._tx(write=False) as conn:
-            rows = conn.execute(
-                "SELECT name, created_at AS t FROM managed_members WHERE topic = ? "
-                "UNION ALL SELECT s.agent_disp AS name, COALESCE(s.joined_at, s.last_turn_at) AS t "
-                "FROM sessions s, json_each(s.topics_json) j "
-                "WHERE j.value = ? AND s.parent_agent IS NULL AND instr(s.agent, '.') = 0 "
-                "ORDER BY t, name", (slug, slug)).fetchall()
+            rows = conn.execute(f"SELECT * FROM ({self._EXISTING_SQL}) ORDER BY t, name").fetchall()
         seen: dict[str, str] = {}
         for r in rows:
-            seen.setdefault(str(r["name"]).lower(), str(r["name"]))
+            if slug is None or slug == r["topic"] or slug in json.loads(r["topics_json"] or "[]"):
+                seen.setdefault(str(r["name"]).lower(), str(r["name"]))
         return list(seen.values())
 
-    def remove_managed_member(self, *, topic: str, name: str) -> dict[str, Any]:
+    def remove_managed_member(self, *, topic: str, name: str, retire: bool = False) -> dict[str, Any]:
+        """Unregister a member. `retire` (it is removed for good, not moved): its sessions in the team,
+        active or left, retire too, unless another team has the member registered."""
         with self._tx(write=True) as conn:
             slug = validate_topic(topic)[0]
             row = conn.execute("SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, name)).fetchone()
             if row is None:
                 raise NotFound(f"{name} is not a member of managed team {slug}")
             conn.execute("DELETE FROM managed_members WHERE topic = ? AND name = ?", (slug, name))
+            key = str(row["name"]).lower()
+            if retire and conn.execute("SELECT 1 FROM managed_members WHERE name = ?", (key,)).fetchone() is None:
+                for s in conn.execute("SELECT * FROM sessions WHERE agent = ? AND state != 'done'", (key,)).fetchall():
+                    if slug in json.loads(s["topics_json"] or "[]"):
+                        self._finish(conn, s, state="done", status=f"[DONE] removed from {slug}", ts=now_ts())
             return self._managed_member_dict(row)
