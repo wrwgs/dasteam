@@ -163,7 +163,9 @@ class TestMemberDown(unittest.TestCase):
 
     def test_a_member_down_is_reported_with_what_it_holds_and_again_after_the_reset(self) -> None:
         t = time.time() - 600
-        limit = claude_error("You've hit your weekly limit · resets Dec 31, 5pm (UTC)", t, "rate_limit", "usage_limit_reached")
+        reset = datetime.fromtimestamp(t + 2 * 86400, timezone.utc)  # a fixed date passes and the test then fails
+        limit = claude_error(f"You've hit your weekly limit · resets {reset:%b} {reset.day}, 5pm (UTC)", t, "rate_limit",
+                             "usage_limit_reached")
         write_jsonl(self.transcript, [claude_reply("working", t - 60), limit])
         self.store.touch_turn(session_id="h", transcript=str(self.transcript))
         task = self.store.add_task(topic="t", title="port the walker", owner="Hector", assigner="Priam")
