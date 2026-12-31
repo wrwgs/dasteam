@@ -208,10 +208,11 @@ A live query has 3 s, fails to an empty list, and never holds the popup: the fir
 
 `managed add --model` and the popup's model field resolve a short name against the **live** list above, on the host the member will run on, before anything is registered or started:
 
+- An alias the CLI resolves itself is passed as given, with a gateway too, whatever the list has (`CliAdapter.model_aliases`; Claude Code: `default`, `best`, `fable`, `opus`, `sonnet`, `haiku`, `opusplan`, and their `[1m]` forms).
 - A name the list has is kept.
 - Else a short name (letters and digits only, case ignored) that is a whole part of exactly one live name, between dashes, dots, slashes or other separators, becomes that name: `kimi` is `vendor/kimi-k3`, and not `kimiko-1`. The command says so (`model kimi -> vendor/kimi-k3`; `--json`: `model_asked`), and so does the popup's confirmation.
-- When several live names have it, the add is refused and lists them; the popup shows them as buttons that fill the field. This holds for a name the CLI knows as an alias too: with two opus models in the list, `opus` is refused.
-- Without a live list (no `models_command` for the gateway, a query that failed) or a match, the name is passed as given, so the CLI's own aliases keep working. Claude Code, agy and Grok Build without a gateway have no list, and nothing is asked.
+- When several live names have it, the add is refused and lists them; the popup shows them as buttons that fill the field. With `kimi-k3` and `kimi-k3.1-pro` in the list, `kimi` is refused.
+- Without a live list (no `models_command` for the gateway, a query that failed) or a match, the name is passed as given, since the CLI may know it. Claude Code, agy and Grok Build without a gateway have no list, and nothing is asked.
 
 The member is stored with the full name, which every later start uses. Through the bridge the list is the one it keeps for the suggestions, up to an hour old.
 

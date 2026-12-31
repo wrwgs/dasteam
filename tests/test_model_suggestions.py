@@ -386,13 +386,27 @@ class TestShortNames(StoreCase):
         self.assertEqual(self.store.managed_member(topic="alpha", name="Ares")["model"], "vendor/Kimi-k3")
         self.assertEqual(said, ["model kimi -> vendor/Kimi-k3"])
         with self.assertRaises(AmbiguousModel):
-            add("Hera", model="opus", proxy="prod")
+            add("Hera", model="5", proxy="prod")
         self.assertIsNone(self.store.managed_member(topic="alpha", name="Hera"))
         self.assertEqual(mg.tmux.new_session.call_count, 1)
         mg.list_models.reset_mock()
         self.assertEqual(add("Iris", model="kimi")["model"], "kimi")   # no gateway, no query of its own
         self.assertIsNone(add("Thor", proxy="prod")["model"])
         mg.list_models.assert_not_called()
+
+    def test_the_clis_own_aliases_are_passed_as_given_through_a_gateway_too(self) -> None:
+        mg = self.managed()
+        mg.list_models = mock.Mock(return_value=["claude-opus", "claude-opus-5-6", "claude-fable", "claude-fable-5-2",
+                                                 "claude-sonnet", "kimi-k3", "kimi-k3.1-pro"])
+        for alias in ("opus", "Opus", "fable", "sonnet", "haiku", "default", "best", "opusplan"):
+            for proxy in ("prod", None):
+                self.assertEqual(mg.full_model(alias, "claude", proxy, None), alias)
+        mg.list_models.assert_not_called()
+        self.assertEqual(mg.full_model("opus[1m]", "claude", "prod", None), "opus[1m]")
+        with self.assertRaises(AmbiguousModel) as caught:
+            mg.full_model("kimi", "claude", "prod", None)
+        self.assertEqual(caught.exception.choices, ["kimi-k3", "kimi-k3.1-pro"])
+        self.assertEqual(mg.full_model("sonnet", "agy", "prod", None), "claude-sonnet")  # no alias of that CLI
 
     def test_the_list_is_the_execution_hosts(self) -> None:
         mg = self.managed()
@@ -448,8 +462,8 @@ class TestBridgeRequest(StoreCase):
             self.assertIn(why, res["error"], bad)
 
     def test_an_add_of_an_ambiguous_model_answers_the_choices(self) -> None:
-        self.config.managed["gateways"] = {"prod": {"models_command": [sys.executable, "-c", "print('a-opus-1'); print('a-opus-2')"]}}
-        body = {"name": "Ares", "cli": "claude", "role": "developer", "cwd": str(self.home), "model": "opus", "proxy": "prod"}
+        self.config.managed["gateways"] = {"prod": {"models_command": [sys.executable, "-c", "print('a-kimi-1'); print('a-kimi-2')"]}}
+        body = {"name": "Ares", "cli": "claude", "role": "developer", "cwd": str(self.home), "model": "kimi", "proxy": "prod"}
         conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
         try:
             conn.request("POST", "/add", body=json.dumps(body), headers={"Authorization": "Bearer t"})
@@ -457,7 +471,7 @@ class TestBridgeRequest(StoreCase):
             code, res = response.status, json.loads(response.read())
         finally:
             conn.close()
-        self.assertEqual((code, res.get("choices")), (400, ["a-opus-1", "a-opus-2"]), res)
+        self.assertEqual((code, res.get("choices")), (400, ["a-kimi-1", "a-kimi-2"]), res)
         self.assertIsNone(self.store.managed_member(topic="alpha", name="Ares"))
 
     def test_an_execution_hosts_list_is_asked_there_over_ssh(self) -> None:

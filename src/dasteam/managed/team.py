@@ -969,8 +969,9 @@ class Managed:
 
     def full_model(self, model: str | None, cli: str, proxy: str | None, host: str | None) -> str | None:
         """`model` as the live list of the host the member runs on names it (`resolve_model`). Nothing
-        is asked without a model, or for a CLI that has no list without a gateway."""
-        if not model or not can_list(cli, proxy):
+        is asked without a model, for an alias the CLI resolves itself (`CliAdapter.model_aliases`), or for
+        a CLI that has no list without a gateway."""
+        if not model or model.lower() in adapter(cli).model_aliases or not can_list(cli, proxy):
             return model
         return resolve_model(model, self.list_models(cli, proxy, host))
 
