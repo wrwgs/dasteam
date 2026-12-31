@@ -2309,10 +2309,10 @@ def private_plan_memory(
     or the job workspace when `cwd` is outside one (`checkout.charge_key`). `bound` is
     the private spread after the shard's declaration, then the minimum of that and
     `combined_bound_gib` (the combined reservation of this same start), which does not
-    cut a workload's own runs: it comes from the command's family then. The caller
-    reserves that bound and charges `mapped` once on `charge_key`. None keeps the
-    combined reservation and adds no tree charge: the flag is off, the level does
-    not qualify, or there is neither a checkout nor a workspace."""
+    cut a workload's own runs or the global level (`global(n)`): it comes from the
+    command's family then. The caller reserves that bound and charges `mapped` once on
+    `charge_key`. None keeps the combined reservation and adds no tree charge: the flag
+    is off, the level does not qualify, or there is neither a checkout nor a workspace."""
     profile = history.shard_private_profile(spec)
     if profile is None:
         return None
@@ -2323,7 +2323,7 @@ def private_plan_memory(
     typical, bound, _ = declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
     bound = max(bound, history.censored_private_floor_gib(spec))
     own = source.startswith(WORKLOAD_LEVEL)
-    if not own:
+    if not (own or source.startswith("global(")):
         bound = min(bound, float(combined_bound_gib))
     mean = history.mem_mean_gib(spec["key_workload"] if own else history.memory_key(spec), spec["key_family"])
     return typical, bound, mean, mapped, charge
