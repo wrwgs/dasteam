@@ -838,10 +838,10 @@ class History:
         return self._of_runs(False, workload, "level_private", self._level_private) if least > 1 else None
 
     def _global_private_level(self) -> tuple[float, float, int, float] | None:
-        """The global private level `(typical, p95, n, mapped)`: of the last `W_ALL` non-censored
+        """The global private level `(typical, p99, n, mapped)`: of the last `W_ALL` non-censored
         private peaks of all commands (rows the private spread scores, `_private_scored`), `n`
         of them, the median (floored at 0.25 GiB and rounded to 3 decimals, as a level's typical
-        is), the 95th percentile (rounded to 3 decimals), and the largest adjusted mapped size
+        is), the 99th percentile (rounded to 3 decimals), and the largest adjusted mapped size
         of the rows read; None with fewer than three such peaks or no adjusted mapped figure
         among them.
 
@@ -874,8 +874,8 @@ class History:
         else:
             peaks.sort()
             typical = max(0.25, round(float(statistics.median(peaks)), 3))
-            p95 = round(peaks[min(len(peaks) - 1, math.ceil(0.95 * len(peaks)) - 1)], 3)
-            level = (typical, p95, len(peaks), mapped)
+            p99 = round(peaks[min(len(peaks) - 1, math.ceil(0.99 * len(peaks)) - 1)], 3)
+            level = (typical, p99, len(peaks), mapped)
         self._global_private = (version, level)
         return level
 
@@ -901,8 +901,8 @@ class History:
         reservation, with the order statistic only once the command's own window defines one.
         Each past run is scored against the private typical that the exact or
         family rule would have planned from earlier peaks, not against the stored combined
-        `typ_gib`. For global, the upper bound is the 95th percentile of the `W_ALL`
-        private-peak window directly (at most the shard's cap), rather than a within-command
+        `typ_gib`. For global, the upper bound is `max(p99, 2.0)` over the `W_ALL`
+        private-peak window (at most the shard's cap), rather than a within-command
         spread on the global median. No private spread fit, and the profile is None. The bound
         is at least the command's censored private floor (`censored_private_floor_gib`),
         whichever level qualifies.
@@ -927,9 +927,9 @@ class History:
             level = self._global_private_level()
             if level is None:
                 return None
-            typical, p95, n, mapped = level
+            typical, p99, n, mapped = level
             cap = self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
-            upper = max(typical, min(p95, cap), self.censored_private_floor_gib(spec))
+            upper = max(typical, min(max(p99, 2.0), cap), self.censored_private_floor_gib(spec))
             return typical, upper, f"global({n})", mapped
         fit = self._private_spread(key, spec["key_family"], spec["key_exact"])
         if fit is None:
@@ -2309,10 +2309,10 @@ def private_plan_memory(
     or the job workspace when `cwd` is outside one (`checkout.charge_key`). `bound` is
     the private spread after the shard's declaration, then the minimum of that and
     `combined_bound_gib` (the combined reservation of this same start), which does not
-    cut a workload's own runs: it comes from the command's family then. The caller
-    reserves that bound and charges `mapped` once on `charge_key`. None keeps the
-    combined reservation and adds no tree charge: the flag is off, the level does
-    not qualify, or there is neither a checkout nor a workspace."""
+    cut a workload's own runs or the global level (`global(n)`): it comes from the
+    command's family then. The caller reserves that bound and charges `mapped` once on
+    `charge_key`. None keeps the combined reservation and adds no tree charge: the flag
+    is off, the level does not qualify, or there is neither a checkout nor a workspace."""
     profile = history.shard_private_profile(spec)
     if profile is None:
         return None
@@ -2323,7 +2323,7 @@ def private_plan_memory(
     typical, bound, _ = declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
     bound = max(bound, history.censored_private_floor_gib(spec))
     own = source.startswith(WORKLOAD_LEVEL)
-    if not own:
+    if not (own or source.startswith("global(")):
         bound = min(bound, float(combined_bound_gib))
     mean = history.mem_mean_gib(spec["key_workload"] if own else history.memory_key(spec), spec["key_family"])
     return typical, bound, mean, mapped, charge
