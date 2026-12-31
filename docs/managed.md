@@ -53,7 +53,8 @@ All run on the team's host, except `list`, which runs anywhere, and `chat`, whic
 | `dasteam managed offers NAME MODEL=N,...` | Set the member's [sub-agent allowance](#the-sub-agent-allowance) and mail it the change (`0`: no sub-agents) |
 | `dasteam managed start NAME [--fresh]` | Start the member's CLI in its session if it is not running; resumes the CLI's last conversation unless `--fresh` |
 | `dasteam managed stop NAME` | Ask the CLI to exit (its own exit sequence, then `SIGTERM` after a grace period); the session stays, showing that it ended |
-| `dasteam managed restart NAME [--fresh]` | `stop`, then `start` |
+| `dasteam managed restart NAME [--fresh] [--host SSH_HOST]` | `stop`, then `start`; with `--host`, on that execution host from now on ([Moving to another execution host](#moving-to-another-execution-host)) |
+| `dasteam managed resumable NAME --team T` | Whether `NAME`'s recorded conversation can resume on this machine, as JSON (`{"resume": ID}`, or `null` when its transcript is not readable here): what `restart --host` asks the new host |
 | `dasteam managed reset NAME` | `stop` (when the CLI runs), then start a new conversation with the team's reset prompt ([The reset prompt](#the-reset-prompt)) |
 | `dasteam managed attach NAME` | `tmux -L <the team's socket> attach -t NAME`; the name is matched case-insensitively |
 | `dasteam managed restore [--all]` | After a host or container restart: recreate the server and every member's session, and resume each CLI; plain shells are not recreated ([Plain shells](#plain-shells)) |
@@ -99,6 +100,16 @@ The test suite builds and checks this command without executing it. **No real SS
 The **resume id** is the CLI session id the Stop hook already records for the member. `start` and `restore` resume by default, so a member keeps its conversation across a crash, a `stop`, or a host restart; `--fresh` starts a new conversation with the first prompt, and `reset` a new one with the reset prompt (the pane runs `dasteam managed run NAME --team T` with `--fresh` or `--reset`).
 
 When the CLI exits, the pane stays (`remain-on-exit`) and shows the exit status. `start` respawns the pane (`respawn-pane`) in the same session. `add`, every successful `start` (including those through `restart` and `reset`), and every member pane that `restore` creates or respawns store a fresh start token before launching it; checking a running pane or leaving it running during `restore` does not rotate the token. The token is never listed or returned in CLI, bridge, or dashboard member payloads.
+
+### Moving to another execution host
+
+`dasteam managed restart NAME --host H` ends the member's CLI and starts it on `H`, one of the team's `ssh_hosts`, resuming its recorded conversation; its registration then names `H`, so every later `start`, `restart`, `reset` and `restore` runs it there. The CLI on `H` uses the account signed in there. This needs a transcript directory that both hosts share (for Claude Code, `~/.claude/projects`), and the same working directory path on both.
+
+Before anything ends, two bounded SSH calls ask `H`: `dasteam managed dirs` for the working directory, and `dasteam managed resumable` for the transcript of the recorded conversation. When either is missing, or `H` does not answer or runs code without these commands, the command is refused and the member keeps running where it is. With `--fresh` it starts a new conversation on `H`, and the transcript is not asked for. `--host` names only an SSH host: there is no way back to the team's own host with it.
+
+A member that already runs on an SSH host is ended there by the end of its SSH connection; that its CLI has exited on the old host is not checked.
+
+In general a recorded conversation resumes on the host it ran on, and on any other host where its transcript is readable; elsewhere the member starts fresh.
 
 ### Plain shells
 
@@ -163,7 +174,7 @@ A team becomes managed while its members already run somewhere: a VS Code tab, a
 
 A member that left (`msg leave`, which ends its session for a restart) or retired has no running session: `add` starts it fresh in the session with the first prompt. Pass `--move` to move a member directly from another managed team of this host (removing its old registration and tmux session only after the move succeeds) or to resume a retired/stopped local conversation without starting fresh; when the resumed conversation's last session was not in the destination team, its resume prompt instructs it to join the new team with its role and re-arm its listener. A member's open tasks stay in the old topic when it moves, so re-own or backlog them first (`msg retire --tasks` in the old team).
 
-This works when the running CLI is on the team's host, where its process and its conversation files are. A member running on another host is refused with what to do: end it there, then `add` starts it fresh in the session with the first prompt. A conversation does not move between hosts, since the CLIs keep their transcripts locally.
+This works when the running CLI is on the team's host, where its process and its conversation files are. A member running on another host is refused with what to do: end it there, then `add` starts it fresh in the session with the first prompt. `add` does not move a conversation between hosts, since the CLIs keep their transcripts locally; a managed member whose transcripts are on a directory both hosts share moves with [`restart --host`](#moving-to-another-execution-host).
 
 ### A member named by the model
 

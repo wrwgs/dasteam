@@ -29,6 +29,7 @@ from typing import Any
 
 from ..adapters import codex
 from ..adapters.base import AGENT_IDENTITY_ENV, SUPPORTED_CLIS, without_agent_identity
+from ..adapters.chat import get_chat_adapter
 from ..adapters.launch import MANAGED_CLIS, adapter
 from ..adapters.limits import kill_group, parse_reply_detail
 from ..adapters.transcript import session_outage
@@ -189,6 +190,20 @@ def pid_alive(pid: int) -> bool:
     except PermissionError:
         return True
     return True
+
+
+def transcript_here(session: Mapping[str, Any]) -> bool:
+    """Whether the transcript of session row `session` is a file this process can read, on whichever
+    host the session ran: hosts may share the CLI's transcript directory."""
+    chat = get_chat_adapter(str(session.get("cli") or ""))
+    path = chat.find_transcript(session.get("session_id"), session.get("transcript_path")) if chat else None
+    if path is None:
+        return False
+    try:
+        with open(path, "rb") as f:
+            return bool(f.read(1))
+    except OSError:
+        return False
 
 
 def descends_from(pid: int, ancestor: int, *, depth: int = 8) -> bool:
@@ -728,6 +743,44 @@ class Managed:
         return {"host": host, "path": res["path"], "parent": res["parent"], "entries": names,
                 "truncated": res["truncated"]}
 
+    def resumable(self, topic: str, name: str) -> str | None:
+        """The id member `name`'s recorded conversation resumes by when its transcript is readable on
+        this host, else None (`dasteam managed resumable`, which `restart --host` asks the new host)."""
+        m = self.store.managed_member(topic=topic, name=name)
+        if m is None:
+            raise UsageError(f"{name} is not a member of managed team {topic}")
+        last = self.store.cli_session(agent=m["name"], cli=m["cli"])
+        return adapter(m["cli"]).resume_id(last) if last and transcript_here(last) else None
+
+    def _check_resumable_on(self, topic: str, host: str, m: dict[str, Any]) -> None:
+        """Refuse unless member `m`'s recorded conversation can resume on the execution host `host`:
+        one bounded `ssh HOST dasteam managed resumable`, which looks for the transcript there."""
+        host = self.remote_host(topic, host)
+        name = m["name"]
+        wanted = adapter(m["cli"]).resume_id(self.store.cli_session(agent=name, cli=m["cli"]))
+        if wanted is None:
+            raise UsageError(f"{name} has no recorded {m['cli']} conversation to resume on {host} "
+                             f"(--fresh starts a new one there)")
+        command = shlex.join(["dasteam", "managed", "resumable", name, "--team", topic])
+        options = [opt for value in SSH_DIRS_OPTIONS for opt in ("-o", value)]
+        try:
+            rc, out, reason = self.run_bounded(["ssh", *options, host, command], SSH_DIRS_TIMEOUT_S, SSH_DIRS_MAX_BYTES)
+        except OSError as e:
+            raise UsageError(f"{host} does not answer: cannot run ssh: {e}") from None
+        if rc is None:
+            raise UsageError(f"{host} does not answer: no complete reply within {SSH_DIRS_TIMEOUT_S:g} s")
+        if rc != 0:  # older code there, no dasteam on its PATH, another store, no connection
+            raise UsageError(f"{host} cannot say whether {name}'s conversation resumes there: {reason or f'exit {rc}'}")
+        try:
+            res = json.loads(out.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            res = None
+        if not isinstance(res, dict) or "resume" not in res:
+            raise UsageError(f"{host} answered `managed resumable` with something else")
+        if res["resume"] != wanted:
+            raise UsageError(f"{name}'s conversation {wanted} has no readable transcript on {host}: it cannot resume "
+                             f"there (--fresh starts a new one)")
+
     def _pane_env(self, member: dict[str, Any]) -> dict[str, str] | None:
         """A local pane carries its start credential in its environment; SSH carries it inline."""
         return None if member.get("host") else {MANAGED_START_ENV: member["start_token"]}
@@ -1086,7 +1139,10 @@ class Managed:
         """Ask the member's CLI to exit (its exit signal, then SIGTERM after a grace period);
         the session stays, showing that it ended."""
         self.team()
-        m = self.member(name)
+        return self._stop(self.member(name))
+
+    def _stop(self, m: dict[str, Any]) -> dict[str, Any]:
+        """`stop`, for the member as registered when its CLI started: its host says what the pane runs."""
         session = self.tmux.session_name(m["name"])
         pane = self.tmux.panes().get(session) if session else None
         if pane is None or pane.dead or not pane.pid:
@@ -1116,9 +1172,31 @@ class Managed:
             return pid
         return pane_pid
 
-    def restart(self, name: str, *, fresh: bool = False, start_server: bool = True) -> dict[str, Any]:
-        self.stop(name)
-        return self.start(name, fresh=fresh, start_server=start_server)
+    def restart(self, name: str, *, fresh: bool = False, host: str | None = None,
+                start_server: bool = True) -> dict[str, Any]:
+        """Stop, then start. With `host`, a configured SSH host, the member runs there from now on:
+        refused, before anything ends, unless its working directory is there and (without `fresh`)
+        its recorded conversation can resume there."""
+        if host is None:
+            self.stop(name)
+            return self.start(name, fresh=fresh, start_server=start_server)
+        topic = self.team()["topic"]
+        m = self.member(name)
+        host = self.remote_host(topic, host)
+        try:
+            self.remote_dirs(topic, host, m["cwd"])
+        except NotFound as e:
+            raise UsageError(f"{m['name']}'s working directory: {e}") from None
+        if not fresh:
+            self._check_resumable_on(topic, host, m)
+        # Registered before the CLI ends, so a store that cannot do it (older code) ends nothing.
+        self.store.set_managed_member_host(topic=topic, name=m["name"], host=host)
+        try:
+            self._stop(m)
+        except BaseException:
+            self.store.set_managed_member_host(topic=topic, name=m["name"], host=m.get("host"))
+            raise
+        return {**self.start(m["name"], fresh=fresh, start_server=start_server), "host": host}
 
     def reset(self, name: str, *, start_server: bool = True) -> dict[str, Any]:
         """Stop the member's CLI when it runs (as `stop`: a hung CLI ends on SIGTERM), then start a
@@ -1296,8 +1374,9 @@ class Managed:
         last = None
         if not fresh and not reset:
             last = self.store.cli_session(agent=m["name"], cli=m["cli"])
-            # Transcripts are local: only a conversation of this host resumes here.
-            resume = ad.resume_id(last) if last and last.get("host") == host_name() else None
+            # A conversation of another host resumes here only when its transcript is here too (a shared
+            # directory, `restart --host`).
+            resume = ad.resume_id(last) if last and (last.get("host") == host_name() or transcript_here(last)) else None
         if reset:
             prompt = self.render_prompt(team.get("reset_template") or DEFAULT_RESET_TEMPLATE, team, m)
         elif resume:

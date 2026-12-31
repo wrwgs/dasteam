@@ -154,6 +154,7 @@ ALLOWED_RPC_METHODS = frozenset({
     "add_managed_member",
     "update_managed_member_start_token",
     "set_managed_member_offers",
+    "set_managed_member_host",
     "member_offers",
     "managed_member",
     "list_managed_members",

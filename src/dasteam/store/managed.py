@@ -265,6 +265,17 @@ class ManagedMixin:
             return self._managed_member_dict(conn.execute(
                 "SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, row["name"])).fetchone())
 
+    def set_managed_member_host(self, *, topic: str, name: str, host: str | None) -> dict[str, Any]:
+        """Set the execution host of a managed member (None: the team's host; `managed.team` checks it)
+        and return its registration."""
+        with self._tx(write=True) as conn:
+            slug, _ = validate_topic(topic)
+            if conn.execute("UPDATE managed_members SET host = ? WHERE topic = ? AND name = ?",
+                            (host, slug, name)).rowcount != 1:
+                raise NotFound(f"{name} is not a member of managed team {slug}")
+            return self._managed_member_dict(conn.execute(
+                "SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, name)).fetchone())
+
     def managed_member(self, *, topic: str, name: str) -> dict[str, Any] | None:
         """The member `name` (any case) of managed team `topic`; None when it has none."""
         with self._tx(write=False) as conn:
