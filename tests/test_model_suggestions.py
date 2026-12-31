@@ -4,7 +4,7 @@
 """The models the Add member form suggests: the store's seen models, Codex's `model/list` against
 a fake app-server socket, a gateway's configured command, the merge of the three sources and its
 order, the kept live answer, a failing or slow query, the bridge request's field check, the
-dashboard's relay, and the form's list."""
+dashboard's relay, the form's list, and a short model name resolved at an add."""
 
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ from dasteam.levels import LevelTable
 from dasteam.managed import models as suggestions
 from dasteam.managed.bridge import Bridge, make_handler as make_bridge_handler
 from dasteam.managed.cli import run_managed
-from dasteam.managed.models import ModelSuggestions, live_models, parse_names
+from dasteam.managed.models import AmbiguousModel, ModelSuggestions, live_models, parse_names, resolve_model
 from dasteam.managed.team import Managed
 from dasteam.store.db import LocalStore
 from dasteam.tui.web import LOCAL_HOSTS, make_handler as make_web_handler
@@ -354,6 +354,67 @@ class TestSuggestions(StoreCase):
                          [("gw-new", "live"), ("gw-big-1", "live"), ("big", "levels")])
 
 
+class TestShortNames(StoreCase):
+    LIVE = ["vendor/Kimi-k3", "kimiko-1", "claude-opus-5-5", "claude-opus-5-6", "gpt-6.3-astra"]
+
+    def test_one_match_is_taken_several_are_refused_and_anything_else_is_kept(self) -> None:
+        for given, full in (("kimi", "vendor/Kimi-k3"), ("KIMI", "vendor/Kimi-k3"), ("astra", "gpt-6.3-astra"),
+                            ("kimiko-1", "kimiko-1"), ("sonnet", "sonnet"), ("kim", "kim"), ("opus-5", "opus-5")):
+            self.assertEqual(resolve_model(given, self.LIVE), full)
+        self.assertEqual(resolve_model("kimi", ["kimi", "kimi-k3"]), "kimi")  # the exact name
+        self.assertEqual(resolve_model("kimi", []), "kimi")
+        with self.assertRaises(AmbiguousModel) as caught:
+            resolve_model("opus", self.LIVE)
+        self.assertEqual(caught.exception.choices, ["claude-opus-5-5", "claude-opus-5-6"])
+        self.assertIn("claude-opus-5-5, claude-opus-5-6", str(caught.exception))
+
+    def managed(self) -> Managed:
+        """A Managed whose tmux is a mock: an add registers the member and starts nothing."""
+        tmux = mock.Mock()
+        tmux.session_name.return_value = None
+        mg = Managed(self.store, self.config, tmux=tmux, host="local", env={})
+        mg._need_server = mock.Mock()
+        return mg
+
+    def test_an_add_stores_the_full_name_and_says_so(self) -> None:
+        mg, said = self.managed(), []
+        mg.list_models = mock.Mock(return_value=self.LIVE)
+        add = lambda name, **kw: mg.add(name, cli="claude", role="developer", cwd=str(self.home), say=said.append, **kw)  # noqa: E731
+        out = add("Ares", model="kimi", proxy="prod")
+        mg.list_models.assert_called_once_with("claude", "prod", None)
+        self.assertEqual((out["model"], out["model_asked"]), ("vendor/Kimi-k3", "kimi"))
+        self.assertEqual(self.store.managed_member(topic="alpha", name="Ares")["model"], "vendor/Kimi-k3")
+        self.assertEqual(said, ["model kimi -> vendor/Kimi-k3"])
+        with self.assertRaises(AmbiguousModel):
+            add("Hera", model="5", proxy="prod")
+        self.assertIsNone(self.store.managed_member(topic="alpha", name="Hera"))
+        self.assertEqual(mg.tmux.new_session.call_count, 1)
+        mg.list_models.reset_mock()
+        self.assertEqual(add("Iris", model="kimi")["model"], "kimi")   # no gateway, no query of its own
+        self.assertIsNone(add("Thor", proxy="prod")["model"])
+        mg.list_models.assert_not_called()
+
+    def test_the_clis_own_aliases_are_passed_as_given_through_a_gateway_too(self) -> None:
+        mg = self.managed()
+        mg.list_models = mock.Mock(return_value=["claude-opus", "claude-opus-5-6", "claude-fable", "claude-fable-5-2",
+                                                 "claude-sonnet", "kimi-k3", "kimi-k3.1-pro"])
+        for alias in ("opus", "Opus", "fable", "sonnet", "haiku", "default", "best", "opusplan"):
+            for proxy in ("prod", None):
+                self.assertEqual(mg.full_model(alias, "claude", proxy, None), alias)
+        mg.list_models.assert_not_called()
+        self.assertEqual(mg.full_model("opus[1m]", "claude", "prod", None), "opus[1m]")
+        with self.assertRaises(AmbiguousModel) as caught:
+            mg.full_model("kimi", "claude", "prod", None)
+        self.assertEqual(caught.exception.choices, ["kimi-k3", "kimi-k3.1-pro"])
+        self.assertEqual(mg.full_model("sonnet", "agy", "prod", None), "claude-sonnet")  # no alias of that CLI
+
+    def test_the_list_is_the_execution_hosts(self) -> None:
+        mg = self.managed()
+        with mock.patch("dasteam.managed.team.remote_live_models", return_value=["a-kimi"]) as remote:
+            self.assertEqual(mg.full_model("kimi", "claude", "prod", "box"), "a-kimi")
+        remote.assert_called_once_with("box", "claude", "prod")
+
+
 class TestBridgeRequest(StoreCase):
     def setUp(self) -> None:
         super().setUp()
@@ -399,6 +460,19 @@ class TestBridgeRequest(StoreCase):
             code, res = self.get(bad)
             self.assertEqual(code, 400, bad)
             self.assertIn(why, res["error"], bad)
+
+    def test_an_add_of_an_ambiguous_model_answers_the_choices(self) -> None:
+        self.config.managed["gateways"] = {"prod": {"models_command": [sys.executable, "-c", "print('a-kimi-1'); print('a-kimi-2')"]}}
+        body = {"name": "Ares", "cli": "claude", "role": "developer", "cwd": str(self.home), "model": "kimi", "proxy": "prod"}
+        conn = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        try:
+            conn.request("POST", "/add", body=json.dumps(body), headers={"Authorization": "Bearer t"})
+            response = conn.getresponse()
+            code, res = response.status, json.loads(response.read())
+        finally:
+            conn.close()
+        self.assertEqual((code, res.get("choices")), (400, ["a-kimi-1", "a-kimi-2"]), res)
+        self.assertIsNone(self.store.managed_member(topic="alpha", name="Ares"))
 
     def test_an_execution_hosts_list_is_asked_there_over_ssh(self) -> None:
         with mock.patch.object(suggestions, "_run", return_value='["r-1", "r-2"]') as run:
@@ -474,10 +548,11 @@ HARNESS = ADD_MEMBER_PAGE[:ADD_MEMBER_PAGE.index("const team = ")]
 MODELS_PAGE = HARNESS + r"""
 eval(["age", "addModelField", "addModelsShown", "addModelsRender", "addModels"].map(fn).join("\n"));
 const asked = [], posted = [];
-let answers = {}, hold = null;
+let answers = {}, hold = null, refusal = null;
 const fetch = async (path, opts = {}) => {
   if (opts.method === "POST") {
     posted.push([path, JSON.parse(opts.body)]);
+    if (refusal) return { ok: false, statusText: "bad", json: async () => refusal };
     return { ok: true, statusText: "OK", json: async () => ({ started: true }) };
   }
   const u = new URL(path, "http://dashboard/");
@@ -594,6 +669,16 @@ assert.equal(posted.at(-1)[1].model, "my-own-model");
 a.f.model.value = "";
 await submitAdd(a);
 assert.equal(posted.at(-1)[1].model, null);
+
+// A short name of several models: the refusal offers them, and a click puts one in the field.
+a.form.isConnected = true;
+a.f.model.value = "opus"; refusal = { error: "model opus is several models", choices: ["m-opus-1", "m-opus-2"] };
+await submitAdd(a);
+refusal = null;
+const offered = a.note.all().filter(n => n.tag === "button");
+assert.deepEqual(offered.map(b => b.textContent), ["m-opus-1", "m-opus-2"]);
+await offered[1].on.click();
+assert.deepEqual([a.f.model.value, a.note.textContent], ["m-opus-2", ""]);
 })().catch(e => { console.error(e); process.exit(1); });
 """
 

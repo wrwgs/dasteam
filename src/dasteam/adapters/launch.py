@@ -97,6 +97,9 @@ class CliAdapter:
     # a session without a gateway (a gateway's list: `[managed.gateways.<name>] models_command`).
     # None: the CLI has no such query.
     models_query: Callable[[float], list[str]] | None = None
+    # The names its model option takes that name no model but are resolved by the CLI or its launcher,
+    # through a gateway too: an add passes them as given and never looks them up in a live list.
+    model_aliases: frozenset[str] = frozenset()
 
     def is_shared_server(self, pid: int) -> bool:
         """THE predicate of a process shared by sessions: whether `pid` runs this CLI's executable
@@ -163,7 +166,9 @@ class CliAdapter:
 
 
 ADAPTERS: dict[str, CliAdapter] = {
-    "claude": CliAdapter("claude", "claude", "--model", ("--resume",)),
+    # The aliases of Claude Code's model configuration page; their `[1m]` forms are no short names.
+    "claude": CliAdapter("claude", "claude", "--model", ("--resume",),
+                         model_aliases=frozenset({"default", "best", "fable", "opus", "sonnet", "haiku", "opusplan"})),
     # `codex exec` prints the final answer on stdout; outside a repository and nothing kept or run.
     "codex": CliAdapter("codex", "codex", "--model", ("resume",), resume_id_last=True,
                         print_args=("exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only"),

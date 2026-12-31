@@ -1,7 +1,8 @@
 # Copyright (c) 2026 Aptos Foundation
 # SPDX-License-Identifier: Apache-2.0
 
-"""The models the Add member form suggests for a CLI, an LLM gateway and an execution host.
+"""The models the Add member form suggests for a CLI, an LLM gateway and an execution host, and the
+full name of a short one given to an add (`resolve_model`).
 
 Three sources, merged without duplicates in this order:
 
@@ -14,7 +15,8 @@ Three sources, merged without duplicates in this order:
    managed members with the chosen gateway, or of sessions without one when none is chosen.
 3. levels: the model names of the `[levels]` table, short names as configured.
 
-The form's field stays free text: nothing is checked against the list. An answer carries only model
+The form's field stays free text: an add resolves a short name against the live list, and passes a
+name the list does not know as it is. An answer carries only model
 names, levels, sources and times: no command, address, credential or environment.
 """
 
@@ -30,7 +32,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ..adapters.launch import MANAGED_CLIS, PROXIES, adapter
-from ..levels import LevelTable
+from ..levels import LevelTable, has_part
 from ..util import UsageError
 
 # What one live query may take on its host, and over ssh on an execution host (its connection included).
@@ -165,6 +167,32 @@ def remote_live_models(ssh_host: str, cli: str, proxy: str | None, *, timeout_s:
     return parse_names(out) if out is not None else []
 
 
+class AmbiguousModel(UsageError):
+    """A short model name that several live models carry: `choices` are their names."""
+
+    def __init__(self, name: str, choices: list[str]) -> None:
+        super().__init__(f"model {name} is several models: give one of {', '.join(choices)}")
+        self.choices = choices
+
+
+def resolve_model(name: str, live: list[str]) -> str:
+    """The model of the list `live` that `name` means: `name` itself when the list has it; else, for a
+    short name (letters and digits only), the one model that has it as a whole part, case ignored
+    (`kimi` -> `vendor/kimi-k3`), and AmbiguousModel when several do. `name` as it is when none does or
+    the list is empty: the CLI may know an alias the list does not."""
+    if name in live or not name.isalnum():
+        return name
+    matches = [n for n in live if has_part(n, name)]
+    if len(matches) > 1:
+        raise AmbiguousModel(name, matches)
+    return matches[0] if matches else name
+
+
+def can_list(cli: str, proxy: str | None) -> bool:
+    """Whether `cli` can have a live list at all: through a gateway, or by a query of its own."""
+    return proxy is not None or adapter(cli).models_query is not None
+
+
 class ModelSuggestions:
     """The suggestions of one bridge (the module docstring), with its cache of live answers."""
 
@@ -231,7 +259,7 @@ class ModelSuggestions:
         # model known for the CLI every name is: the table does not say which CLI runs which model.
         known = [n.lower() for n in out]
         for level, sub, effort in sorted(table.entries, key=lambda e: (e[2] is not None, -e[0])):
-            if sub not in out and (not known or any(sub in n for n in known)):
+            if sub not in out and (not known or any(has_part(n, sub) for n in known)):
                 # the level of the name alone; a name the table has only with an effort: that row's
                 own = table.level_of(sub) if effort is None else None
                 out[sub] = {"id": sub, "level": own if own is not None else level, "source": "levels", "seen": None}

@@ -67,7 +67,7 @@ from ..util import Conflict, NotFound, StoreBusy, UsageError, host_name, now_ts,
 from . import websocket
 from .limits import LimitPoller
 from .tokens import TokenCollector
-from .models import ModelSuggestions
+from .models import AmbiguousModel, ModelSuggestions
 from .team import CONTROLS, DIR_LIST_MAX, MOVE_WAIT_S, STATE_INTERVAL_S, Managed, managed_host, shell_number, shell_session
 from .tmux import FIELD_SEP, TmuxControlWatcher, TmuxError
 
@@ -1388,6 +1388,7 @@ class Bridge:
         self.mg = managed or Managed(store, config)
         # What the Add member form suggests as models, with this bridge's kept live answers.
         self.model_suggestions = ModelSuggestions(store, lambda: self.config.levels, lambda: self.config.managed)
+        self.mg.list_models = self.model_suggestions.live  # an add resolves a short model name against the same list
         self.file_only = bool(file_only)
         self._publish_host_service = bool(publish_host_service)
         self._file_token: str | None = secrets.token_urlsafe(24)
@@ -3697,6 +3698,8 @@ def make_handler(served: Bridge | HostBridge) -> type[BaseHTTPRequestHandler]:
                 self._json({"error": str(e)}, 404)
             except Conflict as e:
                 self._json({"error": str(e)}, 409)
+            except AmbiguousModel as e:  # the form offers them
+                self._json({"error": str(e), "choices": e.choices}, 400)
             except (UsageError, ValueError) as e:
                 self._json({"error": str(e)}, 400)
             except (TmuxError, StoreBusy) as e:
