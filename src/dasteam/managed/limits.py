@@ -26,6 +26,9 @@ from .team import NoLimitsCommand
 LIMITS_INTERVAL_S = 300.0
 # How often the poller looks for a member newly down at a usage limit, whose CLI it asks at once.
 LIMITS_TICK_S = 30.0
+# A failed read is asked again this soon, not only at the next interval: the greyed figure is what the
+# person sees until one succeeds.
+LIMITS_RETRY_S = 60.0
 # A reading is shown this long, so a few missed ones do not blank it.
 LIMITS_SHOWN_S = 1200.0
 # And is kept for longer than any window: use only grows until the reset, so an old reading still
@@ -161,6 +164,7 @@ class LimitPoller:
                     data={"host": host, "cli": cli, "limits": found, "read_at": read_at})
             else:
                 reason = err or "no limits returned"
+                self._asked[account] = now_ts() - self.interval_s + min(LIMITS_RETRY_S, self.interval_s)
                 if account not in self._failed:
                     self._failed[account] = reason
                     print(f"dasteam managed serve: {cli} on {host} limits read failed: {reason}",

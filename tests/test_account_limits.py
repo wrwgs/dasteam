@@ -237,6 +237,24 @@ class TestPoller(StoreCase):
             "dasteam managed serve: claude on h1 limits read failed: exit 1",
         ])
 
+    def test_a_failed_read_is_asked_again_before_the_interval(self) -> None:
+        asked: list[float] = []
+
+        def detail(cli: str, cwd: Path) -> tuple[Any, str | None]:
+            asked.append(self.now)
+            return None, "timeout after 120 s"
+
+        poller = LimitPoller(self.store, "h1", self.home, read_detail=detail)
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            poller.poll_once()
+            first = len(asked)
+            self.now += 59
+            poller.poll_once()
+            self.assertEqual(len(asked), first)
+            self.now += 2
+            poller.poll_once()
+        self.assertEqual(len(asked), 2 * first)
+
     def test_asks_at_once_when_a_member_goes_down_at_a_usage_limit(self) -> None:
         self.store.join_session(session_id="a", agent="Ada", topics=["t"], role="developer", cli="claude", status="x")
         self.assertEqual([self.poll(), self.poll(30)], [["claude"], []])
@@ -321,7 +339,7 @@ class TestRemote(StoreCase):
         self.assertEqual(self.poll(), 1)
         argv, timeout_s, cap = self.ssh[0]
         self.assertEqual((argv[0], argv[-2], shlex.split(argv[-1]), timeout_s, cap),
-                         ("ssh", "box", ["dasteam", "managed", "limits", "--cli", "claude"], 60.0, 1 << 20))
+                         ("ssh", "box", ["dasteam", "managed", "limits", "--cli", "claude"], 135.0, 1 << 20))
         self.assertTrue({"BatchMode=yes", "NumberOfPasswordPrompts=0", "ConnectTimeout=5"} <= set(argv))
         self.assertEqual(self.stored(), {("h1", "claude"): [row("week", 10.0)], ("box", "claude"): [row("week", 60.0)]})
         self.assertEqual([self.poll(30), self.poll(270)], [0, 1])  # its own reading does not hold it back

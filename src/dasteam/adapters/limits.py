@@ -23,7 +23,8 @@ from typing import Any
 from .base import without_agent_identity
 from .screen import sanitize_line
 
-LIMITS_TIMEOUT_S = 45.0
+# A CLI starts to answer: 13-26 s on a host with load 18-30, more when it is busier still.
+LIMITS_TIMEOUT_S = 120.0
 # What one CLI's answer may hold: windows kept, and the length of a window's or scope's name.
 LIMITS_MAX = 20
 NAME_MAX = 40
