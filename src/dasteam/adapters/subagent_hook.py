@@ -149,16 +149,32 @@ def _definition_head(agent_type: str, cwd: str | None) -> str | None:
 
 def agent_model(agent_type: str, cwd: str | None, parent_model: str | None) -> str | None:
     """The model an agent type's definition names (`model:`, see `_definition_head`), with
-    `inherit` meaning the parent's; None when unknown."""
+    `inherit` meaning the parent's and none named the default; None when unknown."""
     head = _definition_head(agent_type, cwd)
     if head is None:
         return None
     m = re.search(r"^model:\s*([^\s#]+)", head, re.M)
     if not m:
-        return parent_model
+        return _default_model(parent_model)
     model = m.group(1).strip("'\"")
     model = parent_model if model == "inherit" else model
     return model if model and _SAFE.fullmatch(model) else None
+
+
+def _default_model(parent_model: str | None) -> str | None:
+    """What a Claude sub-agent runs when neither its launch nor its definition names a model."""
+    env = os.environ.get("CLAUDE_CODE_SUBAGENT_MODEL", "").strip()
+    return env if env and env != "inherit" else parent_model
+
+
+def inherited_model(agent_type: str, cwd: str | None, parent_model: str | None) -> str | None:
+    """The model a Claude sub-agent runs when its launch names none: its definition's, and for Claude's
+    own general types, which have no definition file, the default. None when unknown."""
+    if agent_type == "fork":
+        return parent_model
+    if agent_type in ("general-purpose", "claude") and _definition_head(agent_type, cwd) is None:
+        return _default_model(parent_model)
+    return agent_model(agent_type, cwd, parent_model)
 
 
 def agent_effort(agent_type: str, cwd: str | None, model: str | None) -> str | None:

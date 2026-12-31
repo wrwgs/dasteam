@@ -39,9 +39,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .subagent_hook import _agy_field, agy_subagent_origin
+from .subagent_hook import _agy_field, agy_subagent_origin, inherited_model
 from ..config import DasteamConfig
-from ..offers import AGY_MODEL_ALIASES, check_alias_launch, check_offer_launch, running_models
+from ..offers import AGY_MODEL_ALIASES, check_alias_launch, check_offer_launch, find_offer_key, running_models
 from ..store.client import open_store
 from ..subagents import add_task_hint, is_brief, is_helper, unserved
 from ..util import AGENT_RE, OPEN_TASK_STATES
@@ -129,8 +129,9 @@ def _prompt(tool_input: dict[str, Any]) -> str:
     return str(text or "")
 
 
-def _offer_refusal(store: Any, parent: str, tool_input: dict[str, Any]) -> str | None:
-    """Refuse a sub-agent launch whose model is not offered or is at its offered limit."""
+def _offer_refusal(store: Any, parent: str, tool_input: dict[str, Any], inherited: str | None = None) -> str | None:
+    """Refuse a sub-agent launch whose model is not offered or is at its offered limit. `inherited` is the
+    model it runs when the launch names none (None: unknown, so the launch has to name one)."""
     if not hasattr(store, "member_offers"):
         return None
     offer_info = store.member_offers(agent=parent)
@@ -141,18 +142,27 @@ def _offer_refusal(store: Any, parent: str, tool_input: dict[str, Any]) -> str |
     alias = str(model or "").strip().lower()
     if alias in AGY_MODEL_ALIASES or (not alias and (store.get_session(agent=parent) or {}).get("cli") == "agy"):
         return check_alias_launch(offer_info["offers"], len(running))
-    return check_offer_launch(offer_info["offers"], model, running)
+    offers = offer_info["offers"]
+    why = check_offer_launch(offers, model or inherited, running)
+    if why and offers and inherited:
+        if not model:
+            return f"{why}; without a model this sub-agent runs {inherited}"
+        # Claude's launch tool takes only its own aliases, so a gateway model is reached by naming none.
+        if find_offer_key(offers, model) is None and check_offer_launch(offers, inherited, running) is None:
+            return f"{why}. Omit `model`: the sub-agent then runs {inherited}, which is offered"
+    return why
 
 
-def launch_refusal(store: Any, parent: str, tool_input: dict[str, Any]) -> str | None:
-    """Why member `parent` may not start a sub-agent with this launch; None when it may."""
+def launch_refusal(store: Any, parent: str, tool_input: dict[str, Any], inherited: str | None = None) -> str | None:
+    """Why member `parent` may not start a sub-agent with this launch; None when it may.
+    `inherited`: see `_offer_refusal`."""
     line = f"You are {parent}.<name>. Run `msg brief <task-id>` and follow it."
     m = _BRIEF_LINE.match(_prompt(tool_input))
     if not m and (short := str(tool_input.get("task_name") or "")):
         name = f"{parent}.{short}"
         if AGENT_RE.match(name) and any(
                 is_brief(t) for t in store.list_tasks(owner=name, states=["open"])):
-            return _offer_refusal(store, parent, tool_input)
+            return _offer_refusal(store, parent, tool_input, inherited)
         return (f"a sub-agent starts from a task that is its brief, and {name} has none open. Add it with "
                 f"{add_task_hint(parent + '.<name>')}, then launch with task_name <name> and the message: {line}")
     if not m:
@@ -169,7 +179,7 @@ def launch_refusal(store: Any, parent: str, tool_input: dict[str, Any]) -> str |
         return f"task #{tid} is {task['state']}. Add one with {add_task_hint(name)}"
     if not is_brief(task):
         return f"task #{tid} is no brief yet: `msg task update {tid} --goal \"...\" --done \"...\" --cap 90m`"
-    return _offer_refusal(store, parent, tool_input)
+    return _offer_refusal(store, parent, tool_input, inherited)
 
 
 def _is_opening_call(cli: str, tool: str, tool_input: dict[str, Any]) -> bool:
@@ -259,7 +269,15 @@ def evaluate_guard(payload: dict[str, Any], config: DasteamConfig, cli: str) -> 
     parent = sess["agent_disp"]
     why = call_refusal(store, parent, agent_id, tool, tool_input, cli=cli) if inside else None
     if why is None and launch:
-        why = launch_refusal(store, parent, tool_input)
+        inherited = None
+        if cli == "claude":
+            # A sub-agent's own launch inherits from that sub-agent.
+            starter = (store.get_session(session_id=agent_id) or {}) if inside else sess
+            kind = str(starts or "general-purpose")
+            inherited = inherited_model(kind, payload.get("cwd"), starter.get("model"))
+            if kind == "fork":  # runs its parent's model whatever the launch names
+                tool_input = {k: v for k, v in tool_input.items() if k != "model"}
+        why = launch_refusal(store, parent, tool_input, inherited)
     if why is None:
         return None
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "deny",
