@@ -50,6 +50,9 @@ class CliAdapter:
     # the options (a subcommand), and what precedes the prompt.
     print_args: tuple[str, ...] = ()
     print_flag: tuple[str, ...] = ("-p",)
+    # Whether that run prints what it narrates before the answer (Grok Build does: "I'll check ..."),
+    # so that the answer is its last non-empty line.
+    answer_last: bool = False
     # Whether the resume id follows the options, as a subcommand's argument.
     resume_id_last: bool = False
     # The session row field the CLI's conversation id is in, first choice first.
@@ -143,6 +146,11 @@ class CliAdapter:
             raise ValueError(f"unknown gateway {proxy!r} (expected {'|'.join(PROXIES)})")
         return [f"--proxy={proxy}"]
 
+    def answer(self, output: str) -> str:
+        """The model's answer in what an `ask_argv` run printed."""
+        lines = output.strip().splitlines()
+        return lines[-1].strip() if self.answer_last and lines else output.strip()
+
     def resume_id(self, session: dict[str, Any] | None) -> str | None:
         """The id this CLI resumes the conversation of session row `session` by."""
         if not session:
@@ -175,6 +183,7 @@ ADAPTERS: dict[str, CliAdapter] = {
     # Grok Build runs its hooks and tool commands in its agent host, a `node` process it starts
     # under a `sh` supervisor: `grok` -> `sh` -> `node` -> the command's shell.
     "grok": CliAdapter("grok", "grok", "--model", ("--resume",), proxy=False, helpers=frozenset({"node"}),
+                    answer_last=True,
                     listener='`msg wait --status "..."{free}{manager}` as a Shell background task with '
                              '`block_until_ms` 0'),
 }
