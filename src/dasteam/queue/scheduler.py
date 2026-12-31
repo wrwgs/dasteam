@@ -298,7 +298,7 @@ class History:
         self._private = PrivateTypicals(self._exact_keys, self._row_levels, self._private_contribution)
         self.private_spread = MemSpread(
             self.cfg.mem_exceed_target, peak="private_peak_v1_gib", typicals=self._private_typicals)
-        self._global_private: tuple[tuple[Any, ...], tuple[float, int, float] | None] | None = None
+        self._global_private: tuple[tuple[Any, ...], tuple[float, float, int, float] | None] | None = None
         self._checkout_cache: dict[str, str | None] = {}
         self._has_adjusted: bool | None = None
         self._global_sample_cache: dict[bool, list[dict[str, Any]]] = {}
@@ -837,17 +837,20 @@ class History:
         workload, least = self._memory_levels(spec.get("profile"), spec)[0]
         return self._of_runs(False, workload, "level_private", self._level_private) if least > 1 else None
 
-    def _global_private_level(self) -> tuple[float, int, float] | None:
-        """The global private level `(typical, n, mapped)`: of the last `W_ALL` non-censored
+    def _global_private_level(self) -> tuple[float, float, int, float] | None:
+        """The global private level `(typical, p95, n, mapped)`: of the last `W_ALL` non-censored
         private peaks of all commands (rows the private spread scores, `_private_scored`), `n`
         of them, the median (floored at 0.25 GiB and rounded to 3 decimals, as a level's typical
-        is), and the largest adjusted mapped size of the rows read; None with fewer than three
-        such peaks or no adjusted mapped figure among them.
+        is), the 95th percentile (rounded to 3 decimals), and the largest adjusted mapped size
+        of the rows read; None with fewer than three such peaks or no adjusted mapped figure
+        among them.
 
         Read up to the run the global private fit was made at (`MemSpread.global_fit`) and
         kept under that fit's version, so it is made again with the fit, once per
         `GLOBAL_EVERY` runs recorded: a scan back from that run to its `W_ALL`-th peak."""
-        version = self.private_spread.global_fit(self.rows, self._private_scored)[0]
+        version, global_fit = self.private_spread.global_fit(self.rows, self._private_scored)
+        if global_fit is None:
+            return None
         got = self._global_private
         if got is not None and got[0] == version:
             return got[1]
@@ -866,8 +869,13 @@ class History:
                 peaks.append(float(self._private_peak(r)))  # type: ignore[arg-type]
                 if len(peaks) >= W_ALL:
                     break
-        level = (None if mapped is None or len(peaks) < 3
-                 else (max(0.25, round(float(statistics.median(peaks)), 3)), len(peaks), mapped))
+        if mapped is None or len(peaks) < 3:
+            level = None
+        else:
+            peaks.sort()
+            typical = max(0.25, round(float(statistics.median(peaks)), 3))
+            p95 = round(peaks[min(len(peaks) - 1, math.ceil(0.95 * len(peaks)) - 1)], 3)
+            level = (typical, p95, len(peaks), mapped)
         self._global_private = (version, level)
         return level
 
@@ -888,15 +896,16 @@ class History:
         command's, whether or not it has a completed run of its own. The private typical and
         the mapped expectation come from the same level: the command's own runs when those include an adjusted mapped figure, else its family's when the family
         has one and at least three private peaks, else the global level's
-        (`_global_private_level`). The upper bound is that typical under the
-        private spread (`_private_spread`): the same exceedance target as the combined
+        (`_global_private_level`). For exact and family, the upper bound is that typical under
+        the private spread (`_private_spread`): the same exceedance target as the combined
         reservation, with the order statistic only once the command's own window defines one.
-        For a command with no scored run of its own or of its family that spread is the global
-        private fit. Each past run is scored against the private typical that the exact or
+        Each past run is scored against the private typical that the exact or
         family rule would have planned from earlier peaks, not against the stored combined
-        `typ_gib`. No private spread fit, and the profile is None. The bound is at least the
-        command's censored private floor (`censored_private_floor_gib`), whichever level
-        qualifies.
+        `typ_gib`. For global, the upper bound is the 95th percentile of the `W_ALL`
+        private-peak window directly (at most the shard's cap), rather than a within-command
+        spread on the global median. No private spread fit, and the profile is None. The bound
+        is at least the command's censored private floor (`censored_private_floor_gib`),
+        whichever level qualifies.
 
         The workload level is for a command without such runs whose workload has some, though fewer
         than the `FEW_MIN` that make it the memory key: the upper bound is then the largest of their
@@ -918,8 +927,10 @@ class History:
             level = self._global_private_level()
             if level is None:
                 return None
-            typical, n, mapped = level
-            source = f"global({n})"
+            typical, p95, n, mapped = level
+            cap = self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
+            upper = max(typical, min(p95, cap), self.censored_private_floor_gib(spec))
+            return typical, upper, f"global({n})", mapped
         fit = self._private_spread(key, spec["key_family"], spec["key_exact"])
         if fit is None:
             return None

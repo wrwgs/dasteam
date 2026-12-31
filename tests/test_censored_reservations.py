@@ -151,6 +151,42 @@ class CensoredReservationTests(unittest.TestCase):
         self.assertEqual(estimate.src, 'private')
         self.assertGreaterEqual(estimate.bound_gib, 7)
 
+    def test_global_private_level_reserves_window_p95_directly(self):
+        """A skewed global private-peak window reserves its p95 directly (not a within-command
+        spread on the 0.25 GiB median), clamped by cap and floored by any censored kill."""
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        rows = (
+            [_row(f'light|{i}', 'light|f', anon=0.2, private=0.1, mapped=0.1, source='rss_adjusted')
+             for i in range(56)]
+            + [_row('mid|0', 'mid|f', anon=6.0, private=5.25, mapped=0.75, source='rss_adjusted')]
+            + [_row(f'heavy|{i}', 'heavy|f', anon=9.0, private=8.0, mapped=1.0, source='rss_adjusted')
+               for i in range(3)]
+        )
+        history = History(_stamp(rows), cfg=cfg)
+        spec = {**_spec('/tmp', key='new|child'), 'key_family': 'new|f', 'workspace': '/tmp'}
+        profile = history.private_admission_profile(spec)
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile, (0.25, 5.25, 'global(60)', 1.0))
+
+        capped = history.private_admission_profile({**spec, 'mem_cap_gib': 3.0})
+        self.assertEqual(capped, (0.25, 3.0, 'global(60)', 1.0))
+
+        killed = _killed('new|child', 'new|f', anon=10.0, private=9.0, mapped=1.0, source='rss_adjusted')
+        history_killed = History(_stamp(rows + [killed]), cfg=cfg)
+        floored = history_killed.private_admission_profile(spec)
+        self.assertEqual(floored, (0.25, 9.0, 'global(60)', 1.0))
+
+    def test_global_private_level_is_none_without_global_spread_fit(self):
+        """Without a global private spread fit, an unseen command still returns None."""
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        rows = [
+            _row(f'other|{i}', 'other|f', anon=4.0, private=peak, mapped=1.0, source='rss_adjusted')
+            for i, peak in enumerate((1.0, 2.0, 4.0, 6.0, 8.0))
+        ]
+        history = History(_stamp(rows), cfg=cfg)
+        spec = {**_spec('/tmp', key='new|child'), 'key_family': 'new|f', 'workspace': '/tmp'}
+        self.assertIsNone(history.private_admission_profile(spec))
+
     def test_store_records_censored_as_the_dispatcher_classifies_it(self):
         """The store keeps the dispatcher's classification: a memory-path end is censored and
         floors the reload; a failure by exit code is not."""
