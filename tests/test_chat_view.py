@@ -91,11 +91,11 @@ class FakeStore:
 
 
 class TestChatAdapterSeam(unittest.TestCase):
-    def test_three_clis_registered(self) -> None:
+    def test_four_clis_registered(self) -> None:
         self.assertIs(get_chat_adapter("claude"), CLAUDE_CHAT_ADAPTER)
         self.assertIs(get_chat_adapter("CLAUDE"), CLAUDE_CHAT_ADAPTER)
-        self.assertEqual(sorted(CHAT_ADAPTERS), ["agy", "claude", "codex"])
-        for cli in ("grok", "shell", "", None):
+        self.assertEqual(sorted(CHAT_ADAPTERS), ["agy", "claude", "codex", "grok"])
+        for cli in ("shell", "", None):
             self.assertIsNone(get_chat_adapter(cli), f"unexpected adapter for {cli!r}")
         for cli, adapter in CHAT_ADAPTERS.items():
             self.assertEqual(adapter.cli, cli)
@@ -772,6 +772,10 @@ def _write_scene(cli: str, tmp: Path) -> tuple[dict[str, str], Path, list[dict]]
         env = {"CODEX_HOME": str(tmp / "codex")}
         path = tmp / "codex" / "sessions" / "2026" / "12" / "24" / f"rollout-2026-12-24T23-59-00-{SCENE_SID}.jsonl"
         records = _codex_scene()
+    elif cli == "grok":
+        env = {"GROK_HOME": str(tmp / "grok")}
+        path = tmp / "grok" / "agent-host" / "projects" / "w" / "agent-transcripts" / SCENE_SID / f"{SCENE_SID}.jsonl"
+        records = [{"role": "user", "message": {"content": [{"type": "text", "text": f"<user_query>\n{SCENE_ASK}\n</user_query>"}]}}]
     else:
         env = {"ANTIGRAVITY_APP_DATA_DIR": str(tmp / "agy")}
         path = tmp / "agy" / "brain" / SCENE_SID / ".system_generated" / "logs" / "transcript_full.jsonl"
@@ -782,6 +786,7 @@ def _write_scene(cli: str, tmp: Path) -> tuple[dict[str, str], Path, list[dict]]
 
 
 # What each CLI's injected record becomes, and the names it gives its shell tool and its question tool.
+# Grok's transcript has no results, turns or times: tests/test_chat_grok.py has its cases.
 SCENE_PER_CLI = {
     "claude": {"notice": ("task_notification", "Background task finished", "Re-arm the listener"), "tools": ["Bash", "Bash"]},
     "codex": {"notice": ("wake", "Agent notification", "1 new mailbox message(s) for Mars. Run `msg check`."), "tools": ["exec", "exec_command"]},
@@ -808,7 +813,7 @@ class TestChatAdaptersTable(unittest.TestCase):
         return _parse_chat_lines(adapter.make_parser(), path.read_bytes()), path
 
     def test_scene_reads_the_same_for_every_cli(self) -> None:
-        self.assertEqual(sorted(SCENE_PER_CLI), sorted(CHAT_ADAPTERS), "every registered adapter is in the table")
+        self.assertEqual(sorted([*SCENE_PER_CLI, "grok"]), sorted(CHAT_ADAPTERS), "every registered adapter is in the table")
         for cli, per in SCENE_PER_CLI.items():
             with self.subTest(cli=cli), tempfile.TemporaryDirectory() as tmp:
                 events, _ = self._events(cli, Path(tmp))
@@ -1024,17 +1029,17 @@ class TestBridgeChatTailing(unittest.TestCase):
         self.assertEqual(target[0].cli, "claude")
         self.assertEqual(target[1], "s1")
 
-        # Codex and agy have an adapter too; a CLI without one and None return None.
-        for name, cli in (("B", "codex"), ("C", "agy")):
+        # Codex, agy and Grok have an adapter too; a CLI without one and None return None.
+        for name, cli in (("B", "codex"), ("C", "agy"), ("G", "grok")):
             got = self._bare_bridge({"name": name, "cli": cli, "host": None}, None)._chat_target(name)
             assert got is not None
             self.assertEqual((got[0].cli, got[1], got[2]), (cli, None, None))
-        self.assertIsNone(self._bare_bridge({"name": "E", "cli": "grok", "host": None}, None)._chat_target("E"))
+        self.assertIsNone(self._bare_bridge({"name": "E", "cli": "script", "host": None}, None)._chat_target("E"))
         # A member on another host: its transcript is there, so its host is told, and no path of it here.
         far = {"name": "D", "topic": "alpha", "cli": "claude", "host": "box"}
         got = self._bare_bridge(far, {"session_id": "s1", "transcript_path": "/x/s1.jsonl"})._chat_target("D")
         self.assertEqual(got, (CLAUDE_CHAT_ADAPTER, None, None, ("alpha", "box")))
-        self.assertIsNone(self._bare_bridge({**far, "cli": "grok"}, None)._chat_target("D"))
+        self.assertIsNone(self._bare_bridge({**far, "cli": "script"}, None)._chat_target("D"))
         self.assertIsNone(b_claude._chat_target(None))
 
     def test_read_transcript_slice_partial_and_symlink(self) -> None:

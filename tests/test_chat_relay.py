@@ -311,7 +311,8 @@ class TestServeChat(RelayCase):
                 serve_chat(self.store, self.config, topic, name)
         self.store.add_managed_member(topic="alpha", name="Plain", cli="grok", role="developer", cwd="/w",
                                       host="box", start_token="s")
-        with self.assertRaisesRegex(UsageError, "no chat view"):
+        with mock.patch("dasteam.managed.bridge.get_chat_adapter", return_value=None), \
+                self.assertRaisesRegex(UsageError, "no chat view"):
             serve_chat(self.store, self.config, "alpha", "Plain")
         env = {k: v for k, v in os.environ.items() if k != "DASTEAM_URL"}
         run = lambda *args: subprocess.run(

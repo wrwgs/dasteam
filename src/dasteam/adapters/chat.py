@@ -18,7 +18,10 @@ Each adapter provides two things only:
      input box. Only for text that would show as a `user` event.
    - `{"kind": "turn", "state": "start" | "end", "ts": float | None}`: the CLI began or finished a turn.
 
-Claude Code, Codex and agy are registered; any other CLI returns None from `get_chat_adapter`.
+Grok Build's transcript has no results and no turn ends: its adapter also reads the session's other
+files (`SessionReader`).
+
+Claude Code, Codex, agy and Grok Build are registered; any other CLI returns None from `get_chat_adapter`.
 """
 
 from __future__ import annotations
@@ -28,14 +31,16 @@ import json
 import os
 import re
 import stat
+import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
 from ..levels import clean_effort
+from . import grok
 from .base import MODEL_NAME_RE
 from .screen import strip_ansi
 
@@ -471,7 +476,7 @@ def _parse_ask(inp: Any, *, cli: str) -> list[dict[str, Any]]:
             break
         if not isinstance(raw_q, Mapping):
             continue
-        question = _clean_ask_text(raw_q.get("question"), ASK_QUESTION_MAX)
+        question = _clean_ask_text(raw_q.get("prompt" if cli == "grok" else "question"), ASK_QUESTION_MAX)
         if not question:
             continue
         if cli == "claude":
@@ -480,6 +485,9 @@ def _parse_ask(inp: Any, *, cli: str) -> list[dict[str, Any]]:
         elif cli == "agy":
             header = ""
             multi = bool(raw_q.get("is_multi_select", False))
+        elif cli == "grok":
+            header = ""
+            multi = bool(raw_q.get("allow_multiple", False))
         else:
             continue
         raw_opts = raw_q.get("options")
@@ -488,7 +496,7 @@ def _parse_ask(inp: Any, *, cli: str) -> list[dict[str, Any]]:
             for raw_opt in raw_opts:
                 if len(options) >= ASK_MAX_OPTIONS:
                     break
-                if cli == "claude" and isinstance(raw_opt, Mapping):
+                if cli in ("claude", "grok") and isinstance(raw_opt, Mapping):
                     label = _clean_ask_text(raw_opt.get("label"), ASK_LABEL_MAX)
                     desc = _clean_ask_text(raw_opt.get("description"), ASK_DESC_MAX)
                 elif cli == "agy" and isinstance(raw_opt, str):
@@ -728,6 +736,20 @@ class _RecordParser:
         return self._parse_record(rec)
 
 
+class SessionReader:
+    """What a CLI records of a session outside its transcript. A new one is made whenever the
+    transcript is read again from its start."""
+
+    def read(self, more: bool) -> list[dict[str, Any]]:
+        """The chat events since the last call, which follow those of the transcript; `more`: the
+        transcript had some. The first call gives the results and the state that its history needs."""
+        raise NotImplementedError
+
+    def context(self) -> dict[str, Any] | None:
+        """As `ContextMeter.value`."""
+        raise NotImplementedError
+
+
 @dataclass(frozen=True)
 class ChatAdapter:
     """Adapter seam for reading a CLI session's transcript as common chat events.
@@ -753,6 +775,10 @@ class ChatAdapter:
 
     `make_meter()` returns a `ContextMeter`, which reads the context's fill from the same records, and
     `make_usage(model, effort)` a `UsageReader`, which reads what each reply cost in tokens.
+
+    For a CLI whose transcript leaves things out, `open_session(transcript)` returns a `SessionReader`,
+    which also gives the context's fill, and `session_usage(transcript, effort)` all the session's
+    usage; both read other files of the session.
     """
 
     cli: str
@@ -764,6 +790,8 @@ class ChatAdapter:
     make_usage: Callable[[str | None, str | None], UsageReader]
     answer_keys: Callable[[Any, Any], list[str] | None] = _no_answer_keys
     ask_key_spec: Mapping[str, Any] | None = None
+    open_session: Callable[[Path], SessionReader] | None = None
+    session_usage: Callable[[Path, str | None], list[Usage]] | None = None
 
     def supports_ask(self, ask: Any) -> bool:
         """True when `ask` has a verified key sequence for this CLI."""
@@ -803,10 +831,18 @@ class ContextMeter:
         return {"tokens": self.tokens, "window": self.window, "compact_at": self.seen or self.usual, "about": self.seen is None}
 
 
+class NoContextMeter(ContextMeter):
+    """For a CLI whose transcript has no figure."""
+
+    def feed(self, rec: dict[str, Any]) -> None:
+        pass
+
+
 @dataclass(frozen=True)
 class Usage:
     """The tokens of one model request, each counted once: `new` input, input read from the cache, input
-    written to it (for an hour: `written_1h`), and output with its reasoning."""
+    written to it (for an hour: `written_1h`), and output with its reasoning. Where a CLI records only
+    sums, of `requests` requests."""
 
     at: float
     model: str | None
@@ -816,6 +852,7 @@ class Usage:
     written: int
     written_1h: int
     out: int
+    requests: int = 1
 
 
 class UsageReader:
@@ -1732,10 +1769,187 @@ AGY_CHAT_ADAPTER = ChatAdapter(
     ask_key_spec=_AGY_ASK_KEYS,
 )
 
+# --- Grok Build: the transcript its agent host writes, and the session's own files ----------------
+
+_GROK_QUERY_RE = re.compile(r"<user_query>\n?(.*?)\n?</user_query>", re.DOTALL)
+_GROK_TIME_RE = re.compile(r"<timestamp>\w+, (\w{3} \d{1,2}, \d{4}, \d{1,2}:\d{2} [AP]M) \(UTC(?:([+-])(\d{1,2})(?::(\d{2}))?)?\)</timestamp>")
+_GROK_EXIT_RE = re.compile(r"\Aexit: (\d+)\b")
+# Grok Build puts this ahead of what it kept when it compacts.
+_GROK_COMPACTED = "<available_subagent_types>"
+# Documented: it compacts by itself at 85 % of the window (`[session] auto_compact_threshold_percent`).
+_GROK_COMPACTS_AT = 0.85
+
+
+def grok_transcript_root() -> Path:
+    """The directory with Grok Build's transcripts, one directory per working directory."""
+    return grok.agent_host_dir() / "projects"
+
+
+def grok_find_transcript(session_id: str | None = None, known_path: str | None = None) -> Path | None:
+    """The validated real path of a session's transcript, `<directory>/agent-transcripts/<id>/<id>.jsonl`,
+    or None. Found from the id: the directory's name is made from the working directory, not reversibly."""
+    root_real = _resolved_root(grok_transcript_root())
+    sid = _clean_session_id(session_id)
+    if root_real is None or not sid:
+        return None
+    try:
+        with os.scandir(root_real) as it:
+            places = [Path(e.path) / "agent-transcripts" / sid / f"{sid}.jsonl" for e in it if e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return None
+    found = [p for place in places if (p := _is_safe_regular_under(place, root_real)) is not None]
+    return max(found, key=lambda p: p.stat().st_mtime, default=None)
+
+
+def _grok_ts(text: str) -> float | None:
+    """When a message was sent. The transcript has the minute; this is its last second, or now within
+    it, so that a message is never dated before the page sent it."""
+    m = _GROK_TIME_RE.search(text)
+    if not m:
+        return None
+    try:
+        at = datetime.strptime(m.group(1), "%b %d, %Y, %I:%M %p").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+    offset = int(m.group(3) or 0) * 3600 + int(m.group(4) or 0) * 60
+    at += offset if m.group(2) == "-" else -offset
+    return max(at, min(at + 59, time.time()))
+
+
+class GrokChatParser:
+    """Converts the records of a Grok Build transcript into common chat events.
+
+    They have the messages and the calls, no results and no turn ends, and only the user's have a time:
+    `GrokSession` reads the rest. After a compaction the last message is there a second time."""
+
+    def __init__(self) -> None:
+        self._asked: str | None = None
+        self._compacted = False
+
+    def feed(self, rec: dict[str, Any]) -> list[dict[str, Any]]:
+        message = rec.get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        blocks = [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+        if rec.get("role") == "user":
+            return self._user("\n".join(str(b.get("text") or "") for b in blocks if b.get("type") == "text"))
+        if rec.get("role") != "assistant":
+            return []
+        self._compacted = False
+        events: list[dict[str, Any]] = []
+        for b in blocks:
+            if b.get("type") == "text" and str(b.get("text") or "").strip():
+                events.append({"kind": "assistant", "text": str(b["text"]).strip(), "ts": None})
+            elif b.get("type") == "tool_use":
+                name, args = str(b.get("name") or "tool"), b.get("input")
+                ask = _parse_ask(args, cli="grok") if name == "AskQuestion" else []
+                events.append({
+                    "kind": "tool_call",
+                    "id": str(b.get("id") or ""),
+                    "name": name,
+                    "summary": _one_line(ask[0]["question"]) if ask else _tool_summary(name, args),
+                    "input": _format_tool_input(args),
+                    "ts": None,
+                    "waiting": name == "AskQuestion",
+                    **({"ask": ask} if ask else {}),
+                })
+        return events
+
+    def _user(self, text: str) -> list[dict[str, Any]]:
+        ts = _grok_ts(text)
+        if text.startswith(_GROK_COMPACTED):
+            self._compacted = True
+            return [_compaction_event("", ts)]
+        found = _GROK_QUERY_RE.search(text)
+        asked = found.group(1) if found else _GROK_TIME_RE.sub("", text).strip()
+        repeated = self._compacted and asked == self._asked
+        self._asked, self._compacted = asked, False
+        return [] if repeated else _parse_user_text(asked, ts)
+
+
+class GrokSession(SessionReader):
+    """Tool results, turns, compactions and the context's fill, from the session's own files."""
+
+    def __init__(self, transcript: Path) -> None:
+        self._files = grok.session_files(transcript)
+        self._running: bool | None = None
+        self._compactions = self._files.compactions()
+
+    def read(self, more: bool) -> list[dict[str, Any]]:
+        first, now = self._running is None, time.time()
+        running = self._files.running()
+        events: list[dict[str, Any]] = []
+        for r in self._files.new_results():
+            code = _exit_code(r.text, _GROK_EXIT_RE)
+            events.append({"kind": "tool_result", "tool_use_id": r.call_id, "content": _truncate(r.text, TOOL_RESULT_MAX),
+                           "is_error": r.is_error or code is not None, "exit": code, "ts": None if first else now})
+        compactions = self._files.compactions()
+        if compactions > self._compactions:
+            events.append(_compaction_event("", now))
+        self._compactions = compactions
+        # A reply that is read once its turn has ended would look like a new turn: the end follows it.
+        if running != self._running or (more and not running):
+            at = self._files.last_active() if first else now
+            events.append({"kind": "turn", "state": "start" if running else "end", "ts": at})
+        self._running = running
+        return events
+
+    def context(self) -> dict[str, Any] | None:
+        if self._files.context is None:
+            return None
+        tokens, window = self._files.context
+        return {"tokens": tokens, "window": window, "compact_at": int(window * _GROK_COMPACTS_AT), "about": True}
+
+
+def grok_session_usage(transcript: Path, effort: str | None) -> list[Usage]:
+    """What each turn cost, from the session's `usage.json`; a turn counts at its end. `inputTokens`
+    includes the tokens read from and written to the cache, `outputTokens` the reasoning."""
+    try:
+        turns = json.loads((grok.session_files(transcript).directory / "usage.json").read_bytes())["turns"]
+    except (OSError, KeyError, TypeError, ValueError):
+        return []
+    out: list[Usage] = []
+    for turn in turns if isinstance(turns, list) else []:
+        at = _iso_ts(turn.get("endedAt")) if isinstance(turn, dict) else None
+        models = turn.get("modelUsage") if at is not None else None
+        for model, used in models.items() if isinstance(models, dict) else ():
+            if at is None or not isinstance(used, dict) or not MODEL_NAME_RE.fullmatch(model):
+                continue
+            cached, written = _count(used.get("cachedReadTokens")) or 0, _count(used.get("cacheCreationTokens")) or 0
+            out.append(Usage(at, model, clean_effort(effort), max(0, (_count(used.get("inputTokens")) or 0) - cached - written),
+                             cached, written, 0, _count(used.get("outputTokens")) or 0, requests=_count(used.get("modelCalls")) or 1))
+    return out
+
+
+GROK_CHAT_ADAPTER = ChatAdapter(
+    cli="grok",
+    transcript_root=grok_transcript_root,
+    find_transcript=grok_find_transcript,
+    make_parser=GrokChatParser,
+    # Observed on Grok Build 2.0.15: a message entered while a turn runs is held, unrecorded, until the
+    # turn ends; all held arrive as one message. Enter on the empty box cancels the turn and sends them;
+    # with nothing held it does nothing. Ctrl-C cancels a turn (between turns, pressed twice, it quits);
+    # at a question it was not tried. Taking a message back was not tried either.
+    input={
+        "queues": True,
+        "queue_reported": False,
+        "send_now": {"keys": "\r"},
+        "held": {"until": "turn_end", "joined": True},
+        "edit": None,
+        "stop": {"keys": "\x03", "safe_on_prompt": False},
+        # Documented without a text.
+        "compact": {"command": "/compact", "text": False, "answers": False},
+    },
+    make_meter=NoContextMeter,
+    make_usage=UsageReader,
+    open_session=GrokSession,
+    session_usage=grok_session_usage,
+)
+
 CHAT_ADAPTERS: dict[str, ChatAdapter] = {
     "claude": CLAUDE_CHAT_ADAPTER,
     "codex": CODEX_CHAT_ADAPTER,
     "agy": AGY_CHAT_ADAPTER,
+    "grok": GROK_CHAT_ADAPTER,
 }
 
 
@@ -1759,6 +1973,11 @@ __all__ = [
     "agy_answer_keys",
     "agy_read_full_checkpoint",
     "agy_transcript_root",
+    "GROK_CHAT_ADAPTER",
+    "GrokChatParser",
+    "SessionReader",
+    "grok_find_transcript",
+    "grok_transcript_root",
     "claude_answer_keys",
     "claude_find_transcript",
     "claude_parse_record",

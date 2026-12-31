@@ -199,6 +199,7 @@ The popover's head shows the member's context in tokens (`228K tokens`), with th
 | Claude Code | the newest reply's `usage`: new, cache-read and cache-written input tokens; after a compaction, what it left | the largest automatic compaction seen, those of an idle session left out; else about 367K | by model family (the transcript does not name it) |
 | Codex | the newest `token_count` event's `last_token_usage.total_tokens` | about 90/95 of the window: its default limit is 90 % of the raw window, of which it reports 95 % | its `model_context_window` |
 | agy | the newest response's `input_tokens` and `cache_read_tokens` | the largest compaction seen that no `/compact` asked for; else about 513K | not reported |
+| Grok Build | the figure of its own header, from the session's database (`session.sqlite`) beside the transcript | about 85 % of the window, its default | from the same place |
 
 A running turn is not interrupted. The request shows in the chat view as a message not delivered yet, `Compacts when <Name>'s turn ends`, with **Cancel**; in the terminal view the menu's entry is **Cancel compact**. It also waits while the CLI asks something. The page holds it, so closing the card or the page drops it. Afterwards the transcript has its **Context compacted** line.
 
