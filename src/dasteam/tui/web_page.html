@@ -959,6 +959,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .member .name { font-size: 16.5px; }
   .tree .member .age, .member .mfree { font-size: 13px; } .member :is(.mphrase, .mstatus) { font-size: 14px; } .tree:has(.topen) span.mopen { width: 44px; }
   .member .fold { min-height: 44px; padding: 5px 12px; font-size: 14px; }
+  .teamhead > .tfold { min-height: 44px; min-width: 44px; } .teamhead .tarrow { font-size: 14px; }
   .state i { width: 10px; height: 10px; }
   .tree .member > .msub .fold { font-size: 14px; }
   .topen { width: 44px; height: 44px; border-radius: 8px; } .topen .tbtn-ico { width: 20px; height: 20px; }
@@ -1026,7 +1027,12 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 .taddbtn.bad { border-color: var(--red); color: var(--red); }
 .taddbtn .tbtn-ico { display: block; width: 14px; height: 14px; flex: none; }
 .teamhead { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 2px 8px; border-radius: 5px; background: color-mix(in srgb, var(--text) 8%, var(--panel)); }
-.teamhead > .team { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.teamhead > .tfold { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; margin: 0; padding: 0; border: 0; background: none; font: inherit; color: var(--muted); text-align: left; cursor: pointer; }
+.teamhead > .tfold:hover { color: var(--text); }
+.tfold > .tarrow { flex: none; width: 1em; font-size: 11px; }
+.tfold > .team { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.teamhead > .tneeds { flex: none; margin-left: auto; display: flex; gap: 8px; font-size: 11.5px; color: var(--text); white-space: nowrap; }
+.teamhead > .tneeds + .tcount { margin-left: 0; }
 .teamhead > .tcount { flex: none; margin-left: auto; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
 /* Add member: a popup, as it is seldom used (the Model card's frame). */
 #addcard { display: none; position: fixed; z-index: 4; top: 64px; right: 16px; width: min(560px, calc(100vw - 32px));
@@ -1772,7 +1778,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <script>
 "use strict";
 const HIST = 180;
-const ui = { topic: null, openJobs: new Set(), modelWin: "hour", tokenSpan: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set() };
+const ui = { topic: null, openJobs: new Set(), modelWin: "hour", tokenSpan: "hour", modelMachines: false, modelDetails: false, openKids: new Set(), openAsleep: new Set(), foldedTeams: new Set() };
 const memo = {};
 // Re-render a section only when what it shows changed (keeps text selections and scroll).
 function section(name, data, fn) {
@@ -1850,6 +1856,8 @@ try { const t = topicRead(); if (t !== null) { ownTopic = true; ui.topic = t || 
 try { ui.openKids = new Set(JSON.parse(localStorage.getItem("dasteam-roster-open") || "[]")); } catch (e) {}
 // The managed teams whose asleep members this browser shows (by topic); the others' are folded.
 try { ui.openAsleep = new Set(JSON.parse(localStorage.getItem("dasteam-roster-asleep") || "[]")); } catch (e) {}
+// The teams this browser folded to their heading in the Team card (by topic); the others are open.
+try { ui.foldedTeams = new Set(JSON.parse(localStorage.getItem("dasteam-roster-folded") || "[]")); } catch (e) {}
 
 // Settings from [web] in config.toml, sent with every snapshot.
 let applied = "";
@@ -4057,7 +4065,8 @@ const rosterView = { tree: null, teams: new Map(), items: new Map() };
 // root entry to its member's card in the first of its teams that is one of them, and a member that
 // no entry leads to (stopped, or never joined) has an entry of its own, after the others. A managed
 // member whose CLI does not run (`memberAsleep`) is dimmed and folded with the team's others at the
-// end of the team, under a toggle that this browser opens (ui.openAsleep). The tree is keyed: a
+// end of the team, under a toggle that this browser opens (ui.openAsleep). A team this browser folded
+// (ui.foldedTeams) is its heading only, with what needs a look among its rows (teamNeeds). The tree is keyed: a
 // re-render keeps each team's node and each member's top-level item, and moves only those whose place
 // changed, so nothing flickers.
 function renderRoster(s) {
@@ -4138,11 +4147,16 @@ function renderRoster(s) {
   setChildren(tree, [...teams].map(([t, list]) => {
     const tn = kept(rosterView.teams, t, () => {
       const label = nameToken(t || "(no team)", { class: "team" }, "div");
-      return { node: el("div", { class: "teamnode" }), label, count: el("span", { class: "tcount" }), head: el("div", { class: "teamhead" }, label), list: el("ul", { class: "kids" }) };
+      const arrow = el("span", { class: "tarrow", "aria-hidden": "true" });
+      const btn = el("button", { type: "button", class: "tfold", onclick: () => toggleTeam(t) }, arrow, label);
+      return { node: el("div", { class: "teamnode" }), arrow, btn, count: el("span", { class: "tcount" }), head: el("div", { class: "teamhead" }, btn), list: el("ul", { class: "kids" }) };
     });
+    const folded = ui.foldedTeams.has(t);
+    tn.arrow.textContent = folded ? "▸" : "▾";
+    tn.btn.setAttribute("aria-expanded", String(!folded));
     const awake = list.filter(n => !(card(n) && card(n).asleep)), sleepers = list.filter(n => card(n) && card(n).asleep);
     let fold = [];
-    if (sleepers.length) {
+    if (sleepers.length && !folded) {
       const key = "asleep:" + t, open = ui.openAsleep.has(t), words = `${sleepers.length} asleep`;
       const b = el("button", { type: "button", class: "fold", "aria-expanded": String(open), "aria-label": words,
         title: open ? "fold the members whose CLI does not run" : "show the members whose CLI does not run",
@@ -4153,13 +4167,15 @@ function renderRoster(s) {
       setChildren(it.node, [el("div", { class: "member asleepfold" }, el("div", { class: "line" }, b))]);
       fold = [it.node, ...(open ? sleepers.map(li) : [])];
     }
-    const shells = teamShells(t, tn);
-    setChildren(tn.list, [...awake.map(li), ...fold, shells && shells.row]);
+    if (!folded) {
+      const shells = teamShells(t, tn);
+      setChildren(tn.list, [...awake.map(li), ...fold, shells && shells.row]);
+    }
     // The heading counts the team's members and the free slots its rows show.
     const free = awake.reduce((a, n) => a + memberFree(n.r), 0);
     tn.count.textContent = `${list.length} member${list.length === 1 ? "" : "s"}` + (free ? ` · ${free} free` : "");
-    setChildren(tn.head, [tn.label, tn.count]);
-    setChildren(tn.node, [tn.head, tn.list]);
+    setChildren(tn.head, [tn.btn, folded ? teamNeeds(awake, card) : null, tn.count]);
+    setChildren(tn.node, [tn.head, folded ? null : tn.list]);
     return tn.node;
   }));
   for (const map of [rosterView.teams, rosterView.items]) for (const [k, x] of map) if (!x.used) map.delete(k);
@@ -4169,6 +4185,21 @@ function renderRoster(s) {
     const row = rows.get(focusRow[0]), b = focusRow[1] ? row.querySelector(focusRow[1]) : row;
     if (b) b.focus();
   }
+}
+// What a folded team hides that needs a look, for its heading: the number of its members, sub-agents
+// included, whose CLI is down and of those that wait for an answer in the terminal, each after the
+// status dot its rows have; null when there is none. `nodes`: its awake members; `card`: a node's terminal card.
+function teamNeeds(nodes, card) {
+  let down = 0, needs = 0;
+  const count = n => {
+    const c = card(n);
+    if (n.r.down_text) down++; else if (c && c.chatWaiting) needs++;
+    n.kids.forEach(count);
+  };
+  nodes.forEach(count);
+  const sign = (n, cls, say) => n ? el("span", { class: "state " + cls, role: "img", title: say, "aria-label": say }, el("i"), String(n)) : null;
+  return down || needs ? el("span", { class: "tneeds" }, sign(down, "is-down", `${down} down`),
+    sign(needs, "is-needs", `${needs} waiting for an answer in the terminal`)) : null;
 }
 // A managed team's plain shells, apart from its members (they are none): after the members an item (`row`)
 // of their list with an entry per shell, whose click brings its card into view; no item without a shell.
@@ -4200,6 +4231,15 @@ function toggleAsleep(topic) {
   const here = new Set((snap ? snap.managed || [] : []).map(t => t.topic));
   for (const t of ui.openAsleep) if (!here.has(t)) ui.openAsleep.delete(t);
   try { localStorage.setItem("dasteam-roster-asleep", JSON.stringify([...ui.openAsleep])); } catch (e) {}
+  render();
+}
+// Fold a team to its heading in the Team card, or open it, and keep the choice in this browser, for
+// the teams there are now.
+function toggleTeam(topic) {
+  if (ui.foldedTeams.has(topic)) ui.foldedTeams.delete(topic); else ui.foldedTeams.add(topic);
+  const here = new Set([...(snap ? snap.roster || [] : []).map(r => (r.topics || [])[0] || ""), ...(snap ? snap.managed || [] : []).map(t => t.topic)]);
+  for (const t of ui.foldedTeams) if (t !== topic && !here.has(t)) ui.foldedTeams.delete(t);
+  try { localStorage.setItem("dasteam-roster-folded", JSON.stringify([...ui.foldedTeams])); } catch (e) {}
   render();
 }
 
@@ -11832,7 +11872,7 @@ function render() {
   const managed = term.teams.map(t => [t.topic, t.members.map(m => [m.name, m.role, m.cli, m.model, m.host, m.limits, sessionText(m), memberAsleep(m),
     !!term.cards.get(termId(t.topic, m.name.toLowerCase()))?.open]),
     (t.shells || []).map(x => x.name).filter(n => term.cards.has(termId(t.topic, "_" + n)))]);  // the shells with a card (none closed here)
-  section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], managed], () => renderRoster(s));
+  section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], [...ui.foldedTeams], managed], () => renderRoster(s));
   section("alerts", [s.alerts, !!(s.can_clear_alerts && s.token), Math.floor(s.t / 60)], () => renderAlerts(s));
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
