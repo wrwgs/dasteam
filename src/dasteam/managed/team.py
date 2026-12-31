@@ -47,6 +47,7 @@ from ..util import (
     validate_agent,
     validate_topic,
 )
+from .models import can_list, live_models, remote_live_models, resolve_model
 from .tmux import SOCKET, Tmux, team_socket
 
 # Set by `dasteam managed run` for the CLI of a member: `<topic>/<name>`.
@@ -345,6 +346,8 @@ class Managed:
         self.topic = topic.lower() if topic else None
         # Runs a CLI's one-prompt model call (`run_model`): the name of a blank add.
         self.ask_model = ask_model or run_model
+        # The live models of (cli, gateway, execution host); the bridge sets its own, which keeps answers.
+        self.list_models: Callable[[str, str | None, str | None], list[str]] = self._list_models
         # Reads the status of a thread in the host's shared server (Codex's control socket).
         self.thread_status = thread_status or codex.thread_status
         self.grace_s = grace_s
@@ -839,7 +842,9 @@ class Managed:
         (see `_move`); with `move=True`, a member of another managed team of this host or a
         retired/stopped member with a local conversation on `cli` is moved here and resumed
         without starting fresh. `say` reports each step of a move. A blank `name` (None or empty):
-        the model of `cli` names the new member in the theme of the team's names (`_register_proposed`)."""
+        the model of `cli` names the new member in the theme of the team's names (`_register_proposed`).
+        A short `model` is resolved against the live list first (`resolve_model`): the member has the full
+        name, and the answer the given one as `model_asked` (None: `model` was taken as given)."""
         name = root_name(name) if (name or "").strip() else None
         role = normalize_role(role)
         norm_offers = normalize_offers(offers)
@@ -889,6 +894,9 @@ class Managed:
             kept = {"offers_by": from_member["offers_by"]} if from_member.get("offers_by") else {}
         else:
             kept = {}
+        asked, model = model, self.full_model(model, cli, proxy or None, host)
+        if model != asked:
+            say(f"model {asked} -> {model}")
         self._need_server(team, start_server)
         fields: dict[str, Any] = {"cli": cli, "role": role, "cwd": str(path), "model": model or None,
                                   "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None,
@@ -950,10 +958,21 @@ class Managed:
             self.store.remove_managed_member(topic=from_team["topic"], name=from_member["name"])
             say(f"{member['name']}: removed from managed team {from_team['topic']}")
         moved = running is not None or (move and last is not None)
-        out = {**external_member(member), "moved": moved, "named": name is None}
+        out = {**external_member(member), "moved": moved, "named": name is None,
+               "model_asked": asked if model != asked else None}
         if from_team is not None:
             out["from_team"] = from_team["topic"]
         return out
+
+    def _list_models(self, cli: str, proxy: str | None, host: str | None) -> list[str]:
+        return remote_live_models(host, cli, proxy) if host else live_models(self.config.managed, cli, proxy)
+
+    def full_model(self, model: str | None, cli: str, proxy: str | None, host: str | None) -> str | None:
+        """`model` as the live list of the host the member runs on names it (`resolve_model`). Nothing
+        is asked without a model, or for a CLI that has no list without a gateway."""
+        if not model or not can_list(cli, proxy):
+            return model
+        return resolve_model(model, self.list_models(cli, proxy, host))
 
     # -- naming a member --------------------------------------------------------------------
 

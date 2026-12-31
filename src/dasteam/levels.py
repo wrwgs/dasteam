@@ -4,9 +4,9 @@
 """Levels: what work a session can be given, from the model it runs on and its reasoning effort.
 
 The table (`[levels]` in the config, else `DEFAULT_LEVELS`) is authoritative: each level lists
-entries `model` or `model@effort`. An entry's model matches a session's model as a substring,
-case ignored; its effort, when it names one, must equal the session's. The most specific match
-wins: an entry with an effort before one without, then the longer model substring, then the
+entries `model` or `model@effort`. An entry's model matches a session's model as whole parts of it
+(`has_part`: `sol` is in `gpt-6.2-sol`, not in `solar-1`), case ignored; its effort, when it names one, must equal the session's. The most specific match
+wins: an entry with an effort before one without, then the longer model name, then the
 higher level. A session whose model no entry matches has the level it declared (`msg join
 --level`), else none.
 
@@ -53,6 +53,20 @@ def clean_effort(effort: Any) -> str | None:
     return e if e in EFFORTS else None
 
 
+def has_part(model: str, short: str) -> bool:
+    """Whether `short` is one or more whole consecutive parts of the name `model`, case ignored. The
+    parts are what dashes, dots, slashes and any other character but letters and digits separate."""
+    model, short = model.lower(), short.lower()
+    at = model.find(short) if short else -1
+    while at >= 0:
+        end = at + len(short)
+        if not (at and model[at - 1].isalnum() and short[0].isalnum()) and not (
+                end < len(model) and model[end].isalnum() and short[-1].isalnum()):
+            return True
+        at = model.find(short, at + 1)
+    return False
+
+
 def effort_in_model(model: str | None) -> str | None:
     """The effort a model name carries at its end (`Gemini 4 Neon (Medium)` -> medium), else None."""
     m = _NAME_EFFORT_RE.search(model or "")
@@ -61,7 +75,7 @@ def effort_in_model(model: str | None) -> str | None:
 
 @dataclass(frozen=True)
 class LevelTable:
-    # (level, model substring in lower case, effort or None), as configured.
+    # (level, model name or part of one in lower case, effort or None), as configured.
     entries: tuple[tuple[int, str, str | None], ...]
 
     @classmethod
@@ -99,7 +113,7 @@ class LevelTable:
         effort = clean_effort(effort) or effort_in_model(model)
         best: tuple[bool, int, int] | None = None
         for lv, sub, eff in self.entries:
-            if sub in name and (eff is None or eff == effort):
+            if has_part(name, sub) and (eff is None or eff == effort):
                 rank = (eff is not None, len(sub), lv)
                 best = rank if best is None or rank > best else best
         return best[2] if best else None

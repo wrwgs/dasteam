@@ -27,7 +27,7 @@ os.environ["DASTEAM_CGROUP"] = "off"
 
 
 class TestLevelTable(unittest.TestCase):
-    def test_default_table_matches_the_model_by_substring_case_ignored(self) -> None:
+    def test_default_table_matches_whole_parts_of_the_model_case_ignored(self) -> None:
         t = LevelTable.from_config(None)
         self.assertEqual(t.levels(), [8, 7, 6, 5, 4])
         self.assertEqual(t.level_of("claude-fable-5-2"), 8)
@@ -40,6 +40,10 @@ class TestLevelTable(unittest.TestCase):
         self.assertEqual(t.level_of("terra-2"), 4)
         self.assertIsNone(t.level_of("claude-haiku-5-5"))  # unknown: no level
         self.assertIsNone(t.level_of(None))
+        self.assertEqual(t.level_of("vendor/kimi.k3"), 5)
+        self.assertEqual(t.level_of("claude-opus-5-5[1m]"), 6)
+        self.assertIsNone(t.level_of("solar-1"))  # `sol` is no whole part of it
+        self.assertEqual(t.level_of("solar-sol"), 5)
 
     def test_the_most_specific_entry_wins(self) -> None:
         t = LevelTable.from_config({"L6": ["opus"], "L7": ["opus@max"], "L5": ["sonnet", "claude-sonnet-5-5@max"],
@@ -48,7 +52,7 @@ class TestLevelTable(unittest.TestCase):
         self.assertEqual(t.level_of("claude-opus-5-5", "high"), 6)  # another effort: the model-only row
         self.assertEqual(t.level_of("claude-opus-5-5", None), 6)  # unknown effort: the model-only row
         self.assertEqual(t.level_of("claude-opus-5-5", "bogus"), 6)
-        self.assertEqual(t.level_of("claude-sonnet-5-5", "high"), 8)  # the longer model substring
+        self.assertEqual(t.level_of("claude-sonnet-5-5", "high"), 8)  # the longer model name
         self.assertEqual(t.level_of("claude-sonnet-5-5", "max"), 5)  # an effort row before any model-only row
         # The effort an agy model name carries counts as its effort.
         g = LevelTable.from_config({"L6": ["neon"], "L7": ["neon@high"]})

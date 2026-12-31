@@ -5183,7 +5183,7 @@ async function termPost(path, body) {
   const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json", "X-Dasteam-Token": snap.token },
                                 body: JSON.stringify(body) });
   const res = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(res.error || r.statusText), { status: r.status });
+  if (!r.ok) throw Object.assign(new Error(res.error || r.statusText), { status: r.status, choices: res.choices });
   return res;
 }
 async function termGet(path, params) {
@@ -11484,7 +11484,8 @@ function offerModel(id) {
 }
 // The model field: free text (empty: the CLI's default) with suggestions under it while it has the
 // focus, narrowed by what is typed. A suggestion is taken with a click, or with the arrow keys and
-// Enter; Escape closes the list and leaves the popup open. Nothing is checked against the list.
+// Enter; Escape closes the list and leaves the popup open. The host resolves a short name
+// when the member is added (`submitAdd` shows the choices when several models have it).
 function addModelField(a, input) {
   const pick = id => { a.f.model.value = id; a.modelsOpen = false; addModelsRender(a); };
   a.modelPick = pick;
@@ -11655,12 +11656,17 @@ async function submitAdd(a) {
     return res;
   }, {
     group: a.choice ? [a.choice] : [],
-    done: res => `Added member${res?.name ? " " + res.name : body.name ? " " + body.name : ""} to ${a.team.topic}`,
+    done: res => `Added member${res?.name ? " " + res.name : body.name ? " " + body.name : ""} to ${a.team.topic}${res?.model_asked ? ` (model ${res.model_asked} → ${res.model})` : ""}`,
     onError: e => {
       const error = String(e.message || e);
       // A snapshot may have retired this form while the bridge was adding the member.
       if (!a.form.isConnected) window.alert(`Could not add a member to ${a.team.topic}: ${error}`);
-      else { a.note.className = "tnote bad"; a.note.textContent = error; }
+      else {
+        a.note.className = "tnote bad"; a.note.textContent = error;
+        // A short model name of several models: a click on one puts it in the field.
+        if (Array.isArray(e.choices)) a.note.append(...e.choices.flatMap(id => [" ", el("button", { type: "button", class: "mono", text: id,
+          onclick: () => { f.model.value = id; a.note.className = "muted"; a.note.textContent = ""; } })]));
+      }
     },
   });
 }
