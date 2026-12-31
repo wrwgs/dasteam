@@ -996,7 +996,7 @@ class Managed:
         argv = adapter(cli).ask_argv(name_prompt(topic, names, rejected), model=model, proxy=proxy)
         env = {k: v for k, v in without_agent_identity(self.env).items() if k != MANAGED_ENV}
         with tempfile.TemporaryDirectory(prefix="dasteam-name-") as cwd:
-            return self.ask_model(argv, env, cwd, NAME_TIMEOUT_S)
+            return adapter(cli).answer(self.ask_model(argv, env, cwd, NAME_TIMEOUT_S))
 
     # -- moving a running member ------------------------------------------------------------
 

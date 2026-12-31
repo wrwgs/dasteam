@@ -120,6 +120,14 @@ class TestStoreNames(unittest.TestCase):
                                                        cwd="/")["name"], "Zeus")
 
 
+class TestModelAnswer(unittest.TestCase):
+    def test_grok_narrates_before_its_answer(self) -> None:
+        out = "I'll check the team skill first.\n\nThe names look mythological.\n\nHermes\n"
+        self.assertEqual(adapter("grok").answer(out), "Hermes")
+        self.assertEqual(adapter("grok").answer(""), "")
+        self.assertEqual(adapter("claude").answer("two\nwords\n"), "two\nwords")
+
+
 @unittest.skipUnless(HAS_TMUX, "requires tmux")
 class TestBlankAdd(unittest.TestCase):
     def setUp(self) -> None:
