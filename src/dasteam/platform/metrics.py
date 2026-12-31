@@ -341,6 +341,20 @@ def _linux_proc_stat() -> tuple[int, int, int]:
     return busy, total, runq
 
 
+def shared_host_cores() -> int | None:
+    """The CPUs whose time the host's busy share (`HostMetrics.cpu_busy_pct`) is of: those `/proc/stat`
+    lists, which in a container are the whole machine's (or VM's), also under a CPU quota of its own.
+    None off Linux or where it cannot be read: the load beside this process's cgroup is then unknown."""
+    if sys.platform != "linux":
+        return None
+    try:
+        with open("/proc/stat", encoding="utf-8") as f:
+            cpus = sum(1 for line in f if line.startswith("cpu") and line[3:4].isdigit())
+    except (OSError, ValueError):
+        return None
+    return cpus or None
+
+
 def _linux_meminfo() -> dict[str, float]:
     out: dict[str, float] = {}
     try:

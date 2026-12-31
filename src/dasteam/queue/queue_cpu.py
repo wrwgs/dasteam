@@ -12,7 +12,12 @@ running shards' rates misses exactly those shards.
 
 from __future__ import annotations
 
+import math
 from typing import Callable
+
+# The time constant of the smoothed outside load: a burst of a few seconds barely moves the offer, a
+# load that stays is taken off it to two thirds after a minute.
+OUTSIDE_SMOOTH_S = 60.0
 
 
 class QueueCpuMeter:
@@ -56,3 +61,26 @@ class QueueCpuMeter:
         else:
             used = self._seen_s - prev[2]
         return max(0.0, used / (t - prev[0]))
+
+
+class OutsideLoad:
+    """The cores busy outside the queue, smoothed over `OUTSIDE_SMOOTH_S` (`[queues.<q>.worker]
+    dynamic_cores`). By the time between samples, not by their count: a worker's ticks are
+    irregular, since commands and finished shards wake it."""
+
+    def __init__(self, tau_s: float = OUTSIDE_SMOOTH_S) -> None:
+        self._tau_s = tau_s
+        self._last: tuple[float, float] | None = None  # (time, smoothed cores)
+
+    def update(self, t: float, cores: float | None) -> float | None:
+        """The smoothed load with the sample `cores` of the interval that ended at monotonic time `t`;
+        None, and started anew with the next sample, where there is no sample."""
+        if cores is None or not math.isfinite(cores):
+            self._last = None
+            return None
+        cores = max(0.0, cores)
+        if self._last is not None:
+            prev_t, prev = self._last
+            cores = prev + (1.0 - math.exp(-max(0.0, t - prev_t) / self._tau_s)) * (cores - prev)
+        self._last = (t, cores)
+        return cores

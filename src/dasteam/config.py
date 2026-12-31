@@ -127,7 +127,7 @@ REMOVED_QUEUE_KEYS = {
 @dataclass
 class WorkerSettings:
     """`[queues.<q>.worker]`: its presence makes this machine a build server of the queue, and
-    `checkout_limit` bounds its ready checkouts. The name and the machine data are `[machine]`'s
+    `checkout_limit` bounds its ready checkouts; `dynamic_cores` is how it offers its cores. The name and the machine data are `[machine]`'s
     (`machine`), whichever queue the worker serves."""
 
     present: bool = False
@@ -136,6 +136,11 @@ class WorkerSettings:
     cache_dirs: list[str] = field(default_factory=list)
     cache_cap: float | None = None
     checkout_limit: int | None = None
+    # On a machine shared with other work (Linux only): the worker offers its core limit less the cores
+    # busy outside the queue's shards, smoothed, at least `dynamic_cores_floor` and at most the limit
+    # (`scheduler.host_capacity`). Off, or where that load cannot be read: the ordinary budget.
+    dynamic_cores: bool = False
+    dynamic_cores_floor: float = 4.0
 
     def machine(self, machine: MachineConfig) -> None:
         """Take the machine's name and worker data (`[machine]`, or the older settings read in its stead)."""
@@ -728,7 +733,7 @@ def _worker_cfg(name: str, raw: Any) -> WorkerSettings:
         return WorkerSettings()
     if not isinstance(raw, dict):
         raise ValueError(f"worker must be a table [queues.{name}.worker]")
-    allowed = {"checkouts", "name", "cache_dirs", "cache_cap", "checkout_limit"}
+    allowed = {"checkouts", "name", "cache_dirs", "cache_cap", "checkout_limit", "dynamic_cores", "dynamic_cores_floor"}
     unknown = sorted(set(raw) - allowed)
     if unknown:
         raise ValueError(f"queues.{name}.worker: unsupported key {unknown[0]!r}; use only {sorted(allowed)}")
@@ -747,8 +752,12 @@ def _worker_cfg(name: str, raw: Any) -> WorkerSettings:
     limit = raw.get("checkout_limit")
     if limit is not None and ((type(limit) is not int) or limit < 0):
         raise ValueError(f"queues.{name}.worker.checkout_limit must be a nonnegative integer")
+    dynamic = _bool(name, "worker.dynamic_cores", raw.get("dynamic_cores", False))
+    floor = raw.get("dynamic_cores_floor", WorkerSettings.dynamic_cores_floor)
+    if type(floor) not in (int, float) or not math.isfinite(floor) or floor < 1:
+        raise ValueError(f"queues.{name}.worker.dynamic_cores_floor must be a finite number of cores >= 1")
     return WorkerSettings(present=True, **strings, cache_dirs=[os.path.expanduser(d) for d in dirs],
-                          cache_cap=cap, checkout_limit=limit)
+                          cache_cap=cap, checkout_limit=limit, dynamic_cores=dynamic, dynamic_cores_floor=float(floor))
 
 
 def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:

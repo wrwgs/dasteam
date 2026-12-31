@@ -35,7 +35,7 @@ from ..platform import singleton
 from ..platform.keepawake import KeepAwake
 from ..platform.containment import ContainmentBackend, backend_for_unit, select_containment_backend
 from ..platform.metrics import (DiskSpace, HostSampler, boot_id, cpu_seconds_readable, machine_metric_fields,
-                                mapped_file_sample, platform_id, process_table)
+                                mapped_file_sample, platform_id, process_table, shared_host_cores)
 from ..platform.process import started as process_started
 from ..platform.thermal import ThermalHistory
 from ..store.client import RemoteStore
@@ -44,7 +44,7 @@ from ..util import StoreBusy, UsageError, atomic_write_text, code_commit, host_n
 from . import archive, archive_link, attempt_files, cache_prune, checkouts, gittree, source
 from .bell import Bell, dispatcher_bell, ring, worker_bell
 from .capabilities import Prober
-from .queue_cpu import QueueCpuMeter
+from .queue_cpu import OutsideLoad, QueueCpuMeter
 from .runner import secret_env
 from .services import MachineServices
 from .speed import SpeedProbe
@@ -263,6 +263,7 @@ class QueueWorker:
         self._last_thrash_evict_t: float = 0.0
         self._protected_prev: tuple[float, float] | None = None
         self._queue_cpu = QueueCpuMeter(self.containment.queue_cpu_s)
+        self._outside_load = OutsideLoad()  # for `dynamic_cores`
         # Limits of this worker's queue cgroup it restored, by id, until the dispatcher, which logs
         # them as events, acknowledges them (`ack_limits`); ids are unique across restarts.
         self._limits_restored: dict[str, dict[str, str]] = {}
@@ -395,6 +396,16 @@ class QueueWorker:
         if prev is None or now <= prev[0]:
             return 0.0
         return max(0.0, (used - prev[1]) / (now - prev[0]))
+
+    def _dynamic_outside(self, t: float, busy_pct: float, queue_busy: float | None, services_busy: float) -> float | None:
+        """The smoothed cores busy outside the queue, with `dynamic_cores` set: everything on the
+        machine but the queue's shards and services, the protected agents too, which share its cores.
+        None, so that the ordinary budget holds, where it is off or the load is not known."""
+        if not self.qcfg.worker.dynamic_cores:
+            return None
+        cores = shared_host_cores()
+        known = cores is not None and queue_busy is not None
+        return self._outside_load.update(t, busy_pct / 100.0 * cores - queue_busy - services_busy if known else None)
 
     def _cpu_throttled_cores(self, now: float) -> float:
         used = self.containment.queue_cpu_throttled_s()
@@ -1037,6 +1048,7 @@ class QueueWorker:
         # What this worker's managed servers run is the queue's load too, though in no shard.
         queue_busy_cores += services_busy
         outside_busy = max(0.0, total_busy_cores - queue_busy_cores - protected_busy)
+        dynamic_outside = self._dynamic_outside(sample_t, metrics.cpu_busy_pct, queue_busy, services_busy)
         headroom = float(metrics.mem_headroom_gib or 0.0)
         queue_mem_room = self.containment.queue_mem_room_gib()
         queue_working_set = self.containment.queue_working_set_gib()
@@ -1045,7 +1057,8 @@ class QueueWorker:
             queue_priv = sum(float(u["mem_gib"]) for u in units_pub.values())
         cpu_budget, avail_room = host_capacity(self.qcfg, cores_effective=metrics.cores_effective,
                                                outside_busy_cores=outside_busy, mem_headroom_gib=headroom,
-                                               queue_mem_room_gib=queue_mem_room, services_busy_cores=services_busy)
+                                               queue_mem_room_gib=queue_mem_room, services_busy_cores=services_busy,
+                                               dynamic_outside_cores=dynamic_outside)
 
         mem_psi = self.containment.queue_mem_pressure()
         cg_kill_floor = min(self.qcfg.mem_kill_gib, 2.0, self.qcfg.mem_cgroup_reserve_gib * 0.5)
@@ -1137,6 +1150,8 @@ class QueueWorker:
             "secret_env": len(secret_env(os.environ, self.config.machine.drop_env, self.config.machine.pass_env)),
             "busy_cores": round(total_busy_cores, 2),  # the host's, the queue's included
             "outside_busy_cores": round(outside_busy, 2),
+            # What `dynamic_cores` took off the core limit; absent while the ordinary budget holds.
+            **({} if dynamic_outside is None else {"outside_smooth_cores": round(dynamic_outside, 2)}),
             "queue_busy_cores": round(queue_busy_cores, 2),
             "services_busy_cores": round(services_busy, 2),  # of the queue's: its managed servers'
             "throttled_cores": round(throttled_cores, 2),

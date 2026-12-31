@@ -247,7 +247,7 @@ In a tick of more than 1 s (`duration_ms`), `fn_ms` also has the parts of `plan_
 | After the plan | `starts`, `asks`, `withdrawals`, `failures` (of builds and of shards too large), `rolls_left` (the model's rolls due of the shards the plan left where they were) |
 | Within any of them | `estimates` (one call per shard and host asked, the memo's hits included), `events` (records appended to the event log) |
 
-Each entry of the `tick` event's `workers` gives that worker's host CPU as the worker measured it: `busy_cores` (the host's busy cores, the queue's included), `queue_busy` (the queue's own, shards that ended in the interval and the managed services included), `services_busy` (the managed services' part of `queue_busy`, off the CPU budget), `outside_busy` (beside the queue, less what cgroups give the agents first: the `outside_busy` of the CPU budget) and `cpu_throttled_cores`; a key is absent when the worker does not report it.
+Each entry of the `tick` event's `workers` gives that worker's host CPU as the worker measured it: `busy_cores` (the host's busy cores, the queue's included), `queue_busy` (the queue's own, shards that ended in the interval and the managed services included), `services_busy` (the managed services' part of `queue_busy`, off the CPU budget), `outside_busy` (beside the queue, less what cgroups give the agents first: the `outside_busy` of the CPU budget), `outside_smooth` (only while the worker offers its cores by `dynamic_cores`: the smoothed load outside the queue, the agents included, that its `cpu_budget` is less by) and `cpu_throttled_cores`; a key is absent when the worker does not report it.
 
 ### Attempt times
 
