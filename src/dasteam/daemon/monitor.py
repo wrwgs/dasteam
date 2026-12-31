@@ -673,20 +673,20 @@ class TeamMonitor:
             free = format_free(levels)
             dedup = f"member_capacity:{key}:{free}"
             capacity_keys.add(dedup)
-            fired.append(
-                self._emit_alert(
-                    kind="member_capacity",
-                    dedup_key=dedup,
-                    detail=(
-                        f"{m['agent']} has free slots {free}: a slot takes a task of its level or below "
-                        f"(status: {m['status']}). Assign work (`msg task add --to {m['agent']}`) or "
-                        f"answer `msg standby {m['agent']}`."
-                    ),
-                    teams=m["topics"],
-                    agent=key,
-                    owner=m["agent"] if m.get("role") == "manager" else None,
-                )
+            alert = self._emit_alert(
+                kind="member_capacity",
+                dedup_key=dedup,
+                detail=(
+                    f"{m['agent']} has free slots {free}: a slot takes a task of its level or below "
+                    f"(status: {m['status']}). Assign work (`msg task add --to {m['agent']}`) or "
+                    f"answer `msg standby {m['agent']}`."
+                ),
+                teams=m["topics"],
+                agent=key,
+                owner=m["agent"] if m.get("role") == "manager" else None,
             )
+            if not alert.get("suppressed"):
+                fired.append(alert)
 
         # 3d2. Unresponsive members: repeated background `msg wait` deliveries with no turn end,
         # reply, ack, check, or status update (e.g. a session stuck in a runaway tool loop).
