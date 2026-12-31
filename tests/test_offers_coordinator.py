@@ -320,6 +320,136 @@ class TestOffersStoreAndMigration(unittest.TestCase):
         mon.check_once()
         self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_capacity"], [])
 
+    def test_standby_covers_offers_total_and_holds_when_subagents_retire(self) -> None:
+        from dasteam.daemon.monitor import TeamMonitor
+
+        self.config.monitor["disk_alert_gib"] = 0
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(
+            topic="team", name="Wieland", cli="codex", role="developer", cwd=str(self.home),
+            offers={"opus": 2},
+        )
+        self.store.join_session(session_id="s-freya", agent="Freya", topics=["team"], cli="claude", role="manager")
+        self.store.join_session(session_id="s-w", agent="Wieland", topics=["team"], cli="codex", role="developer")
+        # Both offered slots are busy (computed free = 0) when standby is given.
+        self.store.join_session(
+            session_id="s-sub1", agent="Wieland.sub1", topics=["team"], cli="codex", model="claude-opus-5",
+        )
+        self.store.join_session(
+            session_id="s-sub2", agent="Wieland.sub2", topics=["team"], cli="codex", model="claude-opus-5",
+        )
+        self.store.set_standby(agent="Wieland", by="Freya")
+        sess = self.store.get_session(session_id="s-w")
+        self.assertEqual(sess["standby_free"], 2)
+
+        # Re-arming at 0 while busy keeps standby.
+        rearm = self.store.declare_free(agent="Wieland", free=0, session_id="s-w")
+        self.assertTrue(rearm["standby"])
+
+        # Both sub-agents retire: free returns to 2 == standby_free=2, so standby holds with no alert.
+        self.store.leave_session(session_id="s-sub1")
+        self.store.leave_session(session_id="s-sub2")
+        mon = TeamMonitor(self.store, self.config, manager="Freya", topic="team", mem_alert_gib=0.0,
+                          listener_grace_s=1e9)
+        mon.check_once()
+        rows = {r["agent"]: r for r in self.store.who(topic="team")}
+        self.assertTrue(rows["Wieland"]["standby"])
+        self.assertEqual(rows["Wieland"]["free_levels"], {6: 2})
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_capacity"], [])
+
+    def test_standby_survives_assignment_and_ends_on_task_close(self) -> None:
+        from dasteam.daemon.monitor import TeamMonitor
+
+        self.config.monitor["disk_alert_gib"] = 0
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(
+            topic="team", name="Saturn", cli="claude", role="member", cwd=str(self.home),
+            offers={"opus": 1},
+        )
+        self.store.join_session(session_id="s-mars", agent="Mars", topics=["team"], cli="claude", role="manager")
+        self.store.join_session(session_id="s-sat", agent="Saturn", topics=["team"], cli="claude", role="member")
+        self.store.join_session(
+            session_id="s-sub", agent="Saturn.w1", topics=["team"], cli="claude", model="claude-opus-5",
+        )
+        mon = TeamMonitor(self.store, self.config, manager="Mars", topic="team", mem_alert_gib=0.0,
+                          listener_grace_s=1e9)
+
+        # Standby holds across task assignment to Saturn.
+        self.store.set_standby(agent="Saturn", by="Mars")
+        t1 = self.store.add_task(topic="team", title="own task", owner="Saturn", assigner="Mars")
+        self.assertIsNotNone(self.store.get_session(session_id="s-sat")["standby_at"])
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_capacity"], [])
+
+        # Closing Saturn's task (done) ends standby.
+        self.store.update_task(task_id=t1["id"], state="done", actor="Saturn")
+        self.assertIsNone(self.store.get_session(session_id="s-sat")["standby_at"])
+
+        # Closing Saturn's task (cancelled) also ends standby.
+        self.store.set_standby(agent="Saturn", by="Mars")
+        t2 = self.store.add_task(topic="team", title="cancel me", owner="Saturn", assigner="Mars")
+        self.assertIsNotNone(self.store.get_session(session_id="s-sat")["standby_at"])
+        self.store.update_task(task_id=t2["id"], state="cancelled", actor="Mars")
+        self.assertIsNone(self.store.get_session(session_id="s-sat")["standby_at"])
+
+        # Closing a sub-agent's task ends the parent's standby.
+        self.store.set_standby(agent="Saturn", by="Mars")
+        t3 = self.store.add_task(
+            topic="team", title="sub task", owner="Saturn.w1", assigner="Saturn",
+            brief={"goal": "g", "done": "d", "cap": "30m"},
+        )
+        self.assertIsNotNone(self.store.get_session(session_id="s-sat")["standby_at"])
+        self.store.update_task(task_id=t3["id"], state="done", actor="Saturn.w1")
+        self.assertIsNone(self.store.get_session(session_id="s-sat")["standby_at"])
+
+        # Closing a PR-linked task via close_tasks_for_pr ends standby and alerts again.
+        self.store.leave_session(session_id="s-sub")
+        self.store.set_standby(agent="Saturn", by="Mars")
+        self.store.add_task(
+            topic="team", title="pr task", owner="Saturn", assigner="Mars",
+            pr="https://github.com/org/repo/pull/1",
+        )
+        self.store.close_tasks_for_pr(pr="https://github.com/org/repo/pull/1", actor="bot", note="merged")
+        self.assertIsNone(self.store.get_session(session_id="s-sat")["standby_at"])
+        mon.check_once()
+        self.assertEqual(
+            [a["dedup_key"] for a in self.store.list_alerts() if a["kind"] == "member_capacity"],
+            ["member_capacity:saturn:L6=1"],
+        )
+
+    def test_standby_kept_across_join_of_same_member(self) -> None:
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(
+            topic="team", name="Saturn", cli="claude", role="member", cwd=str(self.home),
+            offers={"opus": 2},
+        )
+        self.store.join_session(session_id="s-mars", agent="Mars", topics=["team"], cli="claude", role="manager")
+        self.store.join_session(session_id="s-sat-1", agent="Saturn", topics=["team"], cli="claude", role="member")
+        sb = self.store.set_standby(agent="Saturn", by="Mars")
+
+        # Re-join with a new session_id (replacing active session) keeps standby.
+        self.store.join_session(session_id="s-sat-2", agent="Saturn", topics=["team"], cli="claude", role="member")
+        s2 = self.store.get_session(session_id="s-sat-2")
+        self.assertEqual(s2["standby_at"], sb["standby_at"])
+        self.assertEqual(s2["standby_by"], "Mars")
+        self.assertEqual(s2["standby_free"], 2)
+
+        # Plain leave (state='retired') then re-join with a new session_id keeps standby.
+        self.store.leave_session(session_id="s-sat-2")
+        self.store.join_session(session_id="s-sat-3", agent="Saturn", topics=["team"], cli="claude", role="member")
+        s3 = self.store.get_session(session_id="s-sat-3")
+        self.assertEqual(s3["standby_at"], sb["standby_at"])
+        self.assertEqual(s3["standby_by"], "Mars")
+        self.assertEqual(s3["standby_free"], 2)
+
+        # Full retire (state='done') does NOT carry standby into a future join.
+        self.store.leave_session(session_id="s-sat-3", done_status="retired")
+        self.store.join_session(session_id="s-sat-4", agent="Saturn", topics=["team"], cli="claude", role="member")
+        s4 = self.store.get_session(session_id="s-sat-4")
+        self.assertIsNone(s4["standby_at"])
+        self.assertIsNone(s4["standby_by"])
+        self.assertIsNone(s4["standby_free"])
+
     def test_subagent_guard_enforces_offers(self) -> None:
         self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
         self.store.add_managed_member(

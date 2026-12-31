@@ -158,7 +158,17 @@ class SessionsMixin:
                               if new_subagent else prev["slot_level"])
 
             # The write transaction transfers ownership before any other join or
-            # listener can observe it. Keep name-owned work and mail cursors.
+            # listener can observe it. Keep name-owned work, standby, and mail cursors.
+            prev_standby: tuple[int | None, float | None, str | None] = (None, None, None)
+            if parent_agent is None:
+                ps = conn.execute(
+                    "SELECT state, standby_free, standby_at, standby_by FROM sessions "
+                    "WHERE agent = ? AND parent_agent IS NULL "
+                    "ORDER BY state = 'active' DESC, heartbeat_at DESC LIMIT 1",
+                    (agent_key,),
+                ).fetchone()
+                if ps is not None and ps["state"] in ("active", "retired") and ps["standby_at"] is not None:
+                    prev_standby = (ps["standby_free"], ps["standby_at"], ps["standby_by"])
             old = conn.execute(
                 "SELECT session_id FROM sessions WHERE agent = ? AND state = 'active' AND session_id != ?",
                 (agent_key, session_id),
@@ -186,8 +196,8 @@ class SessionsMixin:
                 INSERT INTO sessions(
                     session_id, agent, agent_disp, parent_agent, cli, role, topics_json,
                     thread_id, host, pid, status, state, last_turn_at, heartbeat_at, retired_at, proxy, status_at, model, joined_at,
-                    parent_session, effort, level, slot_level, cli_pid
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    parent_session, effort, level, slot_level, cli_pid, standby_free, standby_at, standby_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     joined_at = excluded.joined_at,
                     agent = excluded.agent,
@@ -212,7 +222,10 @@ class SessionsMixin:
                     slot_level = excluded.slot_level,
                     cli_pid = COALESCE(excluded.cli_pid, sessions.cli_pid),
                     wait_deliveries = 0,
-                    parent_session = excluded.parent_session
+                    parent_session = excluded.parent_session,
+                    standby_free = COALESCE(sessions.standby_free, excluded.standby_free),
+                    standby_at = COALESCE(sessions.standby_at, excluded.standby_at),
+                    standby_by = COALESCE(sessions.standby_by, excluded.standby_by)
                 """,
                 (
                     session_id,
@@ -237,6 +250,7 @@ class SessionsMixin:
                     level,
                     slot_level,
                     cli_pid,
+                    *prev_standby,
                 ),
             )
             if status:
@@ -790,19 +804,33 @@ class SessionsMixin:
         return {"agent": agent_disp, "free": format_free(own or free), "standby": standby, "own_slot": bool(own)}
 
     # A new total of free slots, and the standby rule with it: a manager's standby (`set_standby`)
-    # holds while the member has no more free slots than when it was given; it ends when the member
-    # has more, or none. Its seven parameters are all the new total (`_set_free_params`).
+    # holds while the member has no more free slots than its standby total (offers total, or
+    # declared limits' total); it ends when the member exceeds it (or when a task owned by the
+    # member or a sub-agent closes, `_end_standby`). Its three standby parameters are all the
+    # checked total (`_set_free_params`).
     _SET_FREE_SQL = (
         "free_slots = ?, "
-        "standby_at = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_at END, "
-        "standby_by = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_by END, "
-        "standby_free = CASE WHEN ? = 0 OR ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_free END"
+        "standby_at = CASE WHEN ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_at END, "
+        "standby_by = CASE WHEN ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_by END, "
+        "standby_free = CASE WHEN ? > COALESCE(standby_free, -1) THEN NULL ELSE standby_free END"
     )
 
     @staticmethod
     def _set_free_params(free: int, standby_total: int | None = None) -> tuple[int, ...]:
         check = free if standby_total is None else standby_total
-        return (free, check, check, check, check, check, check)
+        return (free, check, check, check)
+
+    def _offers_total(self, conn: sqlite3.Connection, agent_key: str) -> int | None:
+        """Total offered slots for `agent_key`, or None when no offers are recorded."""
+        row = conn.execute(
+            "SELECT offers FROM managed_members WHERE LOWER(name) = ? AND offers IS NOT NULL "
+            "ORDER BY COALESCE(offers_updated_at, created_at) DESC LIMIT 1",
+            (agent_key,),
+        ).fetchone()
+        if not row:
+            return None
+        parsed_off = load_offers(row["offers"])
+        return None if parsed_off is None else sum(parsed_off.values())
 
     def _effective_offers_free(self, conn: sqlite3.Connection, agent_key: str, ts: float) -> dict[int, int] | None:
         """For a member with recorded `offers`, compute its free slots by level from `offers`
@@ -980,16 +1008,32 @@ class SessionsMixin:
 
     @staticmethod
     def _reset_capacity(conn: sqlite3.Connection, agent_key: str, ts: float) -> None:
-        """Work was assigned to `agent_key`: its declared spare capacity and any standby end; it
-        declares what is left once it has taken the work on. Its capacity alert resolves."""
+        """Work was assigned to `agent_key`: its declared spare capacity resets (it declares what
+        is left once it has taken the work on) and its capacity alert resolves. Standby is kept
+        until a task owned by the member or a sub-agent closes (`_end_standby`)."""
         conn.execute(
-            "UPDATE sessions SET free_slots = 0, free_levels = NULL, free_at = ?, standby_free = NULL, standby_at = NULL, "
-            "standby_by = NULL WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
+            "UPDATE sessions SET free_slots = 0, free_levels = NULL, free_at = ? "
+            "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
             (ts, agent_key),
         )
         conn.execute(
             "UPDATE alerts SET resolved_at = ? WHERE kind = 'member_capacity' AND agent = ? AND resolved_at IS NULL",
             (ts, agent_key),
+        )
+
+    @staticmethod
+    def _end_standby(conn: sqlite3.Connection, agent_key: str, ts: float) -> None:
+        """A task owned by `agent_key` or one of its sub-agents closed (`done` or `cancelled`):
+        if the owning top-level member was put on standby before `ts`, standby ends so its free
+        slots alert again."""
+        root = agent_key.split(".", 1)[0]
+        if not root:
+            return
+        conn.execute(
+            "UPDATE sessions SET standby_free = NULL, standby_at = NULL, standby_by = NULL "
+            "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL "
+            "AND standby_at IS NOT NULL AND standby_at <= ?",
+            (root, ts),
         )
 
     def set_session_down(
@@ -1005,44 +1049,53 @@ class SessionsMixin:
             )
 
     def set_standby(self, *, agent: str, by: str) -> dict[str, Any]:
-        """A manager (`by`) has no work for member `agent` now: it stands by at its declared
-        spare capacity. Its `member_capacity` and `member_idle` alerts resolve, and neither is
-        raised again until the member declares more capacity or none (`_apply_free`), or is
-        assigned work (`_reset_capacity`)."""
+        """A manager (`by`) has no work for member `agent` now: it stands by covering all of its
+        slots (`standby_free` is the offers total, or without offers its declared `slot_limits`
+        total). Its `member_capacity` and `member_idle` alerts resolve, and neither is raised
+        again until capacity exceeds `standby_free` or a task owned by the member or one of its
+        sub-agents closes (`_end_standby`)."""
         agent_key, agent_disp = validate_agent(agent)
         _, by_disp = validate_agent(by)
         if "." in agent_key:
             raise UsageError(f"{agent_disp} is a sub-agent: its parent ({agent_key.split('.', 1)[0]}) stands by")
         ts = now_ts()
         with self._tx(write=True) as conn:
+            offers_total = self._offers_total(conn, agent_key)
             computed = self._effective_offers_free(conn, agent_key, ts)
             declared = conn.execute("SELECT MAX(free_slots) FROM sessions WHERE agent = ? AND state = 'active' "
                                     "AND parent_agent IS NULL", (agent_key,)).fetchone()[0]
             if not (declared if computed is None else computed):
                 computed = self._own_slot_now(conn, agent_key, ts) or computed
             if computed is not None:
+                own_total = sum(computed.values())
+                standby_total = max(offers_total, own_total) if offers_total is not None else own_total
                 n = conn.execute(
                     "UPDATE sessions SET standby_free = ?, standby_at = ?, standby_by = ? "
                     "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
-                    (sum(computed.values()), ts, by_disp, agent_key),
+                    (standby_total, ts, by_disp, agent_key),
                 ).rowcount
                 if not n:
                     raise UsageError(f"{agent_disp} has no active session")
                 free_disp = format_free(computed)
             else:
-                n = conn.execute(
-                    "UPDATE sessions SET standby_free = free_slots, standby_at = ?, standby_by = ? "
+                rows = conn.execute(
+                    "SELECT session_id, free_slots, free_levels, slot_limits FROM sessions "
                     "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
-                    (ts, by_disp, agent_key),
-                ).rowcount
-                if not n:
-                    raise UsageError(f"{agent_disp} has no active session")
-                row = conn.execute(
-                    "SELECT free_levels FROM sessions WHERE agent = ? AND state = 'active' AND parent_agent IS NULL "
-                    "ORDER BY free_slots DESC LIMIT 1",
                     (agent_key,),
-                ).fetchone()
-                free_disp = format_free(load_free(row[0] if row else None))
+                ).fetchall()
+                if not rows:
+                    raise UsageError(f"{agent_disp} has no active session")
+                for r in rows:
+                    if r["slot_limits"] is not None:
+                        limits_total = max(sum(load_free(r["slot_limits"]).values()), int(r["free_slots"] or 0))
+                    else:
+                        limits_total = int(r["free_slots"] or 0)
+                    conn.execute(
+                        "UPDATE sessions SET standby_free = ?, standby_at = ?, standby_by = ? WHERE session_id = ?",
+                        (limits_total, ts, by_disp, r["session_id"]),
+                    )
+                best = max(rows, key=lambda r: int(r["free_slots"] or 0))
+                free_disp = format_free(load_free(best["free_levels"]))
             conn.execute(
                 "UPDATE alerts SET resolved_at = ? WHERE kind IN ('member_capacity', 'member_idle') AND agent = ? "
                 "AND resolved_at IS NULL",

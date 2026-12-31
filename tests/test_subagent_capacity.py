@@ -93,13 +93,13 @@ class TestSubagentCapacity(unittest.TestCase):
         self.monitor().check_once()
         self.assertIsNone(self.store.get_session(session_id="s-Hector.e"))
         self.assertEqual(self.free(), 2)
-        # A returned slot is spare capacity the managers hear of, past a standby given at less.
+        # Standby covers the declared slot limit (3), so a returned slot stays on standby (Venus #164903).
         self.msg("standby", "Hector", session="p-sid")
         self.assertEqual(self.capacity_alerts(), [])
         self.assertEqual(self.msg("status", "--as", "Hector.f", "[DONE] green")[0], 0)  # a [DONE] status too
         self.assertEqual(self.free(), 3)
         self.monitor().check_once()
-        self.assertEqual(self.capacity_alerts(), ["member_capacity:hector:L6=3"])
+        self.assertEqual(self.capacity_alerts(), [])
 
     def test_a_declaration_resets_the_count_and_the_limit(self) -> None:
         self.store.declare_free(agent="Hector", free={6: 1}, session_id="h-sid")

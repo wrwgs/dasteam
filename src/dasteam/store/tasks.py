@@ -361,6 +361,10 @@ class TasksMixin:
         assigned = "owner" in new and task["state"] == "assigned" and new["owner"] != actor_key
         if assigned:
             self._reset_capacity(conn, new["owner"], ts)
+        if new.get("state") in ("done", "cancelled") and old["state"] not in ("done", "cancelled"):
+            owner_key = new.get("owner", old["owner"])
+            if owner_key:
+                self._end_standby(conn, owner_key, ts)
         over = (self._over_limit(conn, task["topic"], new["owner"])
                 if "owner" in new and task["state"] in ASSIGNED_WIP_STATES else None)
         task["over_limit"] = [over] if over else []
@@ -384,18 +388,20 @@ class TasksMixin:
         """Mark the open tasks linked to `pr` done (its merge); returns their ids."""
         ts = now_ts()
         with self._tx(write=True) as conn:
-            ids = [
-                int(r["id"]) for r in conn.execute(
-                    "SELECT id FROM tasks WHERE pr = ? AND state NOT IN ('done', 'cancelled')", (pr,)
-                ).fetchall()
-            ]
-            for tid in ids:
+            rows = conn.execute(
+                "SELECT id, owner FROM tasks WHERE pr = ? AND state NOT IN ('done', 'cancelled')", (pr,)
+            ).fetchall()
+            ids = [int(r["id"]) for r in rows]
+            for r in rows:
+                tid = int(r["id"])
                 conn.execute("UPDATE tasks SET state = 'done', updated_at = ? WHERE id = ?", (ts, tid))
                 conn.execute(
                     "UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND dedup_key = ?",
                     (ts, f"ack_overdue:task:{tid}"),
                 )
                 self._task_event(conn, tid, actor, note)
+                if r["owner"]:
+                    self._end_standby(conn, r["owner"], ts)
             return ids
 
     def list_tasks(
