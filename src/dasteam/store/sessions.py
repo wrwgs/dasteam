@@ -243,7 +243,9 @@ class SessionsMixin:
                 self._record_status(conn, session_id=session_id, agent_key=agent_key, agent_disp=agent_disp,
                                     topics_json=json.dumps(merged_topics), status=flatten_one_line(status), ts=ts)
             if new_subagent:
-                self._follow_subagents(conn, parent_agent, slot_level, 1)
+                computed = self._effective_offers_free(conn, parent_agent, ts)
+                standby_total = sum(computed.values()) if computed is not None else None
+                self._follow_subagents(conn, parent_agent, slot_level, 1, standby_total=standby_total)
 
             # Initialize cursors for each joined topic
             for slug in canon_topics:
@@ -560,7 +562,12 @@ class SessionsMixin:
                                 topics_json=row["topics_json"], status=status, ts=ts, free=free)
             if row["parent_agent"] is not None and (row["state"] == "active") != (state == "active"):
                 # A sub-agent's finish returns its slot; a finished one that speaks again takes one.
-                self._follow_subagents(conn, row["parent_agent"], row["slot_level"], 1 if state == "active" else -1)
+                computed = self._effective_offers_free(conn, row["parent_agent"], ts)
+                standby_total = sum(computed.values()) if computed is not None else None
+                self._follow_subagents(
+                    conn, row["parent_agent"], row["slot_level"], 1 if state == "active" else -1,
+                    standby_total=standby_total,
+                )
         return state, len(rows)
 
     @staticmethod
@@ -918,7 +925,10 @@ class SessionsMixin:
         return room
 
     @staticmethod
-    def _follow_subagents(conn: sqlite3.Connection, parent_key: str, level: int | None, delta: int) -> None:
+    def _follow_subagents(
+        conn: sqlite3.Connection, parent_key: str, level: int | None, delta: int, *,
+        standby_total: int | None = None,
+    ) -> None:
         """Member `parent_key` has `delta` more live sub-agents at slot level `level` (fewer when
         negative): its free slots at that level follow. A sub-agent that joins takes a slot (not
         below 0); one that ends (retires, leaves, removed by its hook or the monitor) returns its
@@ -927,8 +937,10 @@ class SessionsMixin:
         WIP limit counts tasks, not levels, so it caps the member's free slots in total. A return
         never lowers the count; a sub-agent without a level holds no slot. A member that never
         declared counts its state before the first change as its declaration. The standby rule
-        holds as for a declaration, so a returned slot is the monitor's spare capacity again
-        (`member_capacity`). Architects declare no free slots: theirs do not change."""
+        holds as for a declaration (comparing against `standby_total` when the member has recorded
+        `offers`, so a sub-agent joining does not wipe standby while offers still leave free slots),
+        so a returned slot is the monitor's spare capacity again (`member_capacity`). Architects
+        declare no free slots: theirs do not change."""
         if not delta or level is None:
             return
         rows = conn.execute(
@@ -963,7 +975,7 @@ class SessionsMixin:
             free[level] = new
             conn.execute(
                 f"UPDATE sessions SET {SessionsMixin._SET_FREE_SQL}, free_levels = ?, slot_limits = ? WHERE session_id = ?",
-                (*SessionsMixin._set_free_params(sum(free.values())), free_json(free), free_json(limits), row["session_id"]),
+                (*SessionsMixin._set_free_params(sum(free.values()), standby_total), free_json(free), free_json(limits), row["session_id"]),
             )
 
     @staticmethod

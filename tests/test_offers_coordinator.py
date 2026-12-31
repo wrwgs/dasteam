@@ -284,6 +284,42 @@ class TestOffersStoreAndMigration(unittest.TestCase):
         after = self.store.declare_free(agent="Saturn", free={6: 2}, session_id="s-sat")
         self.assertFalse(after["standby"])
 
+    def test_standby_holds_when_subagent_joins_with_offers(self) -> None:
+        from dasteam.daemon.monitor import TeamMonitor
+
+        self.config.monitor["disk_alert_gib"] = 0
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(
+            topic="team", name="Wieland", cli="codex", role="developer", cwd=str(self.home),
+            offers={"opus": 2},
+        )
+        self.store.join_session(session_id="s-freya", agent="Freya", topics=["team"], cli="claude", role="manager")
+        self.store.join_session(session_id="s-w", agent="Wieland", topics=["team"], cli="codex", role="developer")
+        # Manual declaration is 1 while offers compute L6=2 (exact shape of alert #17544).
+        self.store.declare_free(agent="Wieland", free={6: 1}, session_id="s-w")
+        mon = TeamMonitor(self.store, self.config, manager="Freya", topic="team", mem_alert_gib=0.0,
+                          listener_grace_s=1e9)
+        mon.check_once()
+        self.assertEqual(
+            [a["dedup_key"] for a in self.store.list_alerts() if a["kind"] == "member_capacity"],
+            ["member_capacity:wieland:L6=2"],
+        )
+
+        # Manager puts Wieland on standby at offers-computed L6=2.
+        res = self.store.set_standby(agent="Wieland", by="Freya")
+        self.assertEqual(res["free"], "L6=2")
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_capacity"], [])
+
+        # A sub-agent joins: manual free drops 1 -> 0, but offers still compute L6=1 <= standby_free=2.
+        self.store.join_session(
+            session_id="s-sub1", agent="Wieland.sub1", topics=["team"], cli="codex", model="claude-opus-5",
+        )
+        rows = {r["agent"]: r for r in self.store.who(topic="team")}
+        self.assertEqual(rows["Wieland"]["free_levels"], {6: 1})
+        self.assertTrue(rows["Wieland"]["standby"])
+        mon.check_once()
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_capacity"], [])
+
     def test_subagent_guard_enforces_offers(self) -> None:
         self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
         self.store.add_managed_member(
