@@ -806,7 +806,7 @@ class SessionsMixin:
     # A new total of free slots, and the standby rule with it: a manager's standby (`set_standby`)
     # holds while the member has no more free slots than its standby total (offers total, or
     # declared limits' total); it ends when the member exceeds it (or when a task owned by the
-    # member or a sub-agent closes, `_end_standby`). Its three standby parameters are all the
+    # member itself closes, `_end_standby`). Its three standby parameters are all the
     # checked total (`_set_free_params`).
     _SET_FREE_SQL = (
         "free_slots = ?, "
@@ -1010,7 +1010,7 @@ class SessionsMixin:
     def _reset_capacity(conn: sqlite3.Connection, agent_key: str, ts: float) -> None:
         """Work was assigned to `agent_key`: its declared spare capacity resets (it declares what
         is left once it has taken the work on) and its capacity alert resolves. Standby is kept
-        until a task owned by the member or a sub-agent closes (`_end_standby`)."""
+        until a task owned by the member itself closes (`_end_standby`)."""
         conn.execute(
             "UPDATE sessions SET free_slots = 0, free_levels = NULL, free_at = ? "
             "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL",
@@ -1023,18 +1023,36 @@ class SessionsMixin:
 
     @staticmethod
     def _end_standby(conn: sqlite3.Connection, agent_key: str, ts: float) -> None:
-        """A task owned by `agent_key` or one of its sub-agents closed (`done` or `cancelled`):
-        if the owning top-level member was put on standby before `ts`, standby ends so its free
-        slots alert again."""
-        root = agent_key.split(".", 1)[0]
-        if not root:
+        """A task owned by `agent_key` closed (`done` or `cancelled`): if that top-level member
+        was put on standby before `ts`, standby ends so its free slots alert again. A sub-agent's
+        task closing never ends its parent's standby."""
+        if not agent_key or "." in agent_key:
             return
         conn.execute(
             "UPDATE sessions SET standby_free = NULL, standby_at = NULL, standby_by = NULL "
             "WHERE agent = ? AND state = 'active' AND parent_agent IS NULL "
             "AND standby_at IS NOT NULL AND standby_at <= ?",
-            (root, ts),
+            (agent_key, ts),
         )
+
+    def _on_standby(self, conn: sqlite3.Connection, agent_key: str, ts: float) -> bool:
+        """True if `agent_key` has an active top-level session currently on standby (matching `who()`)."""
+        row = conn.execute(
+            "SELECT * FROM sessions WHERE agent = ? AND state = 'active' AND parent_agent IS NULL "
+            "ORDER BY joined_at DESC, rowid DESC LIMIT 1",
+            (agent_key,),
+        ).fetchone()
+        if not row or row["standby_at"] is None:
+            return False
+        if row["standby_free"] is None:
+            return True
+        computed = self._effective_offers_free(conn, agent_key, ts)
+        free_levels_val = computed if computed is not None else load_free(row["free_levels"])
+        own_slot = self._own_slot(dict(row), self._work_in_hand(conn, ts, agent_key)) if not free_levels_val else {}
+        if computed is not None or own_slot:
+            total = sum((free_levels_val or own_slot).values())
+            return total <= int(row["standby_free"])
+        return True
 
     def set_session_down(
         self, *, session_id: str, cause: str | None, until: float | None = None, at: float | None = None,
@@ -1052,8 +1070,8 @@ class SessionsMixin:
         """A manager (`by`) has no work for member `agent` now: it stands by covering all of its
         slots (`standby_free` is the offers total, or without offers its declared `slot_limits`
         total). Its `member_capacity` and `member_idle` alerts resolve, and neither is raised
-        again until capacity exceeds `standby_free` or a task owned by the member or one of its
-        sub-agents closes (`_end_standby`)."""
+        again until capacity exceeds `standby_free` or a task owned by the member itself closes
+        (`_end_standby`)."""
         agent_key, agent_disp = validate_agent(agent)
         _, by_disp = validate_agent(by)
         if "." in agent_key:

@@ -392,7 +392,7 @@ class TestOffersStoreAndMigration(unittest.TestCase):
         self.store.update_task(task_id=t2["id"], state="cancelled", actor="Mars")
         self.assertIsNone(self.store.get_session(session_id="s-sat")["standby_at"])
 
-        # Closing a sub-agent's task ends the parent's standby.
+        # Closing a sub-agent's task (done, cancelled, or PR merge) never ends the parent's standby.
         self.store.set_standby(agent="Saturn", by="Mars")
         t3 = self.store.add_task(
             topic="team", title="sub task", owner="Saturn.w1", assigner="Saturn",
@@ -400,9 +400,32 @@ class TestOffersStoreAndMigration(unittest.TestCase):
         )
         self.assertIsNotNone(self.store.get_session(session_id="s-sat")["standby_at"])
         self.store.update_task(task_id=t3["id"], state="done", actor="Saturn.w1")
-        self.assertIsNone(self.store.get_session(session_id="s-sat")["standby_at"])
+        self.assertIsNotNone(self.store.get_session(session_id="s-sat")["standby_at"])
 
-        # Closing a PR-linked task via close_tasks_for_pr ends standby and alerts again.
+        t4 = self.store.add_task(
+            topic="team", title="sub cancel", owner="Saturn.w1", assigner="Saturn",
+            brief={"goal": "g", "done": "d", "cap": "30m"},
+        )
+        self.store.update_task(task_id=t4["id"], state="cancelled", actor="Saturn")
+        self.assertIsNotNone(self.store.get_session(session_id="s-sat")["standby_at"])
+
+        self.store.add_task(
+            topic="team", title="sub pr task", owner="Saturn.w1", assigner="Saturn",
+            pr="https://github.com/org/repo/pull/2",
+            brief={"goal": "g", "done": "d", "cap": "30m"},
+        )
+        self.store.close_tasks_for_pr(pr="https://github.com/org/repo/pull/2", actor="bot", note="merged")
+        self.assertIsNotNone(self.store.get_session(session_id="s-sat")["standby_at"])
+
+        # Sub-agent join and retire also keep the parent's standby.
+        self.store.join_session(
+            session_id="s-sub2", agent="Saturn.w2", topics=["team"], cli="claude", model="claude-opus-5",
+        )
+        self.assertIsNotNone(self.store.get_session(session_id="s-sat")["standby_at"])
+        self.store.leave_session(session_id="s-sub2")
+        self.assertIsNotNone(self.store.get_session(session_id="s-sat")["standby_at"])
+
+        # Closing a PR-linked task owned by the member itself ends standby and alerts again.
         self.store.leave_session(session_id="s-sub")
         self.store.set_standby(agent="Saturn", by="Mars")
         self.store.add_task(
@@ -415,6 +438,50 @@ class TestOffersStoreAndMigration(unittest.TestCase):
         self.assertEqual(
             [a["dedup_key"] for a in self.store.list_alerts() if a["kind"] == "member_capacity"],
             ["member_capacity:saturn:L6=1"],
+        )
+
+    def test_create_alert_suppresses_member_capacity_when_standby_wins_race(self) -> None:
+        self.config.monitor["disk_alert_gib"] = 0
+        self.store.create_managed_team(host="local", topic="team", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(
+            topic="team", name="Tyr", cli="codex", role="member", cwd=str(self.home),
+            offers={"opus": 2},
+        )
+        self.store.join_session(session_id="s-freya", agent="Freya", topics=["team"], cli="claude", role="manager")
+        self.store.join_session(session_id="s-tyr", agent="Tyr", topics=["team"], cli="codex", role="member")
+        self.store.set_standby(agent="Tyr", by="Freya")
+
+        # Stale monitor pass calling create_alert after set_standby must be suppressed (no row, no mail).
+        res = self.store.create_alert(
+            kind="member_capacity",
+            dedup_key="member_capacity:tyr:L6=2",
+            detail="Tyr has free slots L6=2",
+            topic="team",
+            agent="tyr",
+            teams=["team"],
+            fallback_manager="Freya",
+            fallback_topic="team",
+        )
+        self.assertTrue(res.get("suppressed"))
+        self.assertTrue(res.get("deduplicated"))
+        self.assertEqual([a for a in self.store.list_alerts() if a["kind"] == "member_capacity"], [])
+
+        # Raising offers above standby_free ends standby protection so the alert fires.
+        self.store.set_managed_member_offers(topic="team", name="Tyr", offers={"opus": 3}, by="owner")
+        res2 = self.store.create_alert(
+            kind="member_capacity",
+            dedup_key="member_capacity:tyr:L6=3",
+            detail="Tyr has free slots L6=3",
+            topic="team",
+            agent="tyr",
+            teams=["team"],
+            fallback_manager="Freya",
+            fallback_topic="team",
+        )
+        self.assertFalse(res2.get("suppressed", False))
+        self.assertEqual(
+            [a["dedup_key"] for a in self.store.list_alerts() if a["kind"] == "member_capacity"],
+            ["member_capacity:tyr:L6=3"],
         )
 
     def test_standby_kept_across_join_of_same_member(self) -> None:

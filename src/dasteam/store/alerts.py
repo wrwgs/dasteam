@@ -361,6 +361,14 @@ class AlertsMixin:
         """
         ts = now_ts()
         with self._tx(write=True) as conn:
+            if kind == "member_capacity" and agent and self._on_standby(conn, agent, ts):
+                return {
+                    "suppressed": True,
+                    "deduplicated": True,
+                    "kind": kind,
+                    "agent": agent,
+                    "dedup_key": dedup_key,
+                }
             alert: dict[str, Any] | None = None
             if dedup_key:
                 existing = conn.execute(
