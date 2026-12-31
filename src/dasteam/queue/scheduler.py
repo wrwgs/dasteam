@@ -1930,16 +1930,28 @@ def host_cpu_used(running: list[RunningShardView]) -> float:
 
 def host_capacity(cfg: QueueConfig, *, cores_effective: float, outside_busy_cores: float,
                   mem_headroom_gib: float, queue_mem_room_gib: float | None,
-                  services_busy_cores: float = 0.0) -> tuple[float, float]:
+                  services_busy_cores: float = 0.0,
+                  dynamic_outside_cores: float | None = None) -> tuple[float, float]:
     """A build server's CPU budget and the memory room of its shards (what its worker publishes,
     `cpu_budget` and `avail_room_gib`): `target_cpu` of its cores less what runs outside the queue,
     at most `cpu_limit_cores`, less what its managed services use (no shard is counted for it), and
     at least one core; its headroom less `mem_reserve_gib`, within
-    the room under the queue's cgroup limit (`queue_mem_room_gib`) less `mem_cgroup_reserve_gib`."""
-    cpu_budget = cfg.target_cpu * cores_effective - outside_busy_cores
+    the room under the queue's cgroup limit (`queue_mem_room_gib`) less `mem_cgroup_reserve_gib`.
+
+    With `dynamic_outside_cores` (the smoothed load outside the queue of a worker with `dynamic_cores`),
+    the CPU budget is the worker's core limit, the smaller of those two, less that load and the
+    services', at least `dynamic_cores_floor` and at most the limit. It bounds only what is admitted:
+    no running shard is ended when it falls."""
+    limit = math.inf
     if cfg.cpu_limit_cores is not None and cfg.cpu_limit_cores > 0:
-        cpu_budget = min(cpu_budget, float(cfg.cpu_limit_cores))
-    cpu_budget = max(1.0, cpu_budget - services_busy_cores)
+        limit = float(cfg.cpu_limit_cores)
+    if dynamic_outside_cores is not None:
+        limit = max(1.0, min(limit, cfg.target_cpu * cores_effective))
+        cpu_budget = min(limit, max(cfg.worker.dynamic_cores_floor,
+                                    limit - dynamic_outside_cores - services_busy_cores))
+    else:
+        cpu_budget = min(limit, cfg.target_cpu * cores_effective - outside_busy_cores)
+        cpu_budget = max(1.0, cpu_budget - services_busy_cores)
     room = mem_headroom_gib - cfg.mem_reserve_gib
     if queue_mem_room_gib is not None:
         room = min(room, queue_mem_room_gib - cfg.mem_cgroup_reserve_gib)

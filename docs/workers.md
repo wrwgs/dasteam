@@ -88,7 +88,14 @@ exclusive = false                             # true: takes exclusive shards, ea
 
 [queues.default.worker]                       # this machine is a build server of `default`
 checkout_limit = 4
+# dynamic_cores = true                        # Linux, shared machine: offer the core limit less the load outside the queue
+# dynamic_cores_floor = 4                     # and never fewer cores than this
 ```
+
+`dynamic_cores` is described in [scheduling.md](scheduling.md#cpu-budget). To read what it did over a day,
+take each `tick` event's `workers.<name>` (`cpu_budget`: the offer; `outside_smooth`: the load taken off) and the
+`waited_s` of each `start` event with that `worker`, from `<logs>/queue-<q>.jsonl` and the rotated files in
+`<logs>/archive`.
 
 The queue's limits and scheduling settings (`[queues.<q>]`), `[capabilities]`, `git_root` and
 `pin_teams` are the coordinator's: the dispatcher sends a worker what it needs with its commands.

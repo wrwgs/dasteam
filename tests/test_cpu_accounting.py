@@ -15,11 +15,13 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from dasteam.config import QueueConfig, load_config
-from dasteam.platform.containment import CgroupV2Backend
+from dasteam.config import QueueConfig, WorkerSettings, _merge_queue_cfg, load_config
+from dasteam.platform.containment import CgroupV2Backend, PosixPgidBackend
+from dasteam.platform import metrics as platform_metrics
 from dasteam.platform.metrics import HostMetrics
 from dasteam.queue.dispatcher import Dispatcher
-from dasteam.queue.queue_cpu import QueueCpuMeter
+from dasteam.queue.queue_cpu import OUTSIDE_SMOOTH_S, OutsideLoad, QueueCpuMeter
+from dasteam.queue.scheduler import host_capacity
 from dasteam.queue.worker import QueueWorker
 from dasteam.store.db import LocalStore
 from test_git_source import worker_config
@@ -110,6 +112,107 @@ class TestOutsideBusy(unittest.TestCase):
         self.assertAlmostEqual(state["queue_busy_cores"], 3.0, delta=0.1)
         self.assertAlmostEqual(state["outside_busy_cores"], 2.0, delta=0.1)
         self.assertAlmostEqual(state["cpu_budget"], CORES - 2.0, delta=0.1)
+
+    def _dynamic_worker(self, limit: float | None = 6.0, floor: float = 2.0, on: bool = True) -> QueueWorker:
+        self.qcfg.cpu_limit_cores = limit
+        self.qcfg.worker = WorkerSettings(present=True, dynamic_cores=on, dynamic_cores_floor=floor)
+        return QueueWorker(self.store, worker_config(self.cfg), name="w1", queue_name="q", qcfg_override=self.qcfg,
+                           containment=PosixPgidBackend(), work_home=self.root / "w1", checkouts_dir=self.root / "w1" / "checkouts")
+
+    def _tick(self, worker: QueueWorker, busy: float, queue: float | None, cores: int | None = CORES) -> dict[str, Any]:
+        """One tick on a machine with `busy` cores busy, `queue` of them the queue's."""
+        with mock.patch.object(worker.sampler, "sample", return_value=_metrics(busy)), \
+                mock.patch.object(worker._queue_cpu, "busy_cores", return_value=queue), \
+                mock.patch("dasteam.queue.worker.shared_host_cores", return_value=cores):
+            return worker.tick()
+
+    def test_dynamic_cores_offers_the_limit_less_the_load_outside_the_queue(self) -> None:
+        worker = self._dynamic_worker()
+        state = self._tick(worker, busy=5.0, queue=3.0)
+        self.assertAlmostEqual(state["cpu_budget"], 4.0, delta=0.01)  # 6 - (5 - 3); else min(6, 8 - 2)
+        self.assertAlmostEqual(state["outside_smooth_cores"], 2.0, delta=0.01)
+        # A burst right after it is smoothed away; the ordinary figure shows it.
+        state = self._tick(worker, busy=8.0, queue=3.0)
+        self.assertAlmostEqual(state["cpu_budget"], 4.0, delta=0.3)
+        self.assertAlmostEqual(state["outside_busy_cores"], 5.0, delta=0.01)
+        disp = Dispatcher(self.store, self.cfg, queue_name="q")
+        disp.tick()
+        entry = _last_tick(disp)["workers"]["w1"]
+        self.assertEqual((entry["cpu_budget"], entry["outside_smooth"]), (state["cpu_budget"], state["outside_smooth_cores"]))
+
+    def test_dynamic_cores_counts_the_protected_agents_and_the_whole_machine(self) -> None:
+        worker = self._dynamic_worker()
+        with mock.patch.object(worker, "_protected_busy_cores", return_value=2.0):
+            state = self._tick(worker, busy=4.0, queue=2.0, cores=2 * CORES)  # a container limited to half the machine
+        self.assertEqual(state["outside_busy_cores"], 0.0)
+        self.assertAlmostEqual(state["outside_smooth_cores"], 6.0, delta=0.01)  # half of 16 cores, less the queue's 2
+        self.assertEqual(state["cpu_budget"], 2.0)  # the floor
+
+    def test_without_a_known_load_the_ordinary_budget_is_offered(self) -> None:
+        for name, on, queue, cores in (("off", False, 3.0, CORES), ("no interval", True, None, CORES),
+                                       ("unreadable", True, 3.0, None)):
+            with self.subTest(name):
+                state = self._tick(self._dynamic_worker(on=on), busy=5.0, queue=queue, cores=cores)
+                self.assertNotIn("outside_smooth_cores", state)
+                self.assertEqual(state["cpu_budget"], 3.0 if queue is None else 6.0)
+
+    def test_a_falling_offer_kills_nothing(self) -> None:
+        worker = self._dynamic_worker()
+        worker._units["t"] = {"job_id": "j", "shard_id": "s", "attempt": 1, "unit": {"backend": "posix"}, "pid": os.getpid(),
+                              "pgid": None, "cores": 6, "claim_path": str(self.root / "c"), "receipt_path": str(self.root / "r"),
+                              "log_path": str(self.root / "l"), "token_path": str(self.root / "t"), "wreceipt_path": str(self.root / "w")}
+        with mock.patch.object(worker, "_kill_unit_entry") as kill, mock.patch.object(worker, "_runner_runs", return_value=True):
+            state = self._tick(worker, busy=8.0, queue=0.0)
+        self.assertEqual(state["cpu_budget"], 2.0)
+        self.assertIn("t", state["units"])
+        self.assertIsNone(state["pressure_reason"])
+        kill.assert_not_called()
+
+
+class TestDynamicCores(unittest.TestCase):
+    def test_the_offer_stays_between_the_floor_and_the_limit(self) -> None:
+        def offer(outside: float, *, limit: float | None = 20.0, floor: float = 4.0, services: float = 0.0) -> float:
+            cfg = QueueConfig(target_cpu=0.9, cpu_limit_cores=limit, worker=WorkerSettings(dynamic_cores_floor=floor))
+            return host_capacity(cfg, cores_effective=24.0, outside_busy_cores=99.0, mem_headroom_gib=60.0,
+                                 queue_mem_room_gib=None, services_busy_cores=services, dynamic_outside_cores=outside)[0]
+        self.assertEqual(offer(0.0), 20.0)
+        self.assertEqual(offer(7.0), 13.0)
+        self.assertEqual(offer(7.0, services=3.0), 10.0)
+        self.assertEqual(offer(30.0), 4.0)
+        self.assertEqual(offer(30.0, limit=3.0), 3.0)  # a floor above the limit does not lift it
+        self.assertAlmostEqual(offer(7.0, limit=None), 0.9 * 24 - 7.0)
+
+    def test_the_load_is_smoothed_by_time(self) -> None:
+        load = OutsideLoad()
+        self.assertEqual(load.update(0.0, 2.0), 2.0)
+        self.assertAlmostEqual(load.update(OUTSIDE_SMOOTH_S, 12.0) or 0.0, 2.0 + 10.0 * (1 - 1 / 2.718281828), places=5)
+        steps = OutsideLoad()  # as many samples as one likes in the same time: the same
+        steps.update(0.0, 2.0)
+        for i in range(1, 61):
+            got = steps.update(i * OUTSIDE_SMOOTH_S / 60, 12.0)
+        self.assertAlmostEqual(got or 0.0, 2.0 + 10.0 * (1 - 1 / 2.718281828), places=5)
+        self.assertIsNone(load.update(70.0, None))
+        self.assertEqual(load.update(80.0, 1.0), 1.0)  # anew
+        self.assertEqual(load.update(80.0, -3.0), 1.0)  # no time passed
+
+    def test_config(self) -> None:
+        self.assertFalse(_merge_queue_cfg("q", {"worker": {}}).worker.dynamic_cores)
+        got = _merge_queue_cfg("q", {"worker": {"dynamic_cores": True, "dynamic_cores_floor": 6}}).worker
+        self.assertEqual((got.dynamic_cores, got.dynamic_cores_floor), (True, 6.0))
+        for bad in ({"dynamic_cores": 1}, {"dynamic_cores_floor": 0}, {"dynamic_cores_floor": "4"}, {"dynamic_cores_floor": True}):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                _merge_queue_cfg("q", {"worker": bad})
+
+    def test_the_machines_cores_are_those_proc_stat_lists(self) -> None:
+        stat = "cpu  1 2 3 4\ncpu0 1 2 3 4\ncpu1 1 2 3 4\nintr 5\nprocs_running 1\n"
+        with mock.patch.object(platform_metrics.sys, "platform", "linux"):
+            with mock.patch("builtins.open", mock.mock_open(read_data=stat)):
+                self.assertEqual(platform_metrics.shared_host_cores(), 2)
+            with mock.patch("builtins.open", side_effect=PermissionError):
+                self.assertIsNone(platform_metrics.shared_host_cores())
+        with mock.patch.object(platform_metrics.sys, "platform", "darwin"):
+            self.assertIsNone(platform_metrics.shared_host_cores())
+
 
 if __name__ == "__main__":
     unittest.main()

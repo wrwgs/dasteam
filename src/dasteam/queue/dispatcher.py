@@ -231,6 +231,7 @@ WORKER_CPU_FIELDS = (
     ("queue_busy", "queue_busy_cores"),
     ("services_busy", "services_busy_cores"),
     ("outside_busy", "outside_busy_cores"),
+    ("outside_smooth", "outside_smooth_cores"),
     ("cpu_throttled_cores", "throttled_cores"),
 )
 
