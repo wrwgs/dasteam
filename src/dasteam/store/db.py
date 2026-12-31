@@ -691,6 +691,20 @@ CREATE TABLE IF NOT EXISTS {_watch_table_name} (
 """
 
 
+def _set_wal(conn: sqlite3.Connection, timeout_s: float = 5.0) -> None:
+    """Put the database in WAL mode. The first switch of a new file fails at once, whatever the
+    `busy_timeout`, while another connection makes it too: try again for `timeout_s`."""
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as e:
+            if not _is_busy(e) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.01)
+
+
 class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMixin, QueueMixin, ManagedMixin,
                  MachinesMixin, FansMixin, CompactionsMixin, TeamDocsMixin):
     """Direct SQLite WAL store. All public methods take & return JSON-serializable values."""
@@ -840,21 +854,27 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
         happened whenever the database was momentarily idle; an open anchor in
         any process prevents it, and checkpoints are passive (`checkpoint`)
         instead. WAL mode is persistent in the file, so it is set only here.
+
+        Several threads and processes may open a new store at once (the roles of `serve` do): its
+        schema and version commit together, so another opener sees no table or a current store.
         """
         conn = sqlite3.connect(
             str(self.db_path), timeout=5.0, isolation_level=None, check_same_thread=False
         )
         try:
             conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA journal_mode = WAL")
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            _set_wal(conn)
+            # The tables before the version: read the other way round, a store created in between
+            # would show its tables with the version from before them.
             new = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'").fetchone()[0] == 0
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
             if not new and version < MIGRATION_FLOOR:
                 raise RuntimeError(f"{self.db_path} is at schema version {version}, below {MIGRATION_FLOOR}, "
                                    f"the oldest this dasteam opens: open it once with {FLOOR_RELEASE}")
-            conn.executescript(SCHEMA_SQL)
-            if new:  # the schema script made it current
-                conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            if new:  # the schema script makes it current; it changes nothing where another opener was first
+                conn.executescript(f"BEGIN IMMEDIATE;\n{SCHEMA_SQL}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;")
+            else:
+                conn.executescript(SCHEMA_SQL)
             self._migrate(conn, SCHEMA_VERSION if new else version)
         except BaseException:
             conn.close()
