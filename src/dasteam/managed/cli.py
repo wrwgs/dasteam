@@ -85,8 +85,9 @@ def add_parser(sub: Any) -> None:
         if cmd in ("start", "restart"):
             px.add_argument("--fresh", action="store_true", help="a new conversation with the first prompt")
         if cmd == "restart":
-            px.add_argument("--host", metavar="SSH_HOST",
-                            help="run it on this configured SSH host from now on, resuming its conversation; refused, "
+            px.add_argument("--host", metavar="HOST",
+                            help="run it on this configured SSH host, or back on the team's own host (its name in "
+                                 "`managed list`), from now on, resuming its conversation; refused, "
                                  "with nothing stopped, when its transcript is not readable there")
     prs = ms.add_parser("restore", help="after a host restart: recreate the server and every session, resume each CLI")
     _team_option(which := prs.add_mutually_exclusive_group())
@@ -271,7 +272,9 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             on = {"host": args.host} if cmd == "restart" and args.host is not None else {}
             res = getattr(mg, cmd)(args.name, fresh=args.fresh, **on)
             out, text = res, (f"{res['name']}: started ({'fresh' if args.fresh else 'resuming'})"
-                              + (f" on {res['host']}" if on else ""))
+                              + (f" on {res['host']}" if on else "")
+                              + (f"\nnot verified that its old CLI ended on {res['old_cli_unchecked']}"
+                                 if res.get("old_cli_unchecked") else ""))
         elif cmd == "reset":
             res = mg.reset(args.name)
             out, text = res, f"{res['name']}: started (reset: a new conversation with the reset prompt)"

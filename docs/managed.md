@@ -53,7 +53,7 @@ All run on the team's host, except `list`, which runs anywhere, and `chat`, whic
 | `dasteam managed offers NAME MODEL=N,...` | Set the member's [sub-agent allowance](#the-sub-agent-allowance) and mail it the change (`0`: no sub-agents) |
 | `dasteam managed start NAME [--fresh]` | Start the member's CLI in its session if it is not running; resumes the CLI's last conversation unless `--fresh` |
 | `dasteam managed stop NAME` | Ask the CLI to exit (its own exit sequence, then `SIGTERM` after a grace period); the session stays, showing that it ended |
-| `dasteam managed restart NAME [--fresh] [--host SSH_HOST]` | `stop`, then `start`; with `--host`, on that execution host from now on ([Moving to another execution host](#moving-to-another-execution-host)) |
+| `dasteam managed restart NAME [--fresh] [--host HOST]` | `stop`, then `start`; with `--host`, on that execution host from now on ([Moving to another execution host](#moving-to-another-execution-host)) |
 | `dasteam managed resumable NAME --team T` | Whether `NAME`'s recorded conversation can resume on this machine, as JSON (`{"resume": ID}`, or `null` when its transcript is not readable here): what `restart --host` asks the new host |
 | `dasteam managed reset NAME` | `stop` (when the CLI runs), then start a new conversation with the team's reset prompt ([The reset prompt](#the-reset-prompt)) |
 | `dasteam managed attach NAME` | `tmux -L <the team's socket> attach -t NAME`; the name is matched case-insensitively |
@@ -103,11 +103,11 @@ When the CLI exits, the pane stays (`remain-on-exit`) and shows the exit status.
 
 ### Moving to another execution host
 
-`dasteam managed restart NAME --host H` ends the member's CLI and starts it on `H`, one of the team's `ssh_hosts`, resuming its recorded conversation; its registration then names `H`, so every later `start`, `restart`, `reset` and `restore` runs it there. The CLI on `H` uses the account signed in there. This needs a transcript directory that both hosts share (for Claude Code, `~/.claude/projects`), and the same working directory path on both.
+`dasteam managed restart NAME --host H` ends the member's CLI and starts it on `H`, one of the team's `ssh_hosts` or the team's own host by its name (as `dasteam managed list` shows it), resuming its recorded conversation; its registration then names `H` (none for the own host), so every later `start`, `restart`, `reset` and `restore` runs it there. The CLI on `H` uses the account signed in there. This needs a transcript directory that both hosts share (for Claude Code, `~/.claude/projects`), and the same working directory path on both.
 
-Before anything ends, two bounded SSH calls ask `H`: `dasteam managed dirs` for the working directory, and `dasteam managed resumable` for the transcript of the recorded conversation. When either is missing, or `H` does not answer or runs code without these commands, the command is refused and the member keeps running where it is. With `--fresh` it starts a new conversation on `H`, and the transcript is not asked for. `--host` names only an SSH host: there is no way back to the team's own host with it.
+Before anything ends, two bounded SSH calls ask `H`: `dasteam managed dirs` for the working directory, and `dasteam managed resumable` for the transcript of the recorded conversation. When either is missing, or `H` does not answer or runs code without these commands, the command is refused and the member keeps running where it is. With `--fresh` it starts a new conversation on `H`, and the transcript is not asked for. For the team's own host the same two checks run directly, without SSH. A name that is both the team's own host and in `ssh_hosts` means the own host.
 
-A member that already runs on an SSH host is ended there by the end of its SSH connection; that its CLI has exited on the old host is not checked.
+A member that leaves an SSH host is ended there by the end of its SSH connection. Before it starts on `H`, bounded SSH calls ask the old host whether the CLI process recorded for the member still exists, for up to the stop's grace period. If it does, the command fails: the member is stopped and stays registered on the old host; end that process there and repeat the command. When this cannot be told (the old host does not answer, no process is recorded, as for a CLI that runs in a shared server, or the recorded one ran on another host), the member moves all the same and the command prints what was not verified.
 
 In general a recorded conversation resumes on the host it ran on, and on any other host where its transcript is readable; elsewhere the member starts fresh.
 
