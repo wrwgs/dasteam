@@ -143,7 +143,7 @@ A resumed CLI keeps its conversation and gets the team's resume prompt as its fi
 
 ### The sub-agent allowance
 
-A member's record holds how many sub-agents of each model it may run at once (`opus=2,sonnet=4`). An entry matches every model whose name contains it. With an allowance recorded, a sub-agent launch outside it is refused and the member's free slots are computed from it; an empty one (`0`) allows no sub-agents; without one, nothing is limited.
+A member's record holds how many sub-agents of each model it may run at once (`opus=2,sonnet=4`). An entry matches every model whose name contains it. With an allowance recorded, a sub-agent launch outside it is refused (in Claude Code, a launch that names no model counts as the model it will run: its agent definition's, else the member's own, which is how a member on a gateway model starts sub-agents on that model) and the member's free slots are computed from it; an empty one (`0`) allows no sub-agents; without one, nothing is limited.
 
 - **Set it** when the member is added: the **sub-agents** row of the Add member popup, or `add --offers opus=2,sonnet=4`. A member moved from another managed team of the host keeps its own unless the add gives one.
 - **Change it** with the button beside the free slots in the member's row of the Team card (on a phone, not for an asleep member): the same dialog, filled with the current numbers. **Save** records them with the owner's name (`[web] as`) and mails the member; saved without an entry, the member may run no sub-agents. **Cancel** or Escape changes nothing. Or by telling the member in its chat: it records the numbers with `msg offers opus=2,sonnet=4`. Or run `dasteam managed offers NAME opus=2,sonnet=4`, which mails the member the change.

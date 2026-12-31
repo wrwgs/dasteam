@@ -124,6 +124,56 @@ class TestSubagentGuard(unittest.TestCase):
         self.store.leave_session(session_id="p-sid")
         self.assertEqual(self.launch("Find it."), "")
 
+    def offered(self, offers: dict[str, int], model: str | None) -> str:
+        """Give Priam this allowance and own model; the brief line of an open task."""
+        self.store.create_managed_team(host="local", topic="team-t", socket="sock", bridge_token="tok")
+        self.store.add_managed_member(topic="team-t", name="Priam", cli="claude", role="developer",
+                                      cwd=str(self.tmp), offers=offers)
+        self.store.join_session(session_id="p-sid", agent="Priam", topics=["team-t"], cli="claude", model=model)
+        return f"You are Priam.scout. Run `msg brief {self.task()}` and follow it."
+
+    def test_a_launch_without_a_model_is_judged_by_the_one_it_inherits(self) -> None:
+        line = self.offered({"ccs-kimi-k3.1-pro": 1}, "ccs-kimi-k3.1-pro")
+        agents = self.tmp / ".claude" / "agents"
+        agents.mkdir(parents=True)
+        (agents / "plain.md").write_text("---\nname: plain\n---\n", encoding="utf-8")
+        (agents / "own.md").write_text("---\nname: own\nmodel: inherit\n---\n", encoding="utf-8")
+        (agents / "small.md").write_text("---\nname: small\nmodel: haiku\n---\n", encoding="utf-8")
+
+        def start(**tool_input: object) -> str:
+            return self.refusal("Agent", {"prompt": line, **tool_input}, cwd=str(self.tmp))
+
+        with mock.patch("dasteam.adapters.subagent_hook.Path.home", return_value=self.tmp / "nohome"):
+            self.assertEqual(start(), "")
+            for kind in ("general-purpose", "claude", "fork", "plain", "own"):
+                self.assertEqual(start(subagent_type=kind), "", kind)
+            self.assertEqual(start(subagent_type="fork", model="opus"), "")  # a fork ignores it
+            why = start(model="opus")
+            self.assertIn("'opus' is not offered", why)
+            self.assertIn("Omit `model`: the sub-agent then runs ccs-kimi-k3.1-pro", why)
+            self.assertIn("'haiku' is not offered", start(subagent_type="small"))
+            self.assertIn("must specify a model", start(subagent_type="plugin:x"))  # its definition is not known
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"}):
+                self.assertIn("'sonnet' is not offered", start())
+                self.assertIn("'sonnet' is not offered", start(subagent_type="plain"))
+                self.assertEqual(start(subagent_type="own"), "")
+            self.store.join_session(session_id="a-1", agent="Priam.scout", topics=[], cli="claude", model="ccs-kimi-k3.1-pro")
+            self.assertIn("offered limit (1/1", start())
+            self.assertNotIn("Omit", start(model="opus"))
+
+    def test_a_launch_without_a_model_is_refused_while_the_parents_is_unknown_or_not_offered(self) -> None:
+        line = self.offered({"opus": 1}, None)
+        self.assertIn("must specify a model", self.launch(line))
+        self.store.join_session(session_id="p-sid", agent="Priam", topics=["team-t"], cli="claude", model="claude-sonnet-5-6")
+        self.assertIn("without a model this sub-agent runs claude-sonnet-5-6", self.launch(line))
+        self.assertEqual(self.refusal("Agent", {"prompt": line, "model": "opus"}), "")
+
+    def test_a_subagents_own_launch_inherits_from_it(self) -> None:
+        line = self.offered({"kimi": 2, "opus": 1}, "claude-sonnet-5-6")
+        self.store.join_session(session_id="a-1", agent="Priam.scout", topics=[], cli="claude", model="kimi-k3")
+        self.assertEqual(self.inside("Agent", {"prompt": line}), "")
+        self.assertIn("'claude-sonnet-5-6' is not offered", self.launch(line))
+
     # In the sub-agent --------------------------------------------------------------------
 
     def test_an_unregistered_subagents_calls_are_refused(self) -> None:
