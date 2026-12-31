@@ -16,13 +16,14 @@ import json
 import os
 import sys
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ..adapters.chat import ChatAdapter, UsageReader, get_chat_adapter
+from ..adapters.chat import ChatAdapter, Usage, UsageReader, get_chat_adapter
 from ..adapters.transcript import codex_rollout_path
 from ..levels import LevelTable
 from ..prices import PriceTable
@@ -101,15 +102,33 @@ class _Transcript:
         except ValueError:
             return
         used = self.reader.feed(rec) if isinstance(rec, dict) else None
-        if used is None or used.at < since:
+        if used is not None:
+            self._tally(used, since)
+
+    def _tally(self, used: Usage, since: float) -> None:
+        if used.at < since:
             return
-        prompt = used.new + used.cached + used.written + used.written_1h
+        prompt = (used.new + used.cached + used.written + used.written_1h) // used.requests
         key = (int(used.at // 60), (used.model, used.effort, self.prices.is_long(used.model, prompt)))
         _add(self.minutes.setdefault(key, [0] * 5), [used.new, used.cached, used.written, used.written_1h, used.out])
 
     def forget(self, before: float) -> None:
         for key in [k for k in self.minutes if k[0] < before // 60]:
             del self.minutes[key]
+
+
+class _SessionSums(_Transcript):
+    """The same for a CLI that records its usage beside the transcript, as sums it writes anew."""
+
+    def __init__(self, path: Path, owner: tuple[str, str], usage: Callable[[], list[Usage]], prices: PriceTable) -> None:
+        super().__init__(path, owner, UsageReader(), prices)
+        self._usage = usage
+
+    def read(self, since: float) -> bool:
+        self.minutes = {}
+        for used in self._usage():
+            self._tally(used, since)
+        return self.path.is_file()
 
 
 class TokenCollector:
@@ -131,7 +150,9 @@ class TokenCollector:
         current: set[Path] = set()
         for path, owner, adapter, session in self._transcripts():
             current.add(path)
-            if path not in self._files:
+            if path not in self._files and adapter.session_usage is not None:
+                self._files[path] = _SessionSums(path, owner, partial(adapter.session_usage, path, session.get("effort")), self.prices)
+            elif path not in self._files:
                 reader = adapter.make_usage(session.get("model"), session.get("effort"))
                 self._files[path] = _Transcript(path, owner, reader, self.prices)
         for path, t in list(self._files.items()):

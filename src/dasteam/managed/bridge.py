@@ -54,6 +54,7 @@ from ..adapters.chat import (
     ChatAdapter,
     ChatParser,
     ContextMeter,
+    SessionReader,
     agy_read_full_checkpoint,
     get_chat_adapter,
 )
@@ -1096,6 +1097,7 @@ class TranscriptTail:
         self._refresh_at = 0.0
         self._parser = adapter.make_parser()
         self._meter = adapter.make_meter()
+        self._beside: SessionReader | None = None  # the session's files other than the transcript
         self._restart()
 
     def _restart(self) -> None:
@@ -1104,6 +1106,27 @@ class TranscriptTail:
         self._offset = 0
         self._skipping_line = False
         self._initialized = False
+        # What was read, from `_base` on (None: not one stretch), to know it again in a new file.
+        self._base: int | None = None
+        self._read_len = 0
+        self._read_hash = hashlib.sha256()
+
+    def _note_read(self, data: bytes, skipped: int) -> None:
+        self._read_len += len(data)
+        self._read_hash.update(data)
+        if skipped or self._skipping_line:
+            self._base = None
+
+    def _continued(self, root_real: Path) -> bytes | None:
+        """The new lines of a file that took the transcript's place and starts with all that was read, as
+        when a CLI writes the whole transcript again to add to it; None when it is another text."""
+        if self._base is None or self._path is None:
+            return None
+        key, offset, data, skipped, skipping = _read_transcript_slice(self._path, root_real, self._base)
+        if key is None or skipped or skipping or hashlib.sha256(data[:self._read_len]).digest() != self._read_hash.digest():
+            return None
+        self._key, self._offset = key, offset
+        return data[self._read_len:]
 
     def _find(self) -> None:
         if not self.session_id or not self.known_path:
@@ -1125,12 +1148,23 @@ class TranscriptTail:
             self._refresh_at = now_m + 2.0
             self._find()
         reset, events = self._read()
+        if self._beside is not None:
+            if not reset:  # read as they are written: that is their time where the transcript has none
+                now = time.time()
+                events = [{**ev, "ts": now} if ev.get("ts") is None else ev for ev in events]
+            more = self._beside.read(bool(events))
+            if not self.show_notice:
+                more = [ev for ev in more if ev.get("notice_kind") not in _COMPACTION_NOTICE_KINDS]
+            _update_pending_questions(self._pending_questions, more)
+            if any(ev["kind"] == "turn" and ev["state"] == "end" for ev in more):
+                self._pending_questions.clear()
+            events = events + more
         frame: dict[str, Any] = {}
         if reset:
             frame["reset"] = True
         if events or reset:
             frame["events"] = events
-        context = self._meter.value()
+        context = self._beside.context() if self._beside is not None else self._meter.value()
         if reset or context != self._context:
             frame["context"] = self._context = context
         question = bool(self._pending_questions)
@@ -1151,12 +1185,16 @@ class TranscriptTail:
             # Detect rotation or truncation before reading.
             st = os.stat(self._path)
             stat_key = (st.st_dev, st.st_ino)
-            if not self._initialized or self._key != stat_key or st.st_size < self._offset:
+            added = self._continued(root_real) if self._initialized and self._key != stat_key else None
+            if added is not None:
+                new_key, data, skipped = self._key, added, 0
+            elif not self._initialized or self._key != stat_key or st.st_size < self._offset:
                 reset = True
                 # Read again from the start: the parser's pairing state starts again too.
                 self._restart()
                 self._parser = self.adapter.make_parser()
                 self._meter = self.adapter.make_meter()
+                self._beside = self.adapter.open_session(self._path) if self.adapter.open_session else None
                 self._pending_questions.clear()
                 self._key = stat_key
                 self._initialized = True
@@ -1173,6 +1211,7 @@ class TranscriptTail:
                     if len(_parse_chat_lines(self.adapter.make_parser(), data)) + skipped >= CHAT_HISTORY_MAX:
                         break
                     tail = min(tail * 2, CHAT_HISTORY_BYTES_MAX)
+                self._base = self._offset - len(data)
             else:
                 new_key, self._offset, data, skipped, self._skipping_line = _read_transcript_slice(
                     self._path, root_real, self._offset, initial=False, skipping=self._skipping_line,
@@ -1181,6 +1220,7 @@ class TranscriptTail:
                 self._path = None
                 self._restart()
                 return reset, []
+            self._note_read(data, skipped)
             events = _parse_chat_lines(self._parser, data, self._meter) if data else []
             events = _filter_and_enrich_compaction(
                 events, cli=self.adapter.cli, show_notice=self.show_notice, current_path=self._path, root_real=root_real,
