@@ -491,9 +491,15 @@ class SessionsMixin:
             (ts, row["agent"], *ABSENCE_ALERTS),
         )
         if state == "done":
-            for table in ("pr_watches", "run_watches"):
-                conn.execute(f"DELETE FROM {table} WHERE agent = ? OR agent LIKE ? || '.%'", (row["agent"], row["agent"]))
-            conn.execute("DELETE FROM member_md_files WHERE root_agent_key = ?", (row["agent"],))
+            SessionsMixin._drop_member_records(conn, row["agent"])
+
+    @staticmethod
+    def _drop_member_records(conn: sqlite3.Connection, agent_key: str) -> None:
+        """Remove what is kept for a member only until it retires: its and its sub-agents' PR and
+        run watches, and its list of Markdown files."""
+        for table in ("pr_watches", "run_watches"):
+            conn.execute(f"DELETE FROM {table} WHERE agent = ? OR agent LIKE ? || '.%'", (agent_key, agent_key))
+        conn.execute("DELETE FROM member_md_files WHERE root_agent_key = ?", (agent_key,))
 
     @staticmethod
     def _record_status(

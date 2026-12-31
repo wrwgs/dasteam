@@ -102,13 +102,13 @@ class TestStoreNames(unittest.TestCase):
     def test_team_names_and_unused_registration(self) -> None:
         self.store.add_managed_member(topic="alpha", name="Hermes", cli="claude", role="developer", cwd="/")
         self.store.join_session(session_id="s-ares", agent="Ares", topics=["alpha"], cli="claude", host="h1")
-        self.store.leave_session(session_id="s-ares", done_status="done")  # retired: still a name of the team
+        self.store.leave_session(session_id="s-ares")  # left: it may come back
         self.store.join_session(session_id="s-hermes", agent="hermes", topics=["alpha"], cli="claude", host="h1")
         self.store.join_session(session_id="s-zeus", agent="Zeus", topics=["beta"], cli="claude", host="h1")
         self.store.add_managed_member(topic="beta", name="Iris", cli="claude", role="developer", cwd="/")
         self.assertEqual(self.store.team_member_names(topic="alpha"), ["Hermes", "Ares"])
         self.assertEqual(self.store.team_member_names(topic="beta"), ["Zeus", "Iris"])
-        # A proposed name is checked against every member and session row, any team, in its transaction.
+        # A proposed name is checked against every member and session, any team, in its transaction.
         for taken in ("zeus", "IRIS", "ares"):
             with self.assertRaisesRegex(Conflict, "is taken"):
                 self.store.add_managed_member(topic="alpha", name=taken, cli="claude", role="developer", cwd="/",
@@ -145,7 +145,7 @@ class TestBlankAdd(unittest.TestCase):
         mg.create("alpha")
         mg.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work))
         self.h.store.join_session(session_id="s-ares", agent="Ares", topics=["alpha"], cli="claude", host="h1")
-        self.h.store.leave_session(session_id="s-ares", done_status="done")
+        self.h.store.leave_session(session_id="s-ares")  # left, not retired: the name stays held
         self.h.store.join_session(session_id="s-zeus", agent="Zeus", topics=["beta"], cli="claude", host="h1")
 
     def add(self, mg: Managed, name: str | None = None, **kw: Any) -> dict[str, Any]:
@@ -162,7 +162,7 @@ class TestBlankAdd(unittest.TestCase):
         prompt = call["argv"][-1]
         self.assertEqual(call["argv"], ["claude", "--proxy=prod", "--model", "opus", "-p", prompt])
         self.assertIn("The members of team alpha are named: Hermes, Ares.", prompt)
-        self.assertNotIn("Zeus", prompt)
+        self.assertIn("Already taken by other teams, do not use: Zeus.", prompt)
         self.assertEqual(call["timeout_s"], NAME_TIMEOUT_S)
         self.assertEqual(call["cwd_entries"], [])  # an empty directory: no project's instructions
         self.assertNotEqual(call["cwd"], str(self.h.work))

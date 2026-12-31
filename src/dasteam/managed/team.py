@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -155,12 +155,14 @@ def run_model(argv: list[str], env: Mapping[str, str], cwd: str, timeout_s: floa
     return out
 
 
-def name_prompt(topic: str, names: list[str], rejected: list[str]) -> str:
-    """What a blank add asks the model: a new name in the theme of the team's `names`, after the
-    answers already `rejected` (each with its reason)."""
+def name_prompt(topic: str, names: list[str], rejected: list[str], taken: Sequence[str] = ()) -> str:
+    """What a blank add asks the model: a new name in the theme of the team's `names`, none of the
+    `taken` ones (members of other teams), after the answers already `rejected` (each with its reason)."""
     text = (f"The members of team {topic} are named: {', '.join(names)}. These names follow a theme. Answer with "
             f"one new name in the same theme, not one of these, and nothing else: one word of letters, digits, "
             f"'-' or '_', at most {NAME_MAX} characters.")
+    if taken:
+        text += f" Already taken by other teams, do not use: {', '.join(taken)}."
     if rejected:
         text += f" Not these either, they were rejected: {', '.join(rejected)}."
     return text
@@ -959,19 +961,21 @@ class Managed:
 
     def _register_proposed(self, team: dict[str, Any], fields: dict[str, Any], say: Any) -> dict[str, Any]:
         """Register a member under a name the model proposes from the team's names. An answer that
-        is not a name, or a name taken (by the team, the team's server, or, checked in the
-        registration's transaction, any member or session), is asked again with the rejected
-        answers listed, NAME_ATTEMPTS calls at most. No name is ever chosen here: without the
-        team's names, or without a usable answer, the add fails."""
+        is not a name, or a name taken (by an existing member of any team, active or sleeping, which
+        the registration's transaction checks again, or by a session of the team's server), is asked
+        again with the rejected answers listed, NAME_ATTEMPTS calls at most. No name is ever chosen
+        here: without the team's names, or without a usable answer, the add fails."""
         topic = team["topic"]
         names = self.store.team_member_names(topic=topic)
         if not names:
             raise UsageError(f"team {topic} has no member names to take a theme from: give the new member a name")
-        known = {n.lower() for n in names}
+        everyone = self.store.team_member_names()
+        known = {n.lower() for n in (*names, *everyone)}
+        others = [n for n in everyone if n.lower() not in {t.lower() for t in names}]
         rejected: list[str] = []
         for _ in range(NAME_ATTEMPTS):
             say(f"asking {fields['cli']} for a name in the theme of {topic}'s names")
-            answer = self.propose_name(topic, names, rejected, cli=fields["cli"], model=fields["model"],
+            answer = self.propose_name(topic, names, rejected, others, cli=fields["cli"], model=fields["model"],
                                        proxy=fields["proxy"]).strip()
             ok = len(answer) <= NAME_MAX and ROOT_NAME_RE.fullmatch(answer) is not None
             why = None if ok else "not a name"
@@ -988,12 +992,12 @@ class Managed:
         raise UsageError(f"{fields['cli']} gave no usable name in {NAME_ATTEMPTS} answers ({', '.join(rejected)}): "
                          f"give the new member a name")
 
-    def propose_name(self, topic: str, names: list[str], rejected: list[str], *, cli: str, model: str | None,
-                     proxy: str | None) -> str:
+    def propose_name(self, topic: str, names: list[str], rejected: list[str], taken: Sequence[str] = (), *, cli: str,
+                     model: str | None, proxy: str | None) -> str:
         """One answer of `cli`'s model to `name_prompt`, called as the member's launch would call
         the CLI (its gateway and model), non-interactively, in an empty directory (no project's
         instructions), acting as no agent and no member."""
-        argv = adapter(cli).ask_argv(name_prompt(topic, names, rejected), model=model, proxy=proxy)
+        argv = adapter(cli).ask_argv(name_prompt(topic, names, rejected, taken), model=model, proxy=proxy)
         env = {k: v for k, v in without_agent_identity(self.env).items() if k != MANAGED_ENV}
         with tempfile.TemporaryDirectory(prefix="dasteam-name-") as cwd:
             return adapter(cli).answer(self.ask_model(argv, env, cwd, NAME_TIMEOUT_S))
@@ -1279,14 +1283,14 @@ class Managed:
 
     def remove(self, name: str, *, force: bool = False) -> dict[str, Any]:
         """End the member's session and unregister it; refused while it has not retired from
-        `msg` (an active session), unless `force`."""
+        `msg` (an active session), unless `force`. Its sessions in the team count as retired from then on."""
         team = self.team()
         m = self.member(name)
         live = self.store.get_session(agent=m["name"])
         if live is not None and team["topic"] in (live.get("topics") or []) and not force:
             raise UsageError(f"{m['name']} has not retired (`msg retire --as {m['name']}`, or `remove --force`)")
         self.tmux.kill_session(self.tmux.session_name(m["name"]) or m["name"])
-        return external_member(self.store.remove_managed_member(topic=team["topic"], name=m["name"]))
+        return external_member(self.store.remove_managed_member(topic=team["topic"], name=m["name"], retire=True))
 
     def attach_argv(self, name: str) -> tuple[list[str], dict[str, str]]:
         """The command that attaches this terminal to the member's session, and its environment:
