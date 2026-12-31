@@ -127,11 +127,12 @@ class CensoredReservationTests(unittest.TestCase):
         profile = history.shard_private_profile(spec)
         self.assertIsNotNone(profile)
         typical, bound, source, mapped = profile
-        self.assertEqual((typical, source, mapped), (1.0, 'global(60)', 1.0))
+        self.assertEqual((typical, bound, source, mapped), (1.0, 2.0, 'global(60)', 1.0))
         self.assertLess(bound, cfg.max_shard_mem_cap_gib)
         estimate = default_plan_estimate(history, spec)
         self.assertEqual(estimate.src, 'private')
-        self.assertEqual(estimate.bound_gib, bound)
+        combined_bound = history.shard_mem_profile_gib(spec)[1]
+        self.assertEqual(estimate.bound_gib, min(bound, combined_bound))
         self.assertEqual(history.private_admission_profile(spec)[2], 'global(60)')
 
     def test_killed_unseen_command_reruns_at_least_at_its_kill_size(self):
@@ -151,30 +152,49 @@ class CensoredReservationTests(unittest.TestCase):
         self.assertEqual(estimate.src, 'private')
         self.assertGreaterEqual(estimate.bound_gib, 7)
 
-    def test_global_private_level_reserves_window_p95_directly(self):
-        """A skewed global private-peak window reserves its p95 directly (not a within-command
-        spread on the 0.25 GiB median), clamped by cap and floored by any censored kill."""
+    def test_global_private_level_reserves_max_window_p99_or_two_gib(self):
+        """A skewed global private-peak window reserves p99 directly when >= 2.0 GiB
+        (not p95 or a within-command spread on the median), clamped by cap and floored
+        by any censored kill."""
         cfg = QueueConfig(name='q', private_memory_admission=True)
         rows = (
             [_row(f'light|{i}', 'light|f', anon=0.2, private=0.1, mapped=0.1, source='rss_adjusted')
-             for i in range(56)]
+             for i in range(98)]
             + [_row('mid|0', 'mid|f', anon=6.0, private=5.25, mapped=0.75, source='rss_adjusted')]
-            + [_row(f'heavy|{i}', 'heavy|f', anon=9.0, private=8.0, mapped=1.0, source='rss_adjusted')
-               for i in range(3)]
+            + [_row('heavy|0', 'heavy|f', anon=9.0, private=8.0, mapped=1.0, source='rss_adjusted')]
         )
         history = History(_stamp(rows), cfg=cfg)
         spec = {**_spec('/tmp', key='new|child'), 'key_family': 'new|f', 'workspace': '/tmp'}
         profile = history.private_admission_profile(spec)
         self.assertIsNotNone(profile)
-        self.assertEqual(profile, (0.25, 5.25, 'global(60)', 1.0))
+        self.assertEqual(profile, (0.25, 5.25, 'global(100)', 1.0))
 
         capped = history.private_admission_profile({**spec, 'mem_cap_gib': 3.0})
-        self.assertEqual(capped, (0.25, 3.0, 'global(60)', 1.0))
+        self.assertEqual(capped, (0.25, 3.0, 'global(100)', 1.0))
 
         killed = _killed('new|child', 'new|f', anon=10.0, private=9.0, mapped=1.0, source='rss_adjusted')
         history_killed = History(_stamp(rows + [killed]), cfg=cfg)
         floored = history_killed.private_admission_profile(spec)
-        self.assertEqual(floored, (0.25, 9.0, 'global(60)', 1.0))
+        self.assertEqual(floored, (0.25, 9.0, 'global(100)', 1.0))
+
+    def test_global_private_level_floors_p99_at_two_gib(self):
+        """When the W_ALL window p99 is below 2.0 GiB, global(n) reserves 2.0 GiB,
+        still clamped by cap and floored by any censored kill."""
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        rows = [
+            _row(f'light|{i}', 'light|f', anon=1.0, private=0.5, mapped=0.5, source='rss_adjusted')
+            for i in range(60)
+        ]
+        history = History(_stamp(rows), cfg=cfg)
+        spec = {**_spec('/tmp', key='new|child'), 'key_family': 'new|f', 'workspace': '/tmp'}
+        self.assertEqual(history.private_admission_profile(spec), (0.5, 2.0, 'global(60)', 0.5))
+
+        capped = history.private_admission_profile({**spec, 'mem_cap_gib': 1.5})
+        self.assertEqual(capped, (0.5, 1.5, 'global(60)', 0.5))
+
+        killed = _killed('new|child', 'new|f', anon=4.5, private=3.5, mapped=1.0, source='rss_adjusted')
+        history_killed = History(_stamp(rows + [killed]), cfg=cfg)
+        self.assertEqual(history_killed.private_admission_profile(spec), (0.5, 3.5, 'global(60)', 1.0))
 
     def test_global_private_level_is_none_without_global_spread_fit(self):
         """Without a global private spread fit, an unseen command still returns None."""
