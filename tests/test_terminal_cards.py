@@ -38,6 +38,7 @@ class Node {
   insertBefore(k, ref) { k.detach(); k.parentNode = this; const i = ref ? this.children.indexOf(ref) : -1; i < 0 ? this.children.push(k) : this.children.splice(i, 0, k); }
   remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(x => x !== this); this.parentNode = null; }
   addEventListener(kind, f) { this.on[kind] = f; }
+  setAttribute(k, v) { (this.attrs ||= {})[k] = v; }
   replaceChildren(...kids) { for (const k of this.children) k.parentNode = null; this.children = []; this.append(...kids); }
   scrollIntoView() { this.views++; }
   all() { return [this, ...this.children.flatMap(c => c.all())]; }
@@ -58,9 +59,10 @@ const el = (tag, attrs, ...kids) => {
   n.textContent += kids.flat().filter(k => typeof k === "string").join(""); return n;
 };
 let activePopup = null; const setPopup = k => { activePopup = k; };
-const ui = { topic: "t", openKids: new Set(), openAsleep: new Set() };
+const ui = { topic: "t", openKids: new Set(), openAsleep: new Set(), foldedTeams: new Set() };
 const texts = {}, setText = (id, t) => { texts[id] = t; };
 const shortModel = x => x, age = x => String(x), toggleKids = () => {}, toggleAsleep = () => {};
+const toggleTeam = t => { if (!ui.foldedTeams.delete(t)) ui.foldedTeams.add(t); };  // the page's is tested below
 const isTouch = false, kv = rows => el("dl", {}, rows.filter(r => r && r[1] != null && r[1] !== "").map(r => el("dd", { text: r[0] + " " + (r[1].textContent ?? r[1]) })));
 const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
 const layoutHas = new Set(["team", "queue", "prs", "messages", "tasks", "alerts"]);
@@ -75,7 +77,7 @@ eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_M
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberFree", "memberFreeChip", "memberStatusText", "memberStatus", "memberPhrase", "limitClass", "limitName", "limitText", "limitTop", "limitFigure", "limitMark", "tokenText", "contextText", "memberDotClass", "memberDot", "memberName", "memberSeen", "memberOpen", "memberAllow", "offersText", "offersSet", "memberUnder", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStateWords", "memberFreeText", "memberHover", "memberRowAttrs", "memberEntry", "managedEntry",
         "renderRoster", "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatCaps", "termChatPrimaryMode", "termChatComposerSync", "speechShow", "termChatMount", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
-        "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "stateDot", "shellTitle", "shellCard", "teamShells", "shellGone", "machineHome", "machineHomeKeep", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
+        "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "stateDot", "shellTitle", "shellCard", "teamNeeds", "teamShells", "shellGone", "machineHome", "machineHomeKeep", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
      + "\n" + ["shellOpen", "shellClose"].map(name => pick(new RegExp("^async function " + name + "\\(.*?^}", "ms"))).join("\n")
      + "\nglobalThis.T = { term, renderRoster, termSync, layoutRec, layoutState };");
@@ -233,7 +235,7 @@ const two = { token: "k", t: 10, roster: [row("Ada"), row("Plain")],
               managed: [{ topic: "t", host: "h", online: true, members: [member("Ada")] },
                         { topic: "u", host: "g", online: true, members: [member("Ada")] }] };
 const teamNodes = () => ids.roster.firstElementChild.children;
-const teamOf = i => [teamNodes()[i].children[0].children[0].textContent, teamNodes()[i].children[1].children.map(nameOf)];
+const teamOf = i => [teamNodes()[i].children[0].children[0].children[1].textContent, teamNodes()[i].children[1].children.map(nameOf)];
 const header = c => c.box.children[0];
 // All teams: a card per member of each managed team, by team and member, each with its team in its
 // header; each team's roster entry leads to its own card. Only the host label needs one team.
@@ -344,6 +346,71 @@ ui.openAsleep = new Set(); eval(line);
 assert.deepEqual([...ui.openAsleep], ["u"]);
 """, str(PAGE)], check=True)
 
+    def test_a_team_folds_to_its_heading(self) -> None:
+        subprocess.run(["node", "-e", ROSTER + r"""
+// Two teams, one with an asleep member, a shell, a member that is down with a sub-agent down too.
+ui.topic = null;
+const bob = { name: "Bob", cli: "claude", role: "developer", state_known: true, session: { running: false, exit_status: 0, activity: 1 } };
+const s = age_s => ({ token: "k", t: 10,
+  roster: [row("Ada", { age_s, free_levels: { 6: 2 } }), row("Bob"), row("Cy", { down_text: "usage limit" }), row("Cy.x", { parent: "cy", down_text: "usage limit" }), row("Zed", { topics: ["u"] })],
+  managed: [{ topic: "t", host: "h", online: true, members: [member("Ada"), bob], shells: [{ name: "shell-1", number: 1, session: { running: true, pid: 9 } }] }] });
+const team = i => ids.roster.firstElementChild.children[i], head = i => team(i).children[0], btn = i => head(i).children[0];
+const heads = i => head(i).children.map(n => n.className);
+show(s(5));
+// Open: the arrow and the name are one button; no sign, as the rows show who is down.
+assert.deepEqual([btn(0).tag, btn(0).children.map(n => n.textContent), btn(0).attrs["aria-expanded"], heads(0)],
+  ["button", ["▾", "t"], "true", ["tfold", "tcount"]]);
+assert.equal(team(0).children.length, 2);
+const ada = T.term.cards.get("term:t/ada"), kept = btn(0), rowsBefore = names();
+entry(item("T:Ada")).on.click();
+ada.chatInput = { value: "a draft" };
+// Folded: the heading alone, with its counts and what needs a look; the other team is as it was.
+kept.on.click(); show(s(6));
+assert.deepEqual([team(0).children.length, btn(0).children[0].textContent, btn(0).attrs["aria-expanded"], heads(0)], [1, "▸", "false", ["tfold", "tneeds", "tcount"]]);
+assert.equal(head(0).children[2].textContent, "3 members · 2 free");
+assert.deepEqual(head(0).children[1].children.map(n => [n.className, n.textContent, n.title]), [["state is-down", "2", "2 down"]]);
+assert.deepEqual([team(1).children.length, heads(1)], [2, ["tfold", "tcount"]]);
+assert.equal(texts.rcount, "5");
+// A live update keeps the fold and the button's node; a member that waits for an answer is counted.
+ada.chatWaiting = true; show(s(7));
+assert.ok(btn(0) === kept && team(0).children.length === 1);
+assert.deepEqual(head(0).children[1].children.map(n => [n.className, n.textContent]), [["state is-down", "2"], ["state is-needs", "1"]]);
+// The terminal cards are not the fold's: the same card, open, its composer untouched.
+assert.ok(T.term.cards.get("term:t/ada") === ada && ada.open);
+assert.equal(ada.chatInput.value, "a draft");
+// Open again: every row is back, the shells too.
+ada.chatWaiting = false; kept.on.click(); show(s(8));
+assert.deepEqual([names(), heads(0), btn(0) === kept], [rowsBefore, ["tfold", "tcount"], true]);
+assert.equal(team(0).children[1].children.at(-1).children[0].className, "tshells");
+""", str(PAGE)], check=True)
+
+    def test_the_folded_teams_are_kept_in_this_browser(self) -> None:
+        subprocess.run(["node", "-e", r"""
+const assert = require("node:assert/strict");
+const page = require("node:fs").readFileSync(process.argv[1], "utf8");
+const pick = re => page.match(re)[0];
+const stored = {}, localStorage = { setItem: (k, v) => { stored[k] = v; }, getItem: k => stored[k] ?? null };
+let renders = 0; const render = () => { renders++; };
+const snap = { roster: [{ topics: ["t"] }, { topics: [] }], managed: [{ topic: "u" }] };
+const ui = { foldedTeams: new Set(["gone"]) };
+eval(pick(/^function toggleTeam\(topic\) \{.*?^\}/ms));
+const kept = () => JSON.parse(stored["dasteam-roster-folded"]);
+toggleTeam("t");
+assert.deepEqual(kept(), ["t"]);  // a team that is gone is dropped
+toggleTeam("u"); toggleTeam("");
+assert.deepEqual(kept(), ["t", "u", ""]);
+toggleTeam("t");
+assert.deepEqual([kept(), renders], [["u", ""], 4]);
+// A page load reads them back; an unreadable value leaves every team open.
+const line = pick(/^try \{ ui\.foldedTeams = .*$/m);
+ui.foldedTeams = new Set(); eval(line);
+assert.deepEqual([...ui.foldedTeams], ["u", ""]);
+stored["dasteam-roster-folded"] = "{"; ui.foldedTeams = new Set(); eval(line);
+assert.equal(ui.foldedTeams.size, 0);
+// A fold redraws the roster: it is part of what the roster's section compares.
+assert.match(pick(/^  section\("roster", .*$/m), /ui\.foldedTeams/);
+""", str(PAGE)], check=True)
+
     def test_reset_asks_for_a_confirm_and_starts_a_new_conversation(self) -> None:
         subprocess.run(["node", "-e", r"""
 const assert = require("node:assert/strict");
@@ -413,12 +480,12 @@ const team = (topic, shells, extra) => ({ topic, host: "h", online: true, member
 const at = (...ts) => ({ token: "k", t: 10, roster: [row("Ada")], managed: ts });
 const teamNode = i => ids.roster.firstElementChild.children[i];  // a team node: heading line, and the list of its members, whose last item is the shells if any
 const shellsOf = i => { const last = teamNode(i).children[1].children.at(-1); return last && last.children[0].className === "tshells" ? last.children[0] : null; };
-const head = i => teamNode(i).children[0];  // the heading line: the team's name and counts, and no button
+const head = i => teamNode(i).children[0];  // the heading line: the team's name, the button that folds it, and its counts
 const glyphs = n => n.children.map(x => x.tag);
 // A team's shells: a card each, open while they run (attached in every browser, in the saved
 // record), by team and `_shell-<N>` (no member's key starts with "_"); not roster entries: a line of
 // their own after the members. A card is its machine's terminal: named after the team's host (a
-// further shell there with its number), with the machine's dot. The team's heading line has no button:
+// further shell there with its number), with the machine's dot. The team's heading line has no button for one:
 // a terminal opens from its machine's button in the palette (test_card_palette.py).
 show(at(team("t", [shell(1), shell(2)])));
 const s1 = T.term.cards.get("term:t/_shell-1"), s2 = T.term.cards.get("term:t/_shell-2");
@@ -1175,7 +1242,7 @@ assert.equal(ok.c.onWheel, null);
             self.assertIn(needle, page)
             self.assertLess(page.index(needle), phone)
         # A team's heading line has its name and its counts (a terminal opens from the palette): the name does not grow.
-        self.assertIn(".teamhead > .team { flex: 0 1 auto;", page)
+        self.assertIn(".teamhead > .tfold { flex: 0 1 auto;", page)
         for gone in (".teamhead > .taddbtn", "tshellbtn", "Add terminal"):
             self.assertNotIn(gone, page)
         self.assertRegex(page, r'id="termaddbtn" hidden data-open-popup="addmember" title="Add member" aria-label="Add member"><svg class="tbtn-ico"')
