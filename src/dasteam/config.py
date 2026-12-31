@@ -1082,6 +1082,19 @@ def config_signature(
     return (_sig(user_config_path()), _sig(Path(home) / "config.toml"))
 
 
+def current_tokens(home: Path) -> list[str]:
+    """The store tokens this machine names now, best first: `daemon_token` of the config files, then
+    `DASTEAM_TOKEN`, which a running process keeps as it was at its start. A file that does not
+    load (half written) names none."""
+    found: list[Any] = []
+    try:
+        found.append({**_load_toml(user_config_path()), **_load_toml(Path(home) / "config.toml")}.get("daemon_token"))
+    except (OSError, ValueError):
+        pass
+    found.append(os.environ.get(CREDENTIAL_ENV[0]))
+    return list(dict.fromkeys(str(t) for t in found if t))
+
+
 def load_config(
     *,
     home: str | Path | None = None,

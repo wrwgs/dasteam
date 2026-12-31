@@ -13,8 +13,8 @@ import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
-from ..config import DasteamConfig
-from ..util import Conflict, NotFound, StoreBusy, StoreUnavailable, UnknownMethod, UsageError
+from ..config import DasteamConfig, current_tokens
+from ..util import Conflict, NotFound, StoreBusy, StoreUnavailable, Unauthorized, UnknownMethod, UsageError
 from .artifacts import validate_artifact_relpath
 from .db import LocalStore
 
@@ -71,6 +71,12 @@ class RemoteStore:
         if tok:
             hdrs["Authorization"] = f"Bearer {tok}"
         return hdrs
+
+    def reread_token(self) -> None:
+        """After a refusal: use the token this machine's configuration names now, when it names
+        another than the refused one (`current_tokens`)."""
+        refused = self.config.daemon_token
+        self.config.daemon_token = next((t for t in current_tokens(self.config.home) if t != refused), refused)
 
     def health(self, *, timeout: float = 5.0) -> dict[str, Any]:
         """Probe `GET /health` on the store server; raises StoreUnavailable/RuntimeError if unreachable."""
@@ -136,6 +142,9 @@ class RemoteStore:
                 raise StoreBusy(data.get("error", "store busy"))
             if resp.status in (502, 503, 504):
                 raise StoreUnavailable(data.get("error", f"daemon RPC unavailable (HTTP {resp.status})"))
+            if resp.status == 401:
+                raise Unauthorized(f"{data.get('error', 'unauthorized')}: the store refuses this client's token "
+                                   "(DASTEAM_TOKEN or daemon_token)")
             if resp.status >= 400:
                 raise RuntimeError(data.get("error", f"daemon RPC error {resp.status}"))
             return data.get("result")

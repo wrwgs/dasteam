@@ -140,6 +140,11 @@ class StoreUnavailable(RuntimeError):
     """
 
 
+class Unauthorized(RuntimeError):
+    """The store server refuses this client's bearer token (HTTP 401). A listener that had reached
+    the store reads the token again and retries (`msg.service.WaitBackoff`); every other caller fails."""
+
+
 def validate_agent(name: str) -> tuple[str, str]:
     """Validate an agent name and return (canonical_lower, display_name)."""
     name = (name or "").strip()

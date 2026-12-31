@@ -26,6 +26,7 @@ from ..platform.process import pipe_read_end_closed
 from ..util import (
     StoreBusy,
     StoreUnavailable,
+    Unauthorized,
     declares_capacity,
     flatten_one_line,
     fmt_age,
@@ -36,9 +37,9 @@ from ..util import (
     validate_topic,
 )
 
-# Transient store/transport errors that `msg wait` retries with bounded backoff (store restart,
-# dropped connection, busy SQLite lock). Permanent errors (UsageError, 401/403 RuntimeError,
-# replaced session) are intentionally excluded so they fail fast.
+# Transient store/transport errors that a listener retries with bounded backoff (store restart,
+# dropped connection, busy SQLite lock). Permanent errors (UsageError, 403 RuntimeError, replaced
+# session) are intentionally excluded so they fail fast.
 TRANSIENT_STORE_ERRORS: tuple[type[BaseException], ...] = (
     StoreUnavailable,
     StoreBusy,
@@ -46,30 +47,59 @@ TRANSIENT_STORE_ERRORS: tuple[type[BaseException], ...] = (
     ConnectionError,
     TimeoutError,
 )
+# What a listener's loop hands to `WaitBackoff.on_error`, which raises a refusal it does not retry.
+LISTENER_RETRY_ERRORS: tuple[type[BaseException], ...] = (*TRANSIENT_STORE_ERRORS, Unauthorized)
+# How long a listener that had reached the store retries while it refuses the token: the time a
+# token change may take to reach this machine's config.
+REFUSED_RETRY_S = 600.0
 
 
 class WaitBackoff:
-    """Bounded exponential backoff and single-line disconnect/reconnect notices for `msg wait`."""
+    """Bounded exponential backoff and single-line disconnect/reconnect notices for a listener
+    (`name`: `msg wait`, `queue wait`, `dasteam watch`).
 
-    def __init__(self, *, initial_s: float = 0.25, max_s: float = 5.0) -> None:
+    A refused token (`Unauthorized`) is retried only after the store was reached or was found down
+    (a restart, a token change), for `REFUSED_RETRY_S`, with the token read again before each try
+    unless it was given on the command line (`reread=False`); otherwise `on_error` raises it."""
+
+    def __init__(self, store: Any = None, *, name: str = "msg wait", reread: bool = True,
+                 initial_s: float = 0.25, max_s: float = 5.0) -> None:
+        self.store = store
+        self.name = name
+        self.reread = reread
+        self._reached = False
+        self._refused_since: float | None = None
         self.initial_s = max(0.01, float(initial_s))
         self.max_s = max(self.initial_s, float(max_s))
         self._delay_s = self.initial_s
         self.disconnected = False
 
     def on_error(self, err: BaseException) -> float:
+        if isinstance(err, Unauthorized):
+            now = time.monotonic()
+            if self._refused_since is None:
+                self._refused_since = now
+            if not self._reached or now - self._refused_since >= REFUSED_RETRY_S:
+                raise err
+            if self.reread and isinstance(self.store, RemoteStore):
+                self.store.reread_token()
+        else:
+            self._reached = True
+            self._refused_since = None
         if not isinstance(err, StoreBusy) and not self.disconnected:
             self.disconnected = True
             detail = flatten_one_line(str(err) or type(err).__name__, max_len=140)
-            print(f"msg wait: store unreachable ({detail}); retrying", file=sys.stderr, flush=True)
+            print(f"{self.name}: store unreachable ({detail}); retrying", file=sys.stderr, flush=True)
         delay = self._delay_s
         self._delay_s = min(self.max_s, self._delay_s * 2.0)
         return delay
 
     def on_success(self) -> None:
+        self._reached = True
+        self._refused_since = None
         if self.disconnected:
             self.disconnected = False
-            print("msg wait: reconnected to store", file=sys.stderr, flush=True)
+            print(f"{self.name}: reconnected to store", file=sys.stderr, flush=True)
         self._delay_s = self.initial_s
 
 # A status is stale once its member has kept working this long after setting it. Activity is
@@ -353,7 +383,7 @@ def _queue_behind(
             else:
                 if stop_event.wait(max(0.0, min(poll_interval_s, rem))):
                     break
-        except TRANSIENT_STORE_ERRORS as e:
+        except LISTENER_RETRY_ERRORS as e:
             delay = backoff.on_error(e)
             if timeout_s > 0:
                 rem = timeout_s - (time.monotonic() - start_mono)
@@ -412,7 +442,7 @@ def wait_for_mail(
     guard = LocalServerGuard(store, config.local, session_id=session_id)
 
     stop_event = threading.Event()
-    backoff = WaitBackoff(initial_s=retry_initial_s, max_s=retry_max_s)
+    backoff = WaitBackoff(store, initial_s=retry_initial_s, max_s=retry_max_s)
 
     start_mono = time.monotonic()  # the timeout counts the time queued behind another listener
     last_hb = start_mono
@@ -446,7 +476,7 @@ def wait_for_mail(
                     )
                     backoff.on_success()
                     break
-                except TRANSIENT_STORE_ERRORS as e:
+                except LISTENER_RETRY_ERRORS as e:
                     delay = backoff.on_error(e)
                     if timeout_s > 0:
                         rem = timeout_s - (time.monotonic() - start_mono)
@@ -617,7 +647,7 @@ def wait_for_mail(
                     else:
                         if stop_event.wait(sleep_for):
                             break
-                except TRANSIENT_STORE_ERRORS as e:
+                except LISTENER_RETRY_ERRORS as e:
                     # Transient store restart / transport drop or busy lock: back off and retry.
                     if not isinstance(e, StoreBusy):
                         needs_reregister = True

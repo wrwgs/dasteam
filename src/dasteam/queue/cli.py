@@ -21,6 +21,7 @@ from dataclasses import asdict, replace
 from ..config import DasteamConfig, load_config
 from ..file_links import dashboard_base_url, link_host, linkify_terminal_refs, stamp_local_paths
 from ..machine_names import MachineNames, display_names, read_names
+from ..msg.service import LISTENER_RETRY_ERRORS, WaitBackoff
 from ..platform.metrics import HostSampler
 from ..store.client import open_store
 from ..store.db import LocalStore
@@ -681,7 +682,8 @@ def _submit_manifest(
         print(f"queue: {note}", file=sys.stderr)
     if names is not None:
         rc, final = _wait_for_job(store, jid, names=names, quiet=args.json, long_step_s=qcfg.long_step_s,
-                                  slice_s=wait_slice_s(who))
+                                  slice_s=wait_slice_s(who),
+                                  backoff=WaitBackoff(store, name="queue wait", reread=not args.token))
         if args.json:
             print(json.dumps(final, indent=2))
         return rc
@@ -992,13 +994,28 @@ def _writes_waits(job: dict[str, Any]) -> dict[str, str]:
 
 
 def _wait_for_job(store: Any, job_id: str, *, names: MachineNames, long_step_s: float, quiet: bool = False,
-                  poll_s: float = 1.0, slice_s: float = 0.0) -> tuple[int, dict[str, Any]]:
+                  poll_s: float = 1.0, slice_s: float = 0.0,
+                  backoff: WaitBackoff | None = None) -> tuple[int, dict[str, Any]]:
     """Block until the job ends; print its brief (its pin's host read through `names`, which the
     caller reads before it waits) and return its exit code. With `slice_s`, return `EX_TEMPFAIL`
-    after that long with one line of progress and the command to run again."""
+    after that long with one line of progress and the command to run again. A store restart or
+    token change on the way is waited out (`backoff`)."""
     start = time.monotonic()
+    backoff = backoff or WaitBackoff(store, name="queue wait")
     while True:
-        job = store.get_job(job_id=job_id)
+        try:
+            job = store.get_job(job_id=job_id)
+            brief = (_format_job_brief(job, long_step_s=long_step_s, names=names, store=store)
+                     if job and not quiet and job["state"] in ("done", "failed", "cancelled") else "")
+            backoff.on_success()
+        except LISTENER_RETRY_ERRORS as e:
+            delay = backoff.on_error(e)
+            if slice_s and time.monotonic() - start >= slice_s:
+                print(f"{job_id}: the store is not reachable yet: run `queue wait {job_id}` again "
+                      "(nothing else in between)", file=sys.stderr)
+                return EX_TEMPFAIL, {"id": job_id}
+            time.sleep(delay)
+            continue
         if not job:
             raise UsageError(f"job {job_id!r} not found")
         if job["state"] in ("done", "failed", "cancelled"):
@@ -1011,7 +1028,7 @@ def _wait_for_job(store: Any, job_id: str, *, names: MachineNames, long_step_s: 
             else:
                 rc = 1
             if not quiet:
-                print(_format_job_brief(job, long_step_s=long_step_s, names=names, store=store))
+                print(brief)
             if rc == EX_BUSY:
                 print(f"queue busy: job {job_id} was denied high while the queue was busy and is refused; you get "
                       "one queue_room mail when the queue has room: then submit it once", file=sys.stderr)
@@ -1701,8 +1718,15 @@ def cmd_status(*, args, bg, config, qcfg, queue_name, store) -> int | None:
 
 def cmd_wait(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     """`wait`."""
-    rc, final = _wait_for_job(store, args.job_id, names=display_names(store, "queue"), quiet=args.quiet or args.json,
-                              long_step_s=qcfg.long_step_s, slice_s=_wait_slice(store, args))
+    backoff = WaitBackoff(store, name="queue wait", reread=not args.token)
+    while True:
+        try:
+            names, slice_s = display_names(store, "queue"), _wait_slice(store, args)
+            break
+        except LISTENER_RETRY_ERRORS as e:
+            time.sleep(backoff.on_error(e))
+    rc, final = _wait_for_job(store, args.job_id, names=names, quiet=args.quiet or args.json,
+                              long_step_s=qcfg.long_step_s, slice_s=slice_s, backoff=backoff)
     if args.json:
         print(json.dumps(final, indent=2))
     return rc

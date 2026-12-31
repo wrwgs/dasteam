@@ -11,7 +11,7 @@ import sys
 from collections.abc import Callable
 from typing import NoReturn
 
-from .util import EX_UNAVAILABLE, EX_USAGE, ServiceUnavailable, UsageError
+from .util import EX_UNAVAILABLE, EX_USAGE, ServiceUnavailable, Unauthorized, UsageError
 
 
 class StrictParser(argparse.ArgumentParser):
@@ -29,12 +29,13 @@ class StrictParser(argparse.ArgumentParser):
 
 def run(name: str, command: Callable[[], int]) -> int:
     """Run `command` and give its exit status: a `UsageError` is one line and 64, a missing or
-    unusable service (`ServiceUnavailable`) one line and 69."""
+    unusable service (`ServiceUnavailable`), or a store that refuses the token (`Unauthorized`),
+    one line and 69."""
     try:
         return command()
     except UsageError as e:
         print(f"{name}: {e}", file=sys.stderr)
         return EX_USAGE
-    except ServiceUnavailable as e:
+    except (ServiceUnavailable, Unauthorized) as e:
         print(f"{name}: {e}", file=sys.stderr)
         return EX_UNAVAILABLE
