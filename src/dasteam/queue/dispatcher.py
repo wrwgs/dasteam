@@ -72,6 +72,7 @@ from .scheduler import (
     APPLY_KEY,
     APPLY_MARK,
     after_closure,
+    collided_paths,
     apply_id,
     is_apply_of,
     result_writers,
@@ -213,6 +214,10 @@ GIVEN_UP_KEEP_S = 3600.0
 # (`jobs.tree_unusable`).
 BROKEN_CHECKOUT_REQUEUES = 3
 BROKEN_CHECKOUTS_PER_HOST = 2
+
+# A shard that failed on a file another shard of its job wrote at the same time (`collided_paths`) is
+# run again up to this many times, then fails as any other.
+COLLISION_REQUEUES = 2
 
 
 # A machine with at least this share of its cores busy is full (`cpu_contended`): above the default
@@ -554,6 +559,12 @@ class Dispatcher:
         # `(shard, worker, checkout)`: what bounds the runs again (`BROKEN_CHECKOUT_REQUEUES`,
         # `BROKEN_CHECKOUTS_PER_HOST`). In memory: a dispatcher restart starts the count again.
         self._broken_checkouts: dict[str, list[tuple[str, str, str]]] = {}
+        # By job and shard (of an instance, its build), the paths it wrote beside its declared ones when
+        # it collided with another (`_collided`): they count as its writes (`scheduler.collided_writes`).
+        # And how often each row was run again for it (0: it ran beside one that was). In memory, while
+        # the job is active.
+        self._collided_writes: dict[str, dict[str, list[str]]] = {}
+        self._collisions: dict[tuple[str, str], int] = {}
         # For the tick event only: the tick thread's CPU time (ns) at the tick's start and at the end of
         # each phase, and the times of the plan's functions (`plan(fn_ms=...)`).
         self._tick_cpu_ns: dict[str, int] = {}
@@ -2441,6 +2452,7 @@ class Dispatcher:
             hold_allow = set(hold_meta.get("allow") or [])
 
         jobs = self.store.tick_jobs(queue_name=self.queue_name, limit=TICK_JOBS)
+        self._note_collided_writes(jobs)
         self._sweep_sources(now)
         worker_states, online_workers, prev_cmds = self._load_workers(now)
         self._record_speeds(worker_states)
@@ -2819,6 +2831,9 @@ class Dispatcher:
                 self._lost_since.pop(sr.key, None)
                 return
 
+        if rc != 0 and not (cancelled or timed_out or oom_killed) and self._collided(st, jr, sr, rec, times):
+            return
+
         final_sh_state = "cancelled" if cancelled else ("done" if rc == 0 else "failed")
         oom_fail = oom_killed and final_sh_state == "failed" and not timed_out
         reported_rc = MEMORY_KILL_EXIT if oom_fail else rc
@@ -2889,6 +2904,65 @@ class Dispatcher:
         self._lost_since.pop(sr.key, None)
         self._preemptions.pop(sr.key, None)
         self._unseen_losses.pop(sr.key, None)
+
+    def _collided(self, st: TickState, jr: _JobRec, sr: _ShardRec, rec: dict[str, Any], times: dict[str, Any]) -> bool:
+        """Whether the failed attempt is run again because it collided: Lake was refused a read-only
+        file (`perm_denied`) in a `.lake` of its checkout while another shard of the job ran there.
+        Each Lake build also restores or builds what is missing in the packages it depends on, which
+        its declared writes do not say, so two at once write one file and the later one fails. The
+        `.lake` counts from now on as written by this shard, and by each Lake build that ran beside
+        it, so that they exclude each other. A task that is not idempotent is not run again."""
+        paths = collided_paths(jr.job["manifest"], rec.get("perm_denied"))
+        beside = [s for s in jr.job["shards"]
+                  if s["shard_id"] != sr.sid and s.get("attempt_host") == sr.sh.get("attempt_host")
+                  and s.get("started_at") and s["started_at"] < st.now
+                  and (s["state"] == "running" or (s.get("ended_at") or 0.0) > sr.started_at)]
+        # One that collided beside this shard and waits to run again has no attempt any more: it noted this one.
+        if not paths or not (beside or sr.key in self._collisions) or not (sr.spec.get("kind") == "build" or sr.spec.get("idempotent")):
+            return False
+        n = self._collisions.get(sr.key, 0)
+        again = n < COLLISION_REQUEUES
+        self.events.event("write_collision", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid,
+                          attempt=sr.att_n, paths=paths, beside=sorted(s["shard_id"] for s in beside)[:8],
+                          requeued=again, times=times, **self._perm_denied_fields(rec),
+                          **self._workload_fields(sr.spec))
+        if not again:
+            return False
+        self._collisions[sr.key] = n + 1
+        for s in beside:
+            self._collisions.setdefault((jr.job["id"], s["shard_id"]), 0)
+        noted = self._collided_writes.setdefault(jr.job["id"], {})
+        beside_specs = [jr.spec_by_id[s["shard_id"]] for s in beside if s["shard_id"] in jr.spec_by_id]
+        for spec in [sr.spec, *(s for s in beside_specs if s.get("kind") == "build" and any(
+                ".lake" in Path(w).parts for w in s.get("writes") or []))]:
+            sid = str(spec.get("instance_of") or spec["id"])
+            noted[sid] = sorted({*noted.get(sid, []), *paths})
+        jr.job["collided_writes"] = noted
+        row = self._build_row(jr.job, sr.sid, None, sr.wname, st.now)
+        if row is not None:
+            jr.build_updates.append(row)
+        if sr.spec.get("instance_of"):
+            sr.sh["state"], sr.sh["ended_at"] = "cancelled", st.now
+        else:
+            sr.sh["state"] = self._requeue_state(jr.spec_by_id, jr.rows_by_id, sr.sid)
+        sr.sh["ready_at"] = st.now
+        jr.shard_updates.append({
+            "shard_id": sr.sid, "state": sr.sh["state"], "ready_at": st.now, "attempt_pid": None,
+            "attempt_pgid": None, "attempt_host": None, "attempt_token": None,
+            **({"ended_at": st.now} if sr.sh["state"] == "cancelled" else {}),
+        })
+        self._live_units.pop(sr.key, None)
+        self._lost_since.pop(sr.key, None)
+        return True
+
+    def _note_collided_writes(self, jobs: list[dict[str, Any]]) -> None:
+        """Give each active job the writes its collisions showed (`collided_writes`); forget the others'."""
+        active = {j["id"] for j in jobs}
+        self._collided_writes = {k: v for k, v in self._collided_writes.items() if k in active}
+        self._collisions = {k: n for k, n in self._collisions.items() if k[0] in active}
+        for j in jobs:
+            if (noted := self._collided_writes.get(j["id"])) is not None:
+                j["collided_writes"] = noted
 
     def _shard_cancel(self, st: TickState, jr: _JobRec, sr: _ShardRec) -> None:
         """1b. Cancelled while it runs: its unit is killed."""
@@ -3514,6 +3588,7 @@ class Dispatcher:
         _timed(fn_ms, "probes", self._publish_probes)
         worker_views = _timed(fn_ms, "worker_views", self._worker_views, st)
         st.active_jobs = _timed(fn_ms, "read_jobs", self.store.tick_jobs, queue_name=self.queue_name, limit=TICK_JOBS)
+        self._note_collided_writes(st.active_jobs)
         self._note_held(st.active_jobs, st.worker_states)
         active = {j["id"] for j in st.active_jobs}
         self._reached = {k: gib for k, gib in self._reached.items() if k[0] in active}
