@@ -53,6 +53,7 @@ class TestSessionCgroup(unittest.TestCase):
         assert cg is not None
         self.assertEqual(self.tree.own, cg)
         self.assertEqual((cg / "memory.high").read_text(), str(int(12 * GIB)))
+        self.assertEqual((cg / "memory.swap.max").read_text(), "0")
         self.assertEqual((cg / "cpu.max").read_text(), "400000 100000")
         self.assertEqual((cg / "memory.max").read_text(), "max")  # never set
         self.assertEqual((top / "sessions" / "cpu.weight").read_text(), "400")
@@ -62,7 +63,7 @@ class TestSessionCgroup(unittest.TestCase):
         self.enter(mem_high_gib=12, cpu_max_cores=4)
         cg = self.enter()
         assert cg is not None
-        self.assertEqual([(cg / f).read_text() for f in ("memory.high", "cpu.max")], ["max", "max 100000"])
+        self.assertEqual([(cg / f).read_text() for f in ("memory.high", "memory.swap.max", "cpu.max")], ["max", "max", "max 100000"])
 
     def test_nothing_where_cgroups_are_not_set_up_or_inside_a_shard(self) -> None:
         self.assertIsNone(self.enter())

@@ -57,6 +57,10 @@ def enter(topic: str, member: str, *, mem_high_gib: float | None = None, cpu_max
     cg.mkdir(exist_ok=True)
     # Before the CLI is in it, and also without a limit: an earlier session may have had one.
     (cg / "memory.high").write_text(containment._mem_value(mem_high_gib), encoding="utf-8")
+    try:  # with a limit no swap: a session swapping past it would pause the queue's starts on the whole host
+        (cg / "memory.swap.max").write_text("0" if mem_high_gib else "max", encoding="utf-8")
+    except OSError:
+        pass  # no swap accounting: nothing to bar
     (cg / "cpu.max").write_text(containment._cpu_max(cpu_max_cores), encoding="utf-8")
     (cg / "cgroup.procs").write_text(str(os.getpid()), encoding="utf-8")
     return cg

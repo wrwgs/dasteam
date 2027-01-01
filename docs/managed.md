@@ -105,7 +105,7 @@ When the CLI exits, the pane stays (`remain-on-exit`) and shows the exit status.
 
 On Linux with cgroup v2 set up by `dasteam-cgroup-setup` ([scheduling.md](scheduling.md#containment)), `dasteam managed run` moves itself into the cgroup `dasteam/sessions/<topic>.<NAME>`, beside the queue's `dasteam/work`, before it execs the CLI, on the host the member runs on. The CLI and everything it starts stay there, also what outlives it. Two keys under `[managed]` of that host's `config.toml` limit it; both are unset by default, which is no limit:
 
-- `session_mem_high_gib`: `memory.high`. Above it the kernel reclaims the session's memory (to swap, where the machine has some) and slows its processes down. There is never a `memory.max`: a CLI that stalls is seen and recovered, one that is killed loses work.
+- `session_mem_high_gib`: `memory.high`. Above it the kernel slows the session's processes down. With it the session gets no swap (`memory.swap.max = 0`): one that swapped past its limit would pause the queue's starts on the whole machine. There is never a `memory.max`: a CLI that stalls is seen and recovered, one that is killed loses work.
 - `session_cpu_max_cores`: `cpu.max`, the cores the session's processes use together.
 
 What follows from it:
