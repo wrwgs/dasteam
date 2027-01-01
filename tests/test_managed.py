@@ -88,6 +88,7 @@ env > "$out.env.tmp" && mv "$out.env.tmp" "$out.env"
 echo $$ > "$out.pid.tmp" && mv "$out.pid.tmp" "$out.pid"
 echo "ready-$(basename "$0")"  # one word: tmux may redraw spaces as cursor moves
 trap 'kill "$!" 2>/dev/null; echo bye; exit 0' HUP
+echo ready > "$out.ready.tmp" && mv "$out.ready.tmp" "$out.ready"
 while :; do sleep 60 & wait "$!"; done
 """
 
@@ -714,7 +715,7 @@ class TestTwoTeams(unittest.TestCase):
         self.a.add("Hermes", cli="claude", role="developer", cwd=str(self.h.work))
         self.b.add("Odin", cli="claude", role="developer", cwd=str(self.h.work))
         for name in ("Hermes", "Odin"):
-            self.h.wait_file(self.h.out / f"claude-{name}.argv")
+            self.h.wait_file(self.h.out / f"claude-{name}.ready")
 
     def cli(self, *argv: str, env: dict[str, str] | None = None) -> tuple[int, str]:
         out = io.StringIO()
@@ -2864,6 +2865,7 @@ class TestDashboardRelay(unittest.TestCase):
             active.release()
 
     def test_send_in_copy_mode_reaches_program(self) -> None:
+        self.h.tmux.run("set-option", "-g", "default-shell", "/bin/sh")
         tmux = lambda *args: self.h.tmux.run(*args).stdout.strip()
         in_mode = lambda s: tmux("display-message", "-p", "-t", f"={s}:", "#{pane_in_mode}")
 
@@ -2897,8 +2899,8 @@ class TestDashboardRelay(unittest.TestCase):
                         break
             self.assertIs(seen_alt, False)
             # Generate enough lines so scrollback exists.
-            ws.send_binary(b'seq 1 120\r')
-            read_until(ws, b"120")
+            ws.send_binary(b'seq 1 120; echo "SCROLL_$((6*7))_END"\r')
+            read_until(ws, b"SCROLL_42_END")
             # Scroll up via WebSocket JSON control message -> enters copy-mode -e.
             ws.send_text(json.dumps({"scroll": -5}))
             wait_for("scroll did not enter copy mode", lambda: in_mode(sess) == "1")
