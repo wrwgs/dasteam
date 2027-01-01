@@ -9,6 +9,7 @@ import http.client
 import json
 import socket
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -361,12 +362,19 @@ class RemoteStore:
         }
 
     def stream_events(self, *, timeout: float = 25.0,
+                      deadline: float | None = None,
                       on_connect: Callable[[], None] | None = None) -> Iterator[dict[str, Any]]:
-        """Yield SSE event dicts until timeout, disconnect, or `close()`; `on_connect` fires once subscribed."""
+        """Yield SSE event dicts until timeout, monotonic deadline, disconnect, or `close()`; `on_connect` fires once subscribed."""
         with self._lock:
             if self._closed:
                 return
-        conn, base = self._make_conn(timeout=timeout)
+        conn_timeout = timeout
+        if deadline is not None:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return
+            conn_timeout = min(timeout, rem)
+        conn, base = self._make_conn(timeout=conn_timeout)
         resp: http.client.HTTPResponse | None = None
         registered_sock: socket.socket | None = None
         try:
@@ -378,6 +386,12 @@ class RemoteStore:
                 if sock is not None:
                     self._stream_socks.add(sock)
                     registered_sock = sock
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return
+                if sock is not None:
+                    sock.settimeout(min(timeout, rem))
             conn.request("GET", f"{base}/events", headers=self._auth_headers({"Accept": "text/event-stream"}))
             resp = conn.getresponse()
             if resp.status != 200:
@@ -391,6 +405,12 @@ class RemoteStore:
                 with self._lock:
                     if self._closed:
                         return
+                if deadline is not None:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return
+                    if sock is not None:
+                        sock.settimeout(min(timeout, rem))
                 line = resp.fp.readline()
                 if not line:
                     break

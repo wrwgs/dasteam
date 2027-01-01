@@ -148,7 +148,11 @@ def run_codex_watcher(
                 if once:
                     return 0
                 if isinstance(store, RemoteStore):
-                    for _ in store.stream_events(timeout=heartbeat_interval_s):
+                    wait_deadline = last_hb + heartbeat_interval_s
+                    wait_rem = wait_deadline - time.monotonic()
+                    if wait_rem <= 0:
+                        continue
+                    for _ in store.stream_events(timeout=max(0.05, wait_rem), deadline=wait_deadline):
                         break
                 else:
                     time.sleep(0.75)

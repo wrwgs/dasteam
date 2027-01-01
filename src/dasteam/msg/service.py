@@ -373,12 +373,18 @@ def _queue_behind(
                     last_beat = now
                 else:
                     backoff.on_success()
-            rem = timeout_s - (time.monotonic() - start_mono) if timeout_s > 0 else float("inf")
+            now_wait = time.monotonic()
+            rem = timeout_s - (now_wait - start_mono) if timeout_s > 0 else float("inf")
             if timeout_s > 0 and rem <= 0:
                 return None, (2, {"messages": [], "passive_pending": 0})
             if isinstance(store, RemoteStore):
-                slice_t = min(heartbeat_interval_s, rem) if timeout_s > 0 else heartbeat_interval_s
-                for _ev in store.stream_events(timeout=max(0.05, slice_t)):
+                wait_deadline = last_beat + heartbeat_interval_s
+                if timeout_s > 0:
+                    wait_deadline = min(wait_deadline, start_mono + timeout_s)
+                wait_rem = wait_deadline - now_wait
+                if wait_rem <= 0:
+                    continue
+                for _ev in store.stream_events(timeout=max(0.05, wait_rem), deadline=wait_deadline):
                     break
             else:
                 if stop_event.wait(max(0.0, min(poll_interval_s, rem))):
@@ -627,22 +633,28 @@ def wait_for_mail(
                                 )
                                 return 0, batch
 
-                    if timeout_s > 0 and (now_m - start_mono) >= timeout_s:
+                    now_wait = time.monotonic()
+                    if timeout_s > 0 and (now_wait - start_mono) >= timeout_s:
                         return 2, {"messages": [], "passive_pending": probe_passive}
 
                     sleep_for = poll_interval_s
                     if first_seen_at is not None and deb > 0:
                         sleep_for = min(0.2, deb)
                     elif timeout_s > 0:
-                        rem = timeout_s - (now_m - start_mono)
+                        rem = timeout_s - (now_wait - start_mono)
                         if rem <= 0:
                             return 2, {"messages": [], "passive_pending": probe_passive}
                         sleep_for = min(sleep_for, rem)
 
                     if isinstance(store, RemoteStore) and first_seen_at is None:
-                        # Wait on SSE push up to heartbeat/timeout slice
-                        wait_slice = min(heartbeat_interval_s, timeout_s - (now_m - start_mono)) if timeout_s > 0 else heartbeat_interval_s
-                        for _ev in store.stream_events(timeout=max(0.05, wait_slice)):
+                        # Wait on SSE push up to heartbeat/timeout deadline
+                        wait_deadline = last_hb + heartbeat_interval_s
+                        if timeout_s > 0:
+                            wait_deadline = min(wait_deadline, start_mono + timeout_s)
+                        wait_rem = wait_deadline - now_wait
+                        if wait_rem <= 0:
+                            continue
+                        for _ev in store.stream_events(timeout=max(0.05, wait_rem), deadline=wait_deadline):
                             break
                     else:
                         if stop_event.wait(sleep_for):
