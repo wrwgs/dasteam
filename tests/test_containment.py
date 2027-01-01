@@ -51,7 +51,8 @@ class FakeCgroups:
     def _populate(self, cg: Path, controllers: str) -> None:
         files = {"cgroup.controllers": controllers, "cgroup.subtree_control": "", "cgroup.procs": ""}
         if "memory" in controllers:
-            files |= {"cpu.weight": "100", "memory.max": "max"}
+            files |= {"cpu.weight": "100", "memory.max": "max", "memory.high": "max", "memory.swap.max": "max",
+                      "cpu.max": "max 100000"}
         for name, text in files.items():
             if name == "cgroup.controllers" or not (cg / name).exists():
                 self._write(cg / name, text)

@@ -7,6 +7,9 @@ memory is read from it, and `memory.high` and `cpu.max` hold it back. Never `mem
 would choose what to kill, and could choose the CLI. At `memory.high` everything in the session hangs,
 the CLI too; `relieve` ends the largest process that is not the CLI's.
 
+The one server that all sessions of a CLI share on a host (Codex's) gets such a cgroup too, `SERVER`:
+it runs their tool commands, and nothing starts it from here, so `hold` moves it in.
+
 Linux with cgroup v2 set up by `dasteam-cgroup-setup` only; elsewhere every function here does nothing."""
 
 from __future__ import annotations
@@ -15,14 +18,17 @@ import os
 import select
 import signal
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import containment
-from .metrics import proc_private_gib
-from .process import SHELLS
+from .metrics import proc_private_gib, process_table
+from .process import SHELLS, environ
 
 SESSIONS = "sessions"
+SERVER = "_codex-server"  # the shared server's cgroup: a session's name has a dot and starts with no `_`
+MEMBER_ENV = "DASTEAM_MANAGED"  # whose session a process is of, `<topic>/<member>` (`managed.team.MANAGED_ENV`)
 # `cpu.weight` of all the sessions together, beside 100 for the queue's shards: 4:1, as
 # `dasteam-cgroup-setup` weights the agents it leaves in `init`.
 SESSIONS_WEIGHT = 400
@@ -61,21 +67,69 @@ def enter(topic: str, member: str, *, mem_high_gib: float | None = None, cpu_max
     top = _top(mount)
     if top is None:
         return None
-    sessions = top / SESSIONS
-    sessions.mkdir(exist_ok=True)
-    (sessions / "cpu.weight").write_text(str(SESSIONS_WEIGHT), encoding="utf-8")
-    containment._enable_controllers(sessions)
-    cg = sessions / f"{topic}.{member}"
-    cg.mkdir(exist_ok=True)
-    # Before the CLI is in it, and also without a limit: an earlier session may have had one.
-    (cg / "memory.high").write_text(containment._mem_value(mem_high_gib), encoding="utf-8")
-    try:  # with a limit no swap: a session swapping past it would pause the queue's starts on the whole host
-        (cg / "memory.swap.max").write_text("0" if mem_high_gib else "max", encoding="utf-8")
-    except OSError:
-        pass  # no swap accounting: nothing to bar
-    (cg / "cpu.max").write_text(containment._cpu_max(cpu_max_cores), encoding="utf-8")
+    cg = _limited(top, f"{topic}.{member}", mem_high_gib, cpu_max_cores)
     (cg / "cgroup.procs").write_text(str(os.getpid()), encoding="utf-8")
     return cg
+
+
+def _limited(top: Path, name: str, mem_high_gib: float | None, cpu_max_cores: float | None) -> Path:
+    """The cgroup `sessions/<name>`, made when it is not there, with these limits; also without one, since
+    an earlier session may have had it."""
+    sessions = top / SESSIONS
+    sessions.mkdir(exist_ok=True)
+    _set(sessions / "cpu.weight", str(SESSIONS_WEIGHT))
+    containment._enable_controllers(sessions)
+    cg = sessions / name
+    cg.mkdir(exist_ok=True)
+    _set(cg / "memory.high", containment._mem_value(mem_high_gib))
+    try:  # with a limit no swap: a session swapping past it would pause the queue's starts on the whole host
+        _set(cg / "memory.swap.max", "0" if mem_high_gib else "max")
+    except OSError:
+        pass  # no swap accounting: nothing to bar
+    _set(cg / "cpu.max", containment._cpu_max(cpu_max_cores))
+    return cg
+
+
+def _set(path: Path, value: str) -> None:
+    if path.read_text(encoding="utf-8").strip() != value:
+        path.write_text(value, encoding="utf-8")
+
+
+def hold(is_server: Callable[[int, str], bool], *, mem_high_gib: float | None = None,
+         cpu_max_cores: float | None = None, mount: Path | None = None) -> None:
+    """Move the shared server's processes (`is_server`, by pid and command name) and all they started into
+    `SERVER`, with these limits. What they start later is born there, so a pass normally only reads. Left
+    where it is: what runs in the rest of `dasteam`, services and shards. The memory a process already
+    has stays charged to the cgroup it came from. Raises OSError when the cgroup cannot be made."""
+    mount = mount or containment.CGROUP_MOUNT
+    top = _top(mount)
+    if top is None:
+        return
+    children: dict[int, list[int]] = {}
+    look: list[int] = []
+    for pid, parent, _group, name in process_table():
+        children.setdefault(parent, []).append(pid)
+        if is_server(pid, name):
+            look.append(pid)
+    if not look:
+        return
+    cg = _limited(top, SERVER, mem_high_gib, cpu_max_cores)
+    there = set(_pids(cg))
+    seen: set[int] = set()
+    while look:
+        pid = look.pop()
+        if pid in seen:
+            continue
+        seen.add(pid)
+        look += children.get(pid, [])
+        if pid in there:
+            continue
+        try:
+            own = containment._own_cgroup(mount, PROC / str(pid) / "cgroup")
+            if not own.is_relative_to(top) or own.is_relative_to(top / SESSIONS):
+                (cg / "cgroup.procs").write_text(str(pid), encoding="utf-8")
+        except OSError:
+            continue  # it ended, or is another user's
 
 
 def leave(mount: Path | None = None) -> None:
@@ -94,7 +148,8 @@ def leave(mount: Path | None = None) -> None:
 
 def _largest(pids: list[int], proc: Path = PROC) -> dict[str, Any] | None:
     """The process with the most private memory: its `pid`, its command's name (never its arguments,
-    which can hold secrets), its working directory and its GiB."""
+    which can hold secrets), its working directory, its GiB, and the member it runs for (`of`:
+    `<topic>/<member>`, None when its environment names none)."""
     gib, pid = max(((proc_private_gib(p), p) for p in pids), default=(0.0, 0))
     if gib <= 0:
         return None
@@ -106,7 +161,7 @@ def _largest(pids: list[int], proc: Path = PROC) -> dict[str, Any] | None:
         cwd = os.readlink(proc / str(pid) / "cwd")
     except OSError:
         cwd = None
-    return {"pid": pid, "command": command, "cwd": cwd, "gib": round(gib, 2)}
+    return {"pid": pid, "command": command, "cwd": cwd, "gib": round(gib, 2), "of": (environ(pid) or {}).get(MEMBER_ENV)}
 
 
 class _Proc(NamedTuple):
@@ -185,9 +240,10 @@ def _end(pid: int, cg: Path, grace_s: float = TERM_GRACE_S) -> str | None:
 
 def relieve(name: str, *, cli_pid: int | None, helpers: frozenset[str] = frozenset(),
             mount: Path | None = None) -> dict[str, Any] | None:
-    """End the largest process of the session cgroup `name` (`<topic>.<member>`) and return it as
-    `_largest` does, with the `signal` it took; `signal` None when it is the CLI's (`_clis`) and so was
-    left alone. None when nothing was found, or it ended by itself. Raises OSError when it cannot."""
+    """End the largest process of the session cgroup `name` (`<topic>.<member>`, or `SERVER`) and return it
+    as `_largest` does, with the `signal` it took; `signal` None when it is the CLI's (`_clis`), or one of
+    the server's own, and so was left alone. None when nothing was found, or it ended by itself. Raises
+    OSError when it cannot."""
     top = _top(mount or containment.CGROUP_MOUNT)
     if top is None:
         return None
@@ -196,7 +252,10 @@ def relieve(name: str, *, cli_pid: int | None, helpers: frozenset[str] = frozens
     big = _largest(pids)
     if big is None:
         return None
-    if big["pid"] in _clis(_table(pids), cli_pid, helpers):
+    procs = _table(pids)
+    own = ({p for p, s in procs.items() if s.name.startswith("codex")} if name == SERVER
+           else _clis(procs, cli_pid, helpers))
+    if big["pid"] in own:
         return {**big, "signal": None}
     took = _end(big["pid"], cg)
     return {**big, "signal": took} if took else None
@@ -215,7 +274,7 @@ def sessions(mount: Path | None = None) -> list[dict[str, Any]]:
     first), the limits in force `high_gib` and `cpu_cores` (None: none), and, from `ALERT_SHARE` of
     `high_gib` on, the `largest` process. `full`: it holds `FULL_SHARE` of its memory limit in what the
     kernel cannot just drop (with the mapped files: programs, libraries, data), and `high_events`: how
-    often the kernel has throttled it at the limit."""
+    often the kernel has throttled it at the limit. The shared server's has the topic ""."""
     top = _top(mount or containment.CGROUP_MOUNT)
     try:
         dirs = sorted(d for d in (top / SESSIONS).iterdir() if d.is_dir()) if top is not None else []
@@ -226,7 +285,7 @@ def sessions(mount: Path | None = None) -> list[dict[str, Any]]:
         topic, _, member = cg.name.rpartition(".")  # a member's name has no dot; a topic may
         try:
             pids = _pids(cg)
-            if not topic or not pids:
+            if not pids or not (topic or cg.name == SERVER):
                 continue
             mem = containment._private_gib(cg)
             high = (cg / "memory.high").read_text(encoding="utf-8").strip()
@@ -247,4 +306,4 @@ def sessions(mount: Path | None = None) -> list[dict[str, Any]]:
     return out
 
 
-__all__ = ["ALERT_SHARE", "available", "enter", "leave", "relieve", "sessions"]
+__all__ = ["ALERT_SHARE", "SERVER", "available", "enter", "hold", "leave", "relieve", "sessions"]

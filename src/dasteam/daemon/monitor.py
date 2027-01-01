@@ -22,7 +22,7 @@ from ..config import DasteamConfig
 from ..fans.install import START as FAN_SERVICE_START
 from ..levels import format_free, normalize_free
 from ..managed.limits import LIMITS_KEPT_S, account_limits, account_of, reset_text
-from ..managed.sessions import published_sessions
+from ..managed.sessions import published_codex_servers, published_sessions
 from ..managed.team import published_state
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..platform.notify import notify_owner
@@ -1019,52 +1019,71 @@ class TeamMonitor:
         """Alert a managed member whose session has held more than `ALERT_SHARE` of its memory limit for
         `SESSION_MEMORY_S`, then (on escalation) its managers, naming the largest process; the member
         whose process the host ended at the limit (`managed.sessions.Relief`); and the member and its
-        managers when the CLI itself holds the session at the limit, since it then hangs. Returns the
+        managers when the CLI itself holds the session at the limit, since it then hangs. The same for the
+        shared Codex server of a host, for the member whose process it is. Returns the
         keys of what holds now, sessions above the share however long, so that a monitor's restart
         resolves no open alert, and the hosts that report: the alerts of the others stay."""
         rows, hosts = published_sessions(self.store)
-        members = {(str(t["topic"]), str(m["name"]).lower()) for t in (self.store.list_managed_teams() if rows else [])
-                   for m in self.store.list_managed_members(topic=t["topic"])}
+        servers = published_codex_servers(self.store)
+        members: dict[tuple[str, str], dict[str, Any]] = {}
+        for t in self.store.list_managed_teams() if rows or servers else []:
+            for m in self.store.list_managed_members(topic=t["topic"]):
+                members[str(t["topic"]), str(m["name"]).lower()] = {**m, "on": m.get("host") or t["host"]}
         over: dict[str, float] = {}
         told: set[str] = set()
-        for (topic, member), r in rows.items():
-            if (topic, member) not in members:
-                continue  # another store's, or removed since
-            limit, name = r.get("high_gib"), r["member"]
-            key = f"{SESSION_MEMORY_KIND}:{r['host']}:{topic}:{member}"
 
-            def process(p: dict[str, Any]) -> str:
-                return (f"{sanitize_line(str(p['command']))} in {sanitize_line(str(p.get('cwd') or '?'))}, "
-                        f"{p['gib']:.1f} GiB")
+        def process(p: dict[str, Any]) -> str:
+            return f"{sanitize_line(str(p['command']))} in {sanitize_line(str(p.get('cwd') or '?'))}, {p['gib']:.1f} GiB"
 
+        def check(key: str, what: str, hangs: str, restart: str, r: dict[str, Any],
+                  to: Callable[[dict[str, Any] | None], dict[str, Any]]) -> None:
+            """`what` is limited, and `hangs` with it; `to`: whom an alert about a process of it concerns."""
             for e in r.get("ended") or []:
                 ended_key = f"{key}:ended:{int(e['at'])}"
                 told.add(ended_key)
-                head = (f"{name}'s session on {r['host']} hung at its {e['limit_gib']:g} GiB memory limit, CLI included: "
-                        "its largest process was ended")
+                head = f"{what} hung at its {e['limit_gib']:g} GiB memory limit, {hangs} included: its largest process was ended"
                 fired.append(self._emit_alert(
-                    kind=SESSION_MEMORY_KIND, dedup_key=ended_key, teams=[topic], agent=member, owner=name, mail_subject=head,
+                    kind=SESSION_MEMORY_KIND, dedup_key=ended_key, mail_subject=head, **to(e),
                     detail=f"{head} ({process(e)}; {e['signal']}). Do not start it again in the session: "
                            "builds and tests go through the queue (`queue run`)."))
             if r.get("stuck"):
                 told.add(f"{key}:stuck")
-                head = f"{name}'s session on {r['host']} hangs at its memory limit, and its largest process is the CLI's own"
+                head = f"{what} hangs at its memory limit, {hangs} included, and its largest process is its own"
                 fired.append(self._emit_alert(
-                    kind=SESSION_MEMORY_KIND, dedup_key=f"{key}:stuck", teams=[topic], agent=member, owner=name,
-                    managers=True, mail_subject=head,
-                    detail=f"{head} ({process(r['stuck'])}), which is never ended. "
-                           f"`dasteam managed restart {name} --team {topic}` resumes it."))
+                    kind=SESSION_MEMORY_KIND, dedup_key=f"{key}:stuck", mail_subject=head, **{**to(None), "managers": True},
+                    detail=f"{head} ({process(r['stuck'])}), which is never ended. {restart}"))
+            limit = r.get("high_gib")
             if not limit or r["mem_gib"] <= ALERT_SHARE * limit:
-                continue
+                return
             over[key] = self._session_over.get(key, ts)
             if ts - over[key] < SESSION_MEMORY_S:
-                continue
-            head = (f"{name}'s session on {r['host']} holds {r['mem_gib']:.1f} GiB of its {limit:g} GiB memory limit; "
+                return
+            head = (f"{what} holds {r['mem_gib']:.1f} GiB of its {limit:g} GiB memory limit; "
                     "at the limit it hangs, and its largest process is ended")
-            what = f" Largest process: {process(r['largest'])}." if r.get("largest") else ""
+            big = f" Largest process: {process(r['largest'])}." if r.get("largest") else ""
             fired.append(self._emit_alert(
-                kind=SESSION_MEMORY_KIND, dedup_key=key, teams=[topic], agent=member, owner=name, mail_subject=head,
-                detail=f"{head}.{what} Builds and tests go through the queue (`queue run`): end the ones that run in the session."))
+                kind=SESSION_MEMORY_KIND, dedup_key=key, mail_subject=head, **to(r.get("largest")),
+                detail=f"{head}.{big} Builds and tests go through the queue (`queue run`): end the ones that run in the session."))
+
+        for (topic, member), r in rows.items():
+            if (topic, member) not in members:
+                continue  # another store's, or removed since
+            route = {"teams": [topic], "agent": member, "owner": r["member"]}
+            check(f"{SESSION_MEMORY_KIND}:{r['host']}:{topic}:{member}", f"{r['member']}'s session on {r['host']}", "CLI",
+                  f"`dasteam managed restart {r['member']} --team {topic}` resumes it.", r, lambda _p, route=route: route)
+        for r in servers:
+            users = sorted({topic for (topic, _), m in members.items() if m["cli"] == "codex" and m["on"] == r["host"]})
+
+            def whose(p: dict[str, Any] | None, users: list[str] = users) -> dict[str, Any]:
+                """The member a process runs for, by its environment; else the managers of the teams that use the server."""
+                topic, _, name = str((p or {}).get("of") or "").rpartition("/")
+                m = members.get((topic, name.lower()))
+                return ({"teams": [topic], "agent": name.lower(), "owner": m["name"]} if m
+                        else {"teams": users, "managers": True})
+
+            check(f"{SESSION_MEMORY_KIND}:{r['host']}:codex-server", f"The shared Codex server on {r['host']}",
+                  "every Codex member there", "It has to be restarted by hand, which ends the running turn of every Codex "
+                  "member there.", r, whose)
         self._session_over = over
         return set(over) | told, set(hosts)
 

@@ -14,7 +14,9 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..adapters.launch import ADAPTERS
+from ..config import DasteamConfig
 from ..platform import session_cgroup
+from ..platform.process import cmdline
 from ..util import StoreBusy, host_name, now_ts
 
 PREFIX = "sessions:"
@@ -40,6 +42,27 @@ def session_limits(managed: Mapping[str, Any]) -> tuple[float | None, float | No
     return found[0], found[1], wrong
 
 
+def _name(r: Mapping[str, Any]) -> str:
+    """The name of a row's cgroup."""
+    return f"{r['topic']}.{r['member']}" if r["topic"] else str(r["member"])
+
+
+def is_codex_server(pid: int, name: str) -> bool:
+    """Whether `pid` is of the Codex server that all sessions of this host share, or of the daemon that
+    updates it: not a short-lived `codex app-server`, nor one that a gateway session runs for itself."""
+    if not name.startswith("codex") or not ADAPTERS["codex"].is_shared_server(pid):
+        return False
+    argv = cmdline(pid) or []
+    return "daemon" in argv or "--managed-daemon" in argv or any(a.startswith("unix:") for a in argv)
+
+
+def hold_codex_server(managed: Mapping[str, Any]) -> None:
+    """Keep the host's shared Codex server in a cgroup of its own, at twice a session's limits as
+    configured now: it runs the tool commands of every Codex member here."""
+    mem, cpu, _ = session_limits(managed)
+    session_cgroup.hold(is_codex_server, mem_high_gib=mem and 2 * mem, cpu_max_cores=cpu and 2 * cpu)
+
+
 class Relief:
     """Ends the largest process of each session that has sat at its memory limit for `FULL_S`: full at
     every look, and throttled again since the look before. Never the CLI's own: when that is the
@@ -57,9 +80,9 @@ class Relief:
         self._stuck: dict[str, dict[str, Any]] = {}
 
     def look(self, rows: list[dict[str, Any]], now: float) -> None:
-        events = {f"{r['topic']}.{r['member']}": r["high_events"] for r in rows}
+        events = {_name(r): r["high_events"] for r in rows}
         for r in rows:
-            name = f"{r['topic']}.{r['member']}"
+            name = _name(r)
             if not r["full"]:
                 self._since.pop(name, None)
                 self._stuck.pop(name, None)
@@ -77,7 +100,7 @@ class Relief:
                 del kept[name]
 
     def _relieve(self, name: str, r: dict[str, Any], now: float) -> None:
-        cli_pid, helpers = self._cli(r["topic"], r["member"])
+        cli_pid, helpers = self._cli(r["topic"], r["member"]) if r["topic"] else (None, frozenset())
         try:
             done = session_cgroup.relieve(name, cli_pid=cli_pid, helpers=helpers)
         except OSError as e:
@@ -113,12 +136,17 @@ def publish_sessions(store: Any, host: str, relief: Relief | None = None) -> Non
     if relief is not None:
         relief.look(rows, now_ts())
     store.report_service(name=PREFIX + host, fresh_s=FRESH_S, data={
-        "host": host, "available": session_cgroup.available(), "rows": rows})
+        "host": host, "available": session_cgroup.available(), "rows": [r for r in rows if r["topic"]],
+        "codex_server": next((r for r in rows if not r["topic"]), None)})
 
 
-def run_publisher(store: Any, host: str, stop: threading.Event) -> None:
+def run_publisher(store: Any, host: str, config: DasteamConfig, stop: threading.Event) -> None:
     relief = Relief(store)
     while not stop.is_set():
+        try:
+            hold_codex_server(config.managed)
+        except OSError as e:
+            print(f"dasteam managed serve: the shared Codex server has no cgroup of its own: {e}", file=sys.stderr, flush=True)
         try:
             publish_sessions(store, host, relief)
         except StoreBusy:
@@ -144,4 +172,11 @@ def published_sessions(store: Any) -> tuple[dict[tuple[str, str], dict[str, Any]
     return rows, hosts
 
 
-__all__ = ["PREFIX", "Relief", "publish_sessions", "published_sessions", "run_publisher", "session_limits"]
+def published_codex_servers(store: Any) -> list[dict[str, Any]]:
+    """The row of each host's shared Codex server, with its `host`."""
+    return [{**s["codex_server"], "host": str(s.get("host"))} for s in store.current_services(prefix=PREFIX)
+            if s.get("codex_server")]
+
+
+__all__ = ["PREFIX", "Relief", "hold_codex_server", "publish_sessions", "published_codex_servers", "published_sessions",
+           "run_publisher", "session_limits"]
