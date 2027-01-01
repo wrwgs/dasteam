@@ -229,13 +229,27 @@ class MappedCharge(unittest.TestCase):
         self.assertEqual(running[0], waiting[0])
 
     def test_start_keeps_the_mapped_charge(self) -> None:
-        est = PlanEstimate(1.0, 1.5, None, 1.0, 30.0, src="private", mapped_gib=3.0, checkout="/src")
+        est = PlanEstimate(1.0, 1.5, None, 1.0, 30.0, src="private", mapped_gib=3.0, checkout="/src", level="family(4)")
         cand = CandidateShard(
             "job", "s", "t", "default", "medium", {}, 0.0,
             est.bound_gib, est.cores, est.expected_s, est=est,
         )
         started = cand.start_estimate(est.bound_gib)
-        self.assertEqual((started.mapped_gib, started.checkout, started.src), (3.0, "/src", "private"))
+        self.assertEqual((started.mapped_gib, started.checkout, started.src, started.level),
+                         (3.0, "/src", "private", "family(4)"))
+
+    def test_start_fields_always_logs_keys_and_level(self) -> None:
+        from dasteam.queue.dispatcher import Dispatcher
+
+        est = PlanEstimate(1.0, 1.5, None, 1.0, 30.0, src="private", mapped_gib=3.0, checkout="/src", level="exact(5)")
+        spec = {"key_exact": "k|cmd", "key_family": "k|fam"}
+        cand = CandidateShard("job", "s", "t", "default", "medium", spec, 0.0,
+                              est.bound_gib, est.cores, est.expected_s, est=est)
+        fake = type("FakeDisp", (), {"_start_est": {}, "_workload_fields": staticmethod(Dispatcher._workload_fields)})()
+        fields = Dispatcher._start_fields(fake, cand, est.bound_gib, 1, None)
+        self.assertEqual(fields["key_exact"], "k|cmd")
+        self.assertEqual(fields["key_family"], "k|fam")
+        self.assertEqual(fields["est"]["level"], "exact(5)")
 
     def test_host_tree_copy_does_not_share_a_key(self) -> None:
         est = PlanEstimate(1.0, 1.0, None, 1.0, 30.0, mapped_gib=3.0, checkout="/src")
@@ -249,9 +263,10 @@ class MappedCharge(unittest.TestCase):
         self.assertNotIn("mapped", ev)
         self.assertNotIn("checkout", ev)
         self.assertIsNone(PlanEstimate.from_event(ev).mapped_gib)
-        charged = PlanEstimate(1.0, 1.0, None, 1.0, 30.0, mapped_gib=3.0, checkout="/src")
+        charged = PlanEstimate(1.0, 1.0, None, 1.0, 30.0, mapped_gib=3.0, checkout="/src", level="exact(5)")
         back = PlanEstimate.from_event(charged.to_event())
-        self.assertEqual((back.mapped_gib, back.checkout), (3.0, "/src"))
+        self.assertEqual((back.mapped_gib, back.checkout, back.level), (3.0, "/src", "exact(5)"))
+        self.assertNotIn("level", ev)
 
 
 class PrivateProfile(unittest.TestCase):
@@ -454,6 +469,7 @@ class PrivateProfile(unittest.TestCase):
             self.assertGreater(profile[1], combined)
             est = default_plan_estimate(on, spec)
             self.assertEqual(est.src, "private")
+            self.assertEqual(est.level, profile[2])
             self.assertEqual(est.bound_gib, combined)
             self.assertEqual(est.typical_gib, profile[0])
             self.assertEqual(est.mapped_gib, 1.0)
@@ -473,6 +489,7 @@ class PrivateProfile(unittest.TestCase):
             self.assertEqual(est.combined_bound_gib, combined)
             back = PlanEstimate.from_event(est.to_event())
             self.assertEqual(back.combined_bound_gib, combined)
+            self.assertEqual(back.level, profile[2])
             charged = _committed_with_charge(
                 [cand.mem_item], [(est.checkout, est.mapped_gib, 0.0)], 1.0,
             )

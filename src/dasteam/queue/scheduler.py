@@ -2134,6 +2134,9 @@ class PlanEstimate:
     # and the seconds and cores are the predictor's.
     outputs_there: bool | None = None
     build_runs: str | None = None
+    # The profile level that produced a private admission reservation (`exact(n)`, `workload(n)`,
+    # `family(n)`, or `global(n)`); None when combined admission stands.
+    level: str | None = None
 
     def of_build(self, history: History, spec: Mapping[str, Any], worker: str | None) -> PlanEstimate:
         """This estimate of build `spec` on `worker`, its seconds and cores those of the runs that found
@@ -2181,6 +2184,8 @@ class PlanEstimate:
             ev["outputs_there"] = self.outputs_there
         if self.build_runs is not None:
             ev["build_runs"] = self.build_runs
+        if self.level is not None:
+            ev["level"] = self.level
         return ev
 
     @classmethod
@@ -2202,7 +2207,8 @@ class PlanEstimate:
                        cpu_stretch=float(est.get("cpu_stretch") or 1.0),
                        over_cores=bool(est.get("over_cores")),
                        outputs_there=None if est.get("outputs_there") is None else bool(est["outputs_there"]),
-                       build_runs=None if est.get("build_runs") is None else str(est["build_runs"]))
+                       build_runs=None if est.get("build_runs") is None else str(est["build_runs"]),
+                       level=None if est.get("level") is None else str(est["level"]))
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
 
@@ -2228,12 +2234,16 @@ def _memory_fields(
     history: History, spec: dict[str, Any], typical: float, bound: float, mean: float | None, src: str,
 ) -> dict[str, Any]:
     """The memory fields and the `src` of a `PlanEstimate` with this combined reservation, after
-    private admission (`_apply_private_plan`), beside which the combined one is kept."""
-    p_typical, p_bound, p_mean, p_src, mapped, charge = _apply_private_plan(history, spec, typical, bound, mean, src)
-    split = p_src == "private"
-    return {"typical_gib": p_typical, "bound_gib": p_bound, "mean_gib": p_mean, "src": p_src,
-            "mapped_gib": mapped, "checkout": charge, "combined_typical_gib": typical if split else None,
-            "combined_bound_gib": max(bound, p_bound) if split else None, "combined_mean_gib": mean if split else None}
+    private admission (`_private_plan_memory_with_level`), beside which the combined one is kept."""
+    private = _private_plan_memory_with_level(history, spec, bound)
+    if private is None:
+        return {"typical_gib": typical, "bound_gib": bound, "mean_gib": mean, "src": src,
+                "mapped_gib": None, "checkout": None, "combined_typical_gib": None,
+                "combined_bound_gib": None, "combined_mean_gib": None, "level": None}
+    p_typical, p_bound, p_mean, mapped, charge, level = private
+    return {"typical_gib": p_typical, "bound_gib": p_bound, "mean_gib": p_mean, "src": "private",
+            "mapped_gib": mapped, "checkout": charge, "combined_typical_gib": typical,
+            "combined_bound_gib": max(bound, p_bound), "combined_mean_gib": mean, "level": level}
 
 
 def _history_memory(history: History, spec: dict[str, Any], src: str) -> dict[str, Any]:
@@ -2299,6 +2309,26 @@ def model_plan_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: Hist
                         raw=tuple(float(v) for v in raw), **memory)
 
 
+def _private_plan_memory_with_level(
+    history: History, spec: dict[str, Any], combined_bound_gib: float,
+) -> tuple[float, float, float | None, float, str, str] | None:
+    """`private_plan_memory`, plus the `private_admission_profile` level label (`source`)."""
+    profile = history.shard_private_profile(spec)
+    if profile is None:
+        return None
+    typical, upper, source, mapped = profile
+    _git, charge = charge_key(spec.get("cwd"), spec.get("workspace"), history._checkout_cache)
+    if charge is None:
+        return None
+    typical, bound, _ = declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
+    bound = max(bound, history.censored_private_floor_gib(spec))
+    own = source.startswith(WORKLOAD_LEVEL)
+    if not (own or source.startswith("global(")):
+        bound = min(bound, float(combined_bound_gib))
+    mean = history.mem_mean_gib(spec["key_workload"] if own else history.memory_key(spec), spec["key_family"])
+    return typical, bound, mean, mapped, charge, source
+
+
 def private_plan_memory(
     history: History, spec: dict[str, Any], combined_bound_gib: float,
 ) -> tuple[float, float, float | None, float, str] | None:
@@ -2313,20 +2343,8 @@ def private_plan_memory(
     command's family then. The caller reserves that bound and charges `mapped` once on
     `charge_key`. None keeps the combined reservation and adds no tree charge: the flag
     is off, the level does not qualify, or there is neither a checkout nor a workspace."""
-    profile = history.shard_private_profile(spec)
-    if profile is None:
-        return None
-    typical, upper, source, mapped = profile
-    _git, charge = charge_key(spec.get("cwd"), spec.get("workspace"), history._checkout_cache)
-    if charge is None:
-        return None
-    typical, bound, _ = declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
-    bound = max(bound, history.censored_private_floor_gib(spec))
-    own = source.startswith(WORKLOAD_LEVEL)
-    if not (own or source.startswith("global(")):
-        bound = min(bound, float(combined_bound_gib))
-    mean = history.mem_mean_gib(spec["key_workload"] if own else history.memory_key(spec), spec["key_family"])
-    return typical, bound, mean, mapped, charge
+    got = _private_plan_memory_with_level(history, spec, combined_bound_gib)
+    return None if got is None else got[:5]
 
 
 def default_plan_estimate(history: History, spec: dict[str, Any]) -> PlanEstimate:
@@ -2576,7 +2594,8 @@ class CandidateShard:
                             cpu_stretch=1.0 if est is None else est.cpu_stretch,
                             over_cores=est is not None and est.over_cores,
                             outputs_there=None if est is None else est.outputs_there,
-                            build_runs=None if est is None else est.build_runs)
+                            build_runs=None if est is None else est.build_runs,
+                            level=None if est is None else est.level)
 
 
 @dataclass

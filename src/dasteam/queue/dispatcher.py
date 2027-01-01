@@ -1327,6 +1327,9 @@ class Dispatcher:
         est = cand.start_estimate(bound_gib)
         self._start_est[(cand.job_id, cand.shard_id)] = (attempt, est)
         out: dict[str, Any] = {"est": est.to_event(), **self._workload_fields(cand.spec)}
+        for name in ("key_exact", "key_family"):
+            if name in cand.spec and name not in out:
+                out[name] = cand.spec[name]
         if cand.spec.get("key_workload") and cand.spec.get("kind") == "build":
             out["kind"] = "build"
         if cand.pin is not None:  # its job's pin: the only host it may be placed on
