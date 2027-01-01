@@ -378,6 +378,7 @@ class TickState:
     plan_jobs: list[dict[str, Any]] = field(default_factory=list)
     plan_res: PlanResult = field(default_factory=PlanResult)
     worker_caps: dict[str, frozenset[str]] = field(default_factory=dict)
+    pressure: dict[str, dict[str, Any]] = field(default_factory=dict)
     est_stats: dict[str, Any] = field(default_factory=dict)
     started_n: int = 0
 
@@ -576,6 +577,7 @@ class Dispatcher:
         # Per worker, `(time, room with nothing of the queue running)`: the falling maxima of the last
         # `ROOM_WINDOW_S` (`_most_room`).
         self._rooms: dict[str, list[tuple[float, float]]] = {}
+        self._pressured: set[str] = set()  # Native reporters over threshold, until both signals clear.
         self._rooms_since: float | None = None  # when `_rooms` began: this dispatcher's first plan
         # The attempts of each shard that an online worker lost sight of: not counted in `max_attempts`.
         self._unseen_losses: dict[tuple[str, str], int] = {}
@@ -3571,11 +3573,31 @@ class Dispatcher:
             st.started_n += 1
         self._refused_starts = refused
 
+    def _pressure_reserves(self, st: TickState) -> dict[str, float]:
+        """Per-worker reserves. _load_workers already dropped stale heartbeats."""
+        reserves: dict[str, float] = {}
+        for reporter, group in self.qcfg.pressure_groups.items():
+            report = st.online_workers.get(reporter, {})
+            compressor, swap = report.get("compressor_gib"), report.get("swap_used_gib")
+            if not all(type(x) in (float, int) and 0 <= x < math.inf for x in (compressor, swap)):
+                self._pressured.discard(reporter)
+                continue
+            if compressor >= group.compressor_gib or swap >= group.swap_used_gib:
+                self._pressured.add(reporter)
+            elif compressor < 0.8 * group.compressor_gib and swap < 0.8 * group.swap_used_gib:
+                self._pressured.discard(reporter)
+            for worker, reserve in group.reserves_gib.items():
+                reserves[worker] = reserve if reporter in self._pressured else 0.0
+                st.pressure[worker] = {"reporter": reporter, "compressor_gib": compressor,
+                                       "swap_used_gib": swap, "reserve_gib": reserves[worker]}
+        return reserves
+
     def _worker_views(self, st: TickState) -> list[WorkerView]:
         """The online workers as the plan sees them; their capabilities also in `st.worker_caps`."""
         # Each online worker's capabilities: what it found by the current probes (else none yet).
         st.worker_caps = {w: caps.host_set(st.get("capabilities"), self._probes) for w, st in st.online_workers.items()}
         worker_views: list[WorkerView] = []
+        reserves = self._pressure_reserves(st)
         if self._rooms_since is None:
             self._rooms_since = st.now
         for wname, wstate in sorted(st.online_workers.items()):
@@ -3583,6 +3605,9 @@ class Dispatcher:
             w_bp = wstate.get("backpressure") or ("preempted" if wname in st.worker_preempted else None)
             w_ms = wstate.get("max_starts_per_tick")
             w_room = float(wstate.get("avail_room_gib") or 0.0)
+            reserve = reserves.get(wname, 0.0)
+            if wname in st.pressure:
+                st.pressure[wname]["effective_room_gib"] = w_room - reserve
             worker_views.append(
                 WorkerView(
                     name=wname,
@@ -3592,6 +3617,7 @@ class Dispatcher:
                     shard_cpu_cap_factor=float(wstate.get("shard_cpu_cap_factor") or 0.0),
                     cpu_used=host_cpu_used(w_running),
                     avail_room_gib=w_room,
+                    pressure_reserve_gib=reserve,
                     max_room_gib=self._most_room(wname, w_room + sum(r.mem_gib for r in w_running), st.now),
                     running=w_running,
                     backpressure=w_bp,
@@ -3781,6 +3807,7 @@ class Dispatcher:
                 **({"shard_cpu_cap_factor": f} if (f := wstate.get("shard_cpu_cap_factor")) else {}),
                 "mem_avail_gib": wstate.get("mem_avail_gib"),
                 "avail_room_gib": wstate.get("avail_room_gib"),
+                **({"pressure": st.pressure[wname]} if wname in st.pressure else {}),
                 "queue_working_set_v1_gib": wstate.get("queue_working_set_v1_gib"),
                 "queue_priv_gib": wstate.get("queue_priv_gib"),
                 "mapped_v1_by_tree": wstate.get("mapped_v1_by_tree"),

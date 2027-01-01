@@ -77,6 +77,62 @@ def _ready(res: PlanResult) -> set[float]:
     return {p["ready_s"] for p in res.placed.values()}
 
 
+class TestPressureRoutes(unittest.TestCase):
+    def run_route(self, *, build: float, fetch: float, pending: bool = False, reserve: float = 4,
+                  source_reserve: float | None = None, packed_in: float | None = 0.0) -> PlanResult:
+        job = _backlog(1)
+        job["manifest"]["shards"][1]["pools"] = {"exclusive": 1}
+        job["manifest"]["pin"] = {"host": "vm", "reason": "only destination"}
+        if pending:
+            job["build_hosts"].append({"build_id": "B", "host": "vm", "state": "pending",
+                                        "run": "B@vm", "via": f"fetch:{COORDINATOR}"})
+
+        def estimate(history: History, c: Any, worker: str | None) -> Any:
+            got = default_plan_estimate(history, c.spec)
+            size = fetch if c.is_fetch else 8 if c.spec.get("archive") == "pack" else build if c.shard_id == "B" else 1
+            return dataclasses.replace(got, typical_gib=size, bound_gib=size, mean_gib=size,
+                                       expected_s=1.0 if c.shard_id == "B" else 5.0)
+
+        vm = _view("vm", 16, allow_exclusive=True, avail_room_gib=10, pressure_reserve_gib=reserve)
+        workers = [vm]
+        if source_reserve is not None:
+            workers.append(_view(COORDINATOR, 16, avail_room_gib=10, pressure_reserve_gib=source_reserve))
+        small = _job("k", [_spec("small")])
+        small["manifest"]["pin"] = job["manifest"]["pin"]
+        return _plan([job, small], workers, build_s=1, fetch_from=_from_home(packed_in), estimate=estimate)
+
+    def test_pending_fetch_waits_on_unstarted_pack_only(self) -> None:
+        def pending(reserve, packed_in):
+            return self.run_route(build=1, fetch=1, pending=True, reserve=0,
+                                  source_reserve=reserve, packed_in=packed_in)
+
+        res = pending(4, None)
+        self.assertEqual(res.blocked_reasons[("j", "T0")], "mem")
+        self.assertEqual((res.draining, res.aged_hold_for, res.build_failed), ([], None, []))
+        self.assertEqual([(c.shard_id, c.worker) for c in res.starts], [("small", "vm")])
+        for reserve, packed_in in ((0, None), (4, 0.0), (4, 2.0)):
+            active = pending(reserve, packed_in)
+            self.assertEqual(active.draining, ["vm"])
+            self.assertEqual(active.build_failed, [])
+            self.assertEqual(active.placed[("j", "T0")]["ready_s"], 5 + (5 if packed_in is None else packed_in))
+
+    def test_pressure_selects_the_route_that_fits(self) -> None:
+        res = self.run_route(build=8, fetch=1)
+        self.assertEqual(res.fetch, {("j", "B", "vm"): COORDINATOR})
+        self.assertEqual(res.build_failed, [])
+        local = self.run_route(build=1, fetch=8)
+        self.assertEqual((local.host_builds, local.fetch), ([("j", "B", "vm")], {}))
+
+    def test_pending_fetch_cannot_be_replaced_by_a_small_build(self) -> None:
+        res = self.run_route(build=1, fetch=8, pending=True)
+        self.assertEqual(res.blocked_reasons[("j", "T0")], "mem")
+        self.assertEqual((res.draining, res.aged_hold_for, res.build_failed), ([], None, []))
+        self.assertEqual([c.shard_id for c in res.starts], ["small"])
+        cleared = self.run_route(build=1, fetch=8, pending=True, reserve=0)
+        self.assertEqual(cleared.draining, ["vm"])
+        self.assertEqual(cleared.placed[("j", "T0")]["ready_s"], 5.0)
+
+
 class TestFetchOrBuild(unittest.TestCase):
     def test_a_fetch_sooner_than_a_build_is_chosen_and_asks_one_pack(self) -> None:
         res = _plan([_backlog()], _workers("mac2"), build_s=600.0, fetch_from=_from_home(None))

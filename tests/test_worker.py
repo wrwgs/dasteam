@@ -8,6 +8,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -498,6 +499,18 @@ class TestWorkerMemoryPressure(unittest.TestCase):
         worker._reclaim_rates = lambda now: (0.0, 0.0)  # type: ignore[method-assign]
         worker._cpu_throttled_cores = lambda now: rates.pop(0)  # type: ignore[method-assign]
         return worker
+
+    def test_darwin_heartbeat_preserves_missing_swap_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            worker = self._worker_with_throttle(td, [0.0, 0.0])
+            metrics = _fake_metrics()
+            metrics.compressor_gib, metrics.swap_used_gib = 3.5, None
+            worker.sampler = SimpleNamespace(sample=lambda interval_s=0.0: metrics)
+            with mock.patch("dasteam.queue.worker.sys", SimpleNamespace(**{**vars(sys), "platform": "darwin"})):
+                first = worker.tick()
+                self.assertEqual((first["compressor_gib"], first["swap_used_gib"]), (3.5, None))
+                metrics.swap_used_gib = 0.0
+                self.assertEqual(worker.tick()["swap_used_gib"], 0.0)
 
     def test_one_tick_throttle_bursts_never_enter_backpressure(self) -> None:
         rates = [1.5 if i % 8 == 0 else 0.0 for i in range(40)]

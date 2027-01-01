@@ -336,6 +336,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
             "inactive_count": 10 * ppg,
             "external_page_count": 18 * ppg,
             "inactive_internal_count": 6 * ppg,
+            "compressor_page_count": 3 * ppg,
         }
         fake_psutil = SimpleNamespace(
             virtual_memory=mock.Mock(return_value=SimpleNamespace(total=64 * (1024 ** 3), available=5 * (1024 ** 3)))
@@ -346,6 +347,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
             with mock.patch.object(metrics_mod, "psutil", fake_psutil):
                 with_psutil = metrics_mod._darwin_vm_stat()
         self.assertEqual(without_psutil, with_psutil)
+        self.assertEqual(without_psutil["compressor"], 3.0)
         fake_psutil.virtual_memory.assert_not_called()
         # 1 (free_nospec) + 18 (external) + 6 (inactive_anon) = 25 GiB
         self.assertAlmostEqual(without_psutil["avail"], 25.0, places=6)
@@ -942,6 +944,15 @@ class TestPlatformAndAdapters(unittest.TestCase):
         for name in ("team", "queue"):
             self.assertTrue((grok_home / "skills" / name / "SKILL.md").is_file())
 
+    def test_darwin_swap_uses_the_used_bytes_of_a_complete_reading(self) -> None:
+        def sysctl(name, usage, size, *_):
+            self.assertEqual(name, b"vm.swapusage")
+            usage._obj.total, usage._obj.used = 8 << 30, 3 << 30
+            return 0
+
+        with mock.patch.object(metrics_mod, "_darwin_libsystem", return_value=SimpleNamespace(sysctlbyname=sysctl)):
+            self.assertEqual(metrics_mod._darwin_swap(), (8, 3))
+
     def test_host_sampler_survives_sandbox_denied_syscalls(self) -> None:
         """HostSampler and boot_id degrade cleanly when sandbox denies Mach/ctypes, sysctl, psutil, or getloadavg."""
         for exc_cls in (PermissionError, SystemError):
@@ -975,7 +986,7 @@ class TestPlatformAndAdapters(unittest.TestCase):
                         self.assertGreaterEqual(sample.mem_total_gib, 0.0)
                         self.assertGreaterEqual(sample.mem_avail_gib, 0.0)
                         self.assertEqual(sample.swap_total_gib, 0.0)
-                        self.assertEqual(sample.swap_used_gib, 0.0)
+                        self.assertEqual(sample.swap_used_gib, None if plat == "darwin" else 0.0)
 
         # On macOS, denied Mach host_statistics64 falls back to vm_stat via darwin_memory() without touching psutil.
         vm_stat_out = (

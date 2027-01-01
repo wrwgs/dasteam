@@ -69,7 +69,7 @@ class HostMetrics:
     mem_avail_gib: float
     mem_used_gib: float
     swap_total_gib: float
-    swap_used_gib: float
+    swap_used_gib: float | None
     swap_out_mib_s: float
     pressure_level: str
     boot_id: str
@@ -85,6 +85,7 @@ class HostMetrics:
     # The kernel's own reclaimable slab, shown only. A container's cgroup counts none where the kernel
     # does not account its memory per cgroup (`cgroup.memory=nokmem`), so this is the whole kernel's.
     mem_kernel_slab_gib: float | None = None
+    compressor_gib: float | None = None
 
     def __post_init__(self) -> None:
         if self.mem_headroom_gib is None:
@@ -109,7 +110,8 @@ class HostMetrics:
             "mem_avail_gib": round(self.mem_avail_gib, 2),
             "mem_used_gib": round(self.mem_used_gib, 2),
             "swap_total_gib": round(self.swap_total_gib, 2),
-            "swap_used_gib": round(self.swap_used_gib, 2),
+            "swap_used_gib": _round_opt(self.swap_used_gib),
+            "compressor_gib": _round_opt(self.compressor_gib),
             "swap_out_mib_s": round(self.swap_out_mib_s, 2),
             "pressure_level": self.pressure_level,
             "boot_id": self.boot_id,
@@ -508,6 +510,7 @@ def darwin_memory(
     inactive_count: int,
     external_page_count: int,
     inactive_internal_count: int | None = None,
+    compressor_page_count: int | None = None,
 ) -> dict[str, float | None]:
     """Compute macOS HostMetrics memory fields (GiB) from Mach VM page counters.
 
@@ -553,6 +556,7 @@ def darwin_memory(
         "avail": avail_gib,
         "used": max(0.0, total_gib - avail_gib),
         "free": free_nospec * page_size / GIB,
+        "compressor": None if compressor_page_count is None else compressor_page_count * page_size / GIB,
         "cache": ext * page_size / GIB,
         "slab": None,
         "headroom": avail_gib,
@@ -600,6 +604,7 @@ def _darwin_host_vm_info64() -> dict[str, int | None] | None:
             "inactive_count": int(st.inactive_count),
             "external_page_count": int(st.external_page_count),
             "inactive_internal_count": inactive_internal,
+            "compressor_page_count": int(st.compressor_page_count),
         }
     except Exception:
         return None
@@ -659,7 +664,27 @@ def _darwin_vm_stat() -> dict[str, float | None]:
         inactive_count=pages.get("inactive", 0),
         external_page_count=pages.get("file-backed", 0),
         inactive_internal_count=None,
+        compressor_page_count=pages.get("occupied by compressor"),
     )
+
+
+class _SwapUsage(ctypes.Structure):
+    # Darwin's struct xsw_usage (sys/sysctl.h).
+    _fields_ = [("total", ctypes.c_uint64), ("avail", ctypes.c_uint64), ("used", ctypes.c_uint64),
+                ("pagesize", ctypes.c_uint32), ("encrypted", ctypes.c_int32)]
+
+
+def _darwin_swap() -> tuple[float, float | None]:
+    """A failed reading must not be mistaken for zero swap in pressure decisions."""
+    usage = _SwapUsage()
+    size = ctypes.c_size_t(ctypes.sizeof(usage))
+    try:
+        if (_darwin_libsystem().sysctlbyname(b"vm.swapusage", ctypes.byref(usage), ctypes.byref(size), None, 0) == 0
+                and size.value == ctypes.sizeof(usage)):
+            return usage.total / GIB, usage.used / GIB
+    except (OSError, SystemError, AttributeError, ctypes.ArgumentError):
+        pass
+    return 0.0, None
 
 
 def _darwin_pressure_level() -> str:
@@ -783,13 +808,7 @@ class HostSampler:
             pressure = _linux_psi_level()
         elif sys.platform == "darwin":
             mem = _darwin_vm_stat()
-            swap_tot, swap_used = 0.0, 0.0
-            if psutil is not None:
-                try:
-                    sm = psutil.swap_memory()
-                    swap_tot, swap_used = sm.total / GIB, sm.used / GIB
-                except Exception:
-                    pass
+            swap_tot, swap_used = _darwin_swap()
             pressure = _darwin_pressure_level()
         else:
             mem.update(total=0.0, avail=0.0, used=0.0)
@@ -830,6 +849,7 @@ class HostSampler:
             mem_slab_gib=mem["slab"],
             mem_headroom_gib=mem["headroom"],
             mem_kernel_slab_gib=mem.get("kernel_slab"),
+            compressor_gib=mem.get("compressor"),
         )
 
 

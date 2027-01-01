@@ -150,6 +150,40 @@ class WorkerSettings:
         self.cache_cap = machine.cache_cap
 
 
+@dataclass(frozen=True)
+class PressureGroup:
+    """A Mac's native reporter and the reserve on each worker sharing that Mac."""
+
+    compressor_gib: float
+    swap_used_gib: float
+    reserves_gib: dict[str, float]
+
+
+def _pressure_groups(raw: Any) -> dict[str, PressureGroup]:
+    def positive(value: Any) -> float:
+        if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
+            raise ValueError("pressure_groups thresholds and reserves must be finite positive GiB")
+        return float(value)
+
+    if not isinstance(raw, dict):
+        raise ValueError("pressure_groups must be a table by native reporter")
+    groups: dict[str, PressureGroup] = {}
+    seen: set[str] = set()
+    for reporter, group in raw.items():
+        if not isinstance(group, dict) or set(group) != {"compressor_gib", "swap_used_gib", "reserves_gib"}:
+            raise ValueError("pressure_groups need compressor_gib, swap_used_gib and reserves_gib")
+        reserves = group["reserves_gib"]
+        if not isinstance(reserves, dict) or not reserves:
+            raise ValueError("pressure_groups reserves_gib must name at least one worker")
+        members = {reporter, *reserves}
+        if seen & members or any(not isinstance(w, str) or not w.strip() or w.strip() != w for w in members):
+            raise ValueError("pressure_groups need disjoint groups of named workers")
+        seen.update(members)
+        groups[reporter] = PressureGroup(positive(group["compressor_gib"]), positive(group["swap_used_gib"]),
+                                         {worker: positive(n) for worker, n in reserves.items()})
+    return groups
+
+
 @dataclass
 class QueueConfig:
     name: str = "default"
@@ -181,6 +215,7 @@ class QueueConfig:
     # max(60 s, 0.5 * expected_s), its effective bound is min(start_bound, max(typical, 1.5 * mem_gib)),
     # recomputed every tick so it rises again at once when the shard grows.
     live_mem_bound: bool = False
+    pressure_groups: dict[str, PressureGroup] = field(default_factory=dict)
     # An explicit cap overrides automatic cgroup-aware pacing (0 = unlimited).
     max_starts_per_tick: int | None = None
     # The most ready shards of one class (priority class and the machines that may run it) a plan
@@ -893,6 +928,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.predictor_per_machine = _bool(name, "predictor_per_machine", raw["predictor_per_machine"])
     if "archive_transfer" in raw:
         qc.archive_transfer = _bool(name, "archive_transfer", raw["archive_transfer"])
+    if "pressure_groups" in raw:
+        qc.pressure_groups = _pressure_groups(raw["pressure_groups"])
     if "live_mem_bound" in raw:
         qc.live_mem_bound = _bool(name, "live_mem_bound", raw["live_mem_bound"])
     for key in ("attempt_file_cap_mib", "attempt_job_cap_mib", "attempt_keep_days"):
