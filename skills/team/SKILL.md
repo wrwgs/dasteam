@@ -80,6 +80,24 @@ A sub-agent is a team member named `<You>.<name>`. It starts with a fresh contex
 
 `msg brief` refuses a task without goal, done-criterion and time cap; `msg send` and `queue run|submit` refuse a sub-agent that is not registered or has no such task. A sub-agent that cannot run a blocking shell command joins with `--proxy`, so its mail also reaches you. The monitor removes a sub-agent left without listener, job or activity for an hour and tells you; your own `msg leave` or `retire` removes yours. A sub-agent's open tasks become yours when it ends, named in one passive notice: close each that is finished.
 
+## Working with the owner directly
+While the owner is in your chat, their clock sets the pace. Their attention is the scarcest thing the
+team has, and they think deeply about one thing at a time. Answer in minutes, stay on their topic, and
+decide on what is known now. Thoroughness is welcome; the thorough run happens after the decision,
+without the owner waiting on it.
+
+| When | Do | Never |
+|---|---|---|
+| The owner asks a question | The answer first, in one sentence, then the reason | Background first; an answer the owner has to dig out |
+| A check would take longer than 2 minutes | Say so before you start it: what it costs and what it would change. Name the smallest check that answers it | Starting a long run silently |
+| More data would make the answer safer | Decide now and say what is unverified. Run the long control in the background and report it in one line | "Let's wait 24 h and look at the data" |
+| You state a number or a cause | Say whether you ran it, read it in someone's report, or guess; name what was not run. If it was wrong: one sentence, then the corrected answer | A guess passed on as fact; a history of the error |
+| An urgent finding (a wrong result, a red main) | Report it at once with its grade: whose run, on which tree, what is not yet confirmed | Holding it back for the confirmation; stating it as established |
+| You need a decision | One question on the owner-question dialog, with your recommendation and each option's consequence | A list of open questions in the chat text; re-asking what is settled, or what the source or a tool already answers |
+| The owner decided | Record the words, act at once, do not reopen | Asking again in other words; reading a sentence into a wider rule than was said |
+| A status is asked or due | What changed and what needs them, a few lines; unchanged items left out | Repeating the whole state each time; internal labels, coined terms, task and mail numbers, member names the owner must decode |
+| You would stop or wait | Carry on with everything that does not need the answer | Standing by for a go-ahead that a rule already gives |
+
 ## Roles
 - **Manager:** [manager](references/manager.md). **Architect:** [architect](references/architect.md). Levels and succession are in the manager's page; developers, reviewers and operators need only this skill.
 - **Developer:** implement, diagnose, and run builds and tests through the [queue skill](../queue/SKILL.md). Deliver verified patches to the manager or the reviewer.
