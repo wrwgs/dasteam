@@ -18,6 +18,7 @@ from ..daemon.github import pr_display_state, pr_url
 from ..machine_names import MachineNames, display_names
 from ..managed.tokens import token_rows
 from ..msg.service import capacity_text, down_tag, format_message_headline, stale_status_minutes
+from ..offers import count_running_by_offer, find_offer_key
 from ..platform.metrics import DiskSpace, HostMetrics, HostSampler, machine_metric_fields
 from ..prices import _model_id
 from ..queue import blocked
@@ -72,6 +73,52 @@ def _sorted_counts(counts: dict[str, int]) -> list[dict[str, Any]]:
     return [{"model": m, "count": n} for m, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))]
 
 
+def _model_counts_with_offers(
+    counts: dict[str, int],
+    member_counts: dict[str, int],
+    members: list[tuple[str, dict[str, int]]],
+    subs_by_parent: dict[str, list[str | None]],
+) -> list[dict[str, Any]]:
+    allowed_by_key: dict[str, int] = {}
+    used_by_key: dict[str, int] = {}
+    for m_key, offers in members:
+        pos = {k: int(v) for k, v in offers.items() if not isinstance(v, bool) and int(v) > 0}
+        if not pos:
+            continue
+        used = count_running_by_offer(pos, subs_by_parent.get(m_key, ()))
+        for k, cap in pos.items():
+            allowed_by_key[k] = allowed_by_key.get(k, 0) + cap
+            used_by_key[k] = used_by_key.get(k, 0) + used.get(k, 0)
+    if not allowed_by_key:
+        return _sorted_counts(counts)
+    matched: set[str] = set()
+    rows: list[dict[str, Any]] = []
+    for m, n in counts.items():
+        k = find_offer_key(allowed_by_key, m)
+        if k is not None:
+            matched.add(k)
+            rows.append({
+                "model": m,
+                "count": n,
+                "members": member_counts.get(m, 0),
+                "subagents": used_by_key.get(k, 0),
+                "allowed": allowed_by_key[k],
+            })
+        else:
+            rows.append({"model": m, "count": n})
+    for k, cap in allowed_by_key.items():
+        if k not in matched:
+            rows.append({
+                "model": k,
+                "count": 0,
+                "members": 0,
+                "subagents": used_by_key.get(k, 0),
+                "allowed": cap,
+            })
+    rows.sort(key=lambda r: (-r["count"], r["model"]))
+    return rows
+
+
 def active_model_counts(roster: list[dict[str, Any]], topics: set[str] | None = None) -> dict[str, Any]:
     """Counts of currently active members and sub-agents per model (without effort suffix),
     in total and per team (`topics`: lowercase topic slugs to include, or None for all).
@@ -79,10 +126,18 @@ def active_model_counts(roster: list[dict[str, Any]], topics: set[str] | None = 
     Active = `state in ("listening", "alive")` from `store.who()` (a live listener heartbeat,
     or a heartbeat within `who_stale_s`, or a queued/running queue job). Silent, done, and
     retired sessions are excluded. Model names are normalized via `prices._model_id`; missing
-    models are counted as `"unknown"`.
+    models are counted as `"unknown"`. Models covered by a shown active member's sub-agent
+    allowance (`offers`) also carry `members`, `subagents`, and `allowed` (using `offers.py`
+    matching); an allowance key with no active model still gets a row with `count: 0`.
     """
     total: dict[str, int] = {}
+    total_members: dict[str, int] = {}
     by_team: dict[str, dict[str, int]] = {}
+    by_team_members: dict[str, dict[str, int]] = {}
+    members_total: list[tuple[str, dict[str, int]]] = []
+    members_by_team: dict[str, list[tuple[str, dict[str, int]]]] = {}
+    subs_total: dict[str, list[str | None]] = {}
+    subs_by_team: dict[str, dict[str, list[str | None]]] = {}
     for r in roster:
         if r.get("state") not in ACTIVE_STATES:
             continue
@@ -95,12 +150,38 @@ def active_model_counts(roster: list[dict[str, Any]], topics: set[str] | None = 
         if topics is not None and not r_topics:
             continue
         total[model] = total.get(model, 0) + 1
+        parent = str(r.get("parent") or "").strip().lower()
+        if parent:
+            subs_total.setdefault(parent, []).append(r.get("model"))
+        else:
+            total_members[model] = total_members.get(model, 0) + 1
+            offers = r.get("offers")
+            if isinstance(offers, dict) and offers:
+                m_key = str(r.get("agent_key") or r.get("agent") or "").strip().lower()
+                members_total.append((m_key, offers))
         for t in r_topics:
             tc = by_team.setdefault(t, {})
             tc[model] = tc.get(model, 0) + 1
+            if parent:
+                subs_by_team.setdefault(t, {}).setdefault(parent, []).append(r.get("model"))
+            else:
+                tm = by_team_members.setdefault(t, {})
+                tm[model] = tm.get(model, 0) + 1
+                offers = r.get("offers")
+                if isinstance(offers, dict) and offers:
+                    m_key = str(r.get("agent_key") or r.get("agent") or "").strip().lower()
+                    members_by_team.setdefault(t, []).append((m_key, offers))
     return {
-        "total": _sorted_counts(total),
-        "by_team": {t: _sorted_counts(by_team[t]) for t in sorted(by_team)},
+        "total": _model_counts_with_offers(total, total_members, members_total, subs_total),
+        "by_team": {
+            t: _model_counts_with_offers(
+                by_team[t],
+                by_team_members.get(t, {}),
+                members_by_team.get(t, []),
+                subs_by_team.get(t, {}),
+            )
+            for t in sorted(by_team)
+        },
     }
 
 

@@ -280,6 +280,73 @@ class TestActiveModelCounts(unittest.TestCase):
                 },
             })
 
+    def test_allowance_counts_and_zero_rows(self) -> None:
+        roster = [
+            {"agent": "Ann", "agent_key": "ann", "parent": None, "state": "listening",
+             "model": "claude-opus-5-5-high", "topics": ["alpha"],
+             "offers": {"opus": 2, "sonnet": 3, "gemini": 1}},
+            {"agent": "Ann.a", "agent_key": "ann.a", "parent": "ann", "state": "alive",
+             "model": "claude-opus-5-5", "topics": ["alpha"]},
+            {"agent": "Ann.b", "agent_key": "ann.b", "parent": "ann", "state": "listening",
+             "model": "claude-sonnet-5-5", "topics": ["alpha"]},
+            {"agent": "Bob", "agent_key": "bob", "parent": None, "state": "listening",
+             "model": "claude-opus-5-5", "topics": ["alpha", "beta"],
+             "offers": {"opus": 1, "opus-5-5": 2}},
+            {"agent": "Bob.c", "agent_key": "bob.c", "parent": "bob", "state": "alive",
+             "model": "claude-opus-5-5-high", "topics": ["alpha"]},
+            # Uncovered member
+            {"agent": "Cy", "agent_key": "cy", "parent": None, "state": "alive",
+             "model": "gpt-6.2-sol", "topics": ["beta"], "offers": None},
+            # Member with cleared offers ({}) contributes nothing
+            {"agent": "Dee", "agent_key": "dee", "parent": None, "state": "listening",
+             "model": "gpt-6.2-sol", "topics": ["beta"], "offers": {}},
+            # Silent member and its allowance are excluded
+            {"agent": "Eli", "agent_key": "eli", "parent": None, "state": "silent",
+             "model": "claude-opus-5-5", "topics": ["alpha"], "offers": {"opus": 99, "haiku": 5}},
+        ]
+        got = active_model_counts(roster)
+        # claude-opus-5-5 matches the longer key "opus-5-5" (Bob's offer: 1 sub-agent / 2 allowed),
+        # while "opus" matches no active model id in total so it still gets a 0/3 row.
+        self.assertEqual(got["total"], [
+            {"model": "claude-opus-5-5", "count": 4, "members": 2, "subagents": 1, "allowed": 2},
+            {"model": "gpt-6.2-sol", "count": 2},
+            {"model": "claude-sonnet-5-5", "count": 1, "members": 0, "subagents": 1, "allowed": 3},
+            {"model": "gemini", "count": 0, "members": 0, "subagents": 0, "allowed": 1},
+            {"model": "opus", "count": 0, "members": 0, "subagents": 1, "allowed": 3},
+        ])
+        self.assertEqual(got["by_team"]["beta"], [
+            {"model": "gpt-6.2-sol", "count": 2},
+            {"model": "claude-opus-5-5", "count": 1, "members": 1, "subagents": 0, "allowed": 2},
+            {"model": "opus", "count": 0, "members": 0, "subagents": 0, "allowed": 1},
+        ])
+        self.assertEqual(json.loads(json.dumps(got)), got)
+
+    def test_allowance_sole_key_and_topic_filter(self) -> None:
+        roster = [
+            {"agent": "Ann", "agent_key": "ann", "parent": None, "state": "listening",
+             "model": "claude-opus-5-5", "topics": ["alpha"], "offers": {"opus": 2}},
+            # Running sub-agent with unknown model counts against sole offer key "opus"
+            {"agent": "Ann.x", "agent_key": "ann.x", "parent": "ann", "state": "alive",
+             "model": None, "topics": ["alpha"]},
+            {"agent": "Bob", "agent_key": "bob", "parent": None, "state": "listening",
+             "model": "claude-opus-5-5", "topics": ["beta"], "offers": {"opus": 5, "gemini": 4}},
+            {"agent": "Bob.y", "agent_key": "bob.y", "parent": "bob", "state": "alive",
+             "model": "gemini-4-neon", "topics": ["beta"]},
+        ]
+        got = active_model_counts(roster, topics={"alpha"})
+        self.assertEqual(got, {
+            "total": [
+                {"model": "claude-opus-5-5", "count": 1, "members": 1, "subagents": 1, "allowed": 2},
+                {"model": "unknown", "count": 1},
+            ],
+            "by_team": {
+                "alpha": [
+                    {"model": "claude-opus-5-5", "count": 1, "members": 1, "subagents": 1, "allowed": 2},
+                    {"model": "unknown", "count": 1},
+                ],
+            },
+        })
+
 
 @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
 class TestCard(unittest.TestCase):
@@ -333,6 +400,30 @@ assert.equal(body()[1].attrs.card, undefined);  // no tokens: no members to show
 ui.topic = "a"; renderTokens({ ...s, tokens: [], active_models });
 assert.equal(layoutHas.has("tokens"), true);
 assert.deepEqual(cells(shown[0]).slice(1).map(r => r.slice(0, 2)), [["opus-5-5", "2"], ["total", "2"]]);
+// Allowance entries show A/N with a title of members and sub-agents running; 0/N still gets a row; total stays sum of count.
+const offered_models = {
+  total: [
+    { model: "claude-opus-5-5", count: 3, members: 1, subagents: 2, allowed: 4 },
+    { model: "gpt-6.2-sol", count: 1 },
+    { model: "gemini", count: 0, members: 0, subagents: 0, allowed: 2 },
+  ],
+  by_team: {
+    a: [{ model: "gemini", count: 0, members: 0, subagents: 0, allowed: 2 }],
+  },
+};
+ui.topic = null; renderTokens({ ...s, tokens: rows, active_models: offered_models });
+assert.deepEqual(cells(shown[0]).slice(1).map(r => r.slice(0, 2)), [
+  ["opus-5-5", "2/4"],
+  ["6.2-sol", "1"],
+  ["gemini", "0/2"],
+  ["total", "4"],
+]);
+assert.equal(body()[0].kids[1].attrs.title, "1 member, 2 of 4 sub-agents running");
+assert.equal(body()[1].kids[1].attrs.title, undefined);
+assert.equal(body()[2].kids[1].attrs.title, "0 members, 0 of 2 sub-agents running");
+ui.topic = "a"; renderTokens({ ...s, tokens: [], active_models: offered_models });
+assert.equal(layoutHas.has("tokens"), true);
+assert.deepEqual(cells(shown[0]).slice(1).map(r => r.slice(0, 2)), [["gemini", "0/2"], ["total", ""]]);
 """, str(PAGE)], check=True)
 
 if __name__ == "__main__":
