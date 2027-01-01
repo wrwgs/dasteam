@@ -2782,8 +2782,19 @@ function spendBy(rows, span, key) {
 // `attrs(sum)`: its row's.
 // `counts` (the models' table): the members and sub-agents running each model now, a column of its own.
 function tokenTable(head, sums, limit, attrs = () => null, total = null, counts = null) {
-  const now = s => !counts ? null : el("td", { class: "tnow",
-    text: String((s === total ? [...counts.values()].reduce((a, n) => a + n, 0) : counts.get(s.key)) || "") });
+  const entryCount = v => v == null ? 0 : typeof v === "number" ? v : v.count || 0;
+  const now = s => {
+    if (!counts) return null;
+    if (s === total) return el("td", { class: "tnow", text: String([...counts.values()].reduce((a, v) => a + entryCount(v), 0) || "") });
+    const v = counts.get(s.key);
+    if (v != null && typeof v === "object" && v.allowed != null) {
+      const m = v.members ?? Math.max(0, (v.count || 0) - (v.subagents || 0));
+      const sub = v.subagents || 0;
+      return el("td", { class: "tnow", title: `${m} ${m === 1 ? "member" : "members"}, ${sub} of ${v.allowed} sub-agents running`,
+        text: `${sub}/${v.allowed}` });
+    }
+    return el("td", { class: "tnow", text: String(entryCount(v) || "") });
+  };
   const name = s => !counts ? s.key : s.key.replace(/^(claude|gemini|gpt)-/, "");
   const line = (s, a) => el("tr", a, el("td", { title: counts ? s.key : null }, nameToken(name(s))), now(s), el("td", { text: tokenText(s.tokens[0] + s.tokens[2]) }),
     el("td", { class: "tcached", text: tokenText(s.tokens[1]) }), el("td", { text: tokenText(s.tokens[3]) }),
@@ -2800,7 +2811,7 @@ function tokenTable(head, sums, limit, attrs = () => null, total = null, counts 
 function renderTokens(s) {
   const rows = (s.tokens || []).filter(r => inTopic(r.topic)), span = ui.tokenSpan, model = r => r.model_id || r.model || "unknown model";
   const running = (ui.topic ? s.active_models?.by_team?.[ui.topic] : s.active_models?.total) || [];
-  const counts = new Map(running.map(a => [a.model === "unknown" ? "unknown model" : a.model, a.count]));
+  const counts = new Map(running.map(a => [a.model === "unknown" ? "unknown model" : a.model, a.allowed != null ? a : a.count]));
   const has = Object.values(s.ui?.layout || {}).flat().includes("tokens") && (rows.some(r => [...r.hour, ...r.today].some(n => n > 0)) || counts.size > 0);
   layoutHas[has ? "add" : "delete"]("tokens");
   document.getElementById("tokensbtn").hidden = !has;
