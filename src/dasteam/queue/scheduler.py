@@ -5283,8 +5283,10 @@ class _Placement:
                 if bound is not None and bound.ineligible_reason(c, c.target) is None:
                     ready_s, missing, _ = _timed(self.fn_ms, "ready_times", self._ready_s, c, bound)
                     if math.isinf(ready_s):
-                        self.plan.res.build_failed.append(key)
-                        self.plan.res.blocked_reasons[key] = self._unbuildable_reason(c, [bound])
+                        why = self._unbuildable_reason(c, [bound])
+                        if why == "host-build-failed":
+                            self.plan.res.build_failed.append(key)
+                        self.plan.res.blocked_reasons[key] = why
                         unplaceable.add(key)
                     else:
                         is_pack = PACK_MARK in c.shard_id and bool(c.spec.get("instance_of"))
@@ -5331,8 +5333,10 @@ class _Placement:
                 else:
                     options[w.host] = self._option(w, c, ready_s, missing, exact=len(hosts) == 1)
             if all(math.isinf(v[2]) for v in options.values()):
-                self.plan.res.build_failed.append(key)
-                self.plan.res.blocked_reasons[key] = self._unbuildable_reason(c, hosts)
+                why = self._unbuildable_reason(c, hosts)
+                if why == "host-build-failed":
+                    self.plan.res.build_failed.append(key)
+                self.plan.res.blocked_reasons[key] = why
                 unplaceable.add(key)
                 continue
             need = self._builds_before(c.job_id, c.shard_id)
