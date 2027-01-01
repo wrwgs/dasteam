@@ -269,6 +269,79 @@ class TestScratch(unittest.TestCase):
             mon.check_once()
         self.assertEqual([a for a in self.store.list_alerts(open_only=True) if a["kind"] == "scratch_orphans"], [])
 
+    def test_orphans_skips_symlink_aliases_to_live_trees(self) -> None:
+        self.small_floor()
+        mon = self.monitor()
+        self.store.join_session(session_id="d", agent="Dead", topics=["t"], status="done")
+        self.store.leave_session(session_id="d", done_status="done")
+        self.store.join_session(session_id="s", agent="Hector.live", topics=[], status="working")
+
+        # Live targets
+        self.big("Hector-review-exit", "Priam-shared", "Hector.live-work")
+        # Dead/unowned targets
+        self.big("Hector.gone-real", "Dead-tree", "unowned-dir")
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        (outside / "data").write_bytes(os.urandom(512 << 10))
+
+        # Symlinks to live member trees (absolute, relative, chain, subdir, another live member, active sub-agent)
+        (self.root / "Hector.review-exit").symlink_to(self.root / "Hector-review-exit")
+        os.symlink("Hector-review-exit", self.root / "Hector.review-rel")
+        os.symlink("Hector.review-exit", self.root / "Hector.review-chain")
+        (self.root / "Hector.review-sub").symlink_to(self.root / "Hector-review-exit" / "build")
+        (self.root / "Hector.to-priam").symlink_to(self.root / "Priam-shared")
+        (self.root / "Hector.to-sub").symlink_to(self.root / "Hector.live-work")
+
+        # Symlinks that MUST stay counted as orphans
+        (self.root / "Hector.to-dead").symlink_to(self.root / "Dead-tree")
+        (self.root / "Hector.to-gone").symlink_to(self.root / "Hector.gone-real")
+        (self.root / "Hector.to-unowned").symlink_to(self.root / "unowned-dir")
+        (self.root / "Hector.outside").symlink_to(outside)
+        (self.root / "Hector.self-root").symlink_to(self.root)
+
+        # Dangling link: _is_live_alias returns False (entries() does not yield broken links)
+        (self.root / "Hector.dangling").symlink_to(self.root / "Hector.missing")
+        states = {a["agent"]: a for a in self.store.agent_states()}
+        self.assertFalse(scratch._is_live_alias(self.root, self.root.resolve(), "Hector.dangling", states))
+
+        found = scratch.orphans(self.store, self.root)
+        self.assertEqual(
+            found["hector"],
+            [
+                "Hector.gone-real",
+                "Hector.outside",
+                "Hector.self-root",
+                "Hector.to-dead",
+                "Hector.to-gone",
+                "Hector.to-unowned",
+            ],
+        )
+        self.assertEqual(found["dead"], ["Dead-tree"])
+
+        # Monitor alert names only the real orphans and non-live symlinks, not the live aliases.
+        alerts = {a["dedup_key"]: a["items"] for a in self.orphan_alerts(mon)}
+        self.assertEqual(
+            alerts["scratch_orphans:hector"],
+            [
+                "Hector.gone-real",
+                "Hector.outside",
+                "Hector.self-root",
+                "Hector.to-dead",
+                "Hector.to-gone",
+                "Hector.to-unowned",
+            ],
+        )
+
+        # Once Hector retires (`done`), aliases to Hector-review-exit become orphans too.
+        self.store.leave_session(session_id="s")
+        self.store.leave_session(session_id="h", done_status="landed")
+        after = scratch.orphans(self.store, self.root)["hector"]
+        self.assertIn("Hector-review-exit", after)
+        self.assertIn("Hector.review-exit", after)
+        self.assertIn("Hector.review-rel", after)
+        self.assertIn("Hector.review-chain", after)
+        self.assertNotIn("Hector.to-priam", after)  # Priam is still live
+
 
 if __name__ == "__main__":
     unittest.main()

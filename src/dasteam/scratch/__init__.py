@@ -124,23 +124,62 @@ def transfer(store: Any, root: Path, agent: str, successor: str) -> dict[str, li
     return out
 
 
+def _is_live_tree(name: str, states: dict[str, dict[str, Any]]) -> bool:
+    """Whether `name` (an entry directly under scratch root) belongs to a live member or a member
+    who left to come back, rather than a retired (`done`) member or a finished sub-agent."""
+    o = owner(name, states)
+    if o is None:
+        return False
+    st = states[o]
+    if st["parent"]:  # a sub-agent still registered: its own while it is active
+        return st["state"] == "active"
+    return st["state"] != "done" and not (len(name) > len(o) and name[len(o)] == ".")
+
+
+def _is_live_alias(root: Path, root_resolved: Path, name: str, states: dict[str, dict[str, Any]]) -> bool:
+    """Whether `root / name` is a symlink whose resolved target is inside a live member's tree
+    under `root`. Dangling links, loops, links outside `root`, links to `root` itself, and links
+    to unowned or dead-owner trees return False."""
+    path = root / name
+    if not path.is_symlink():
+        return False
+    try:
+        target = path.resolve(strict=True)
+        rel = target.relative_to(root_resolved)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    if not rel.parts:
+        return False
+    return _is_live_tree(rel.parts[0], states)
+
+
 def orphans(store: Any, root: Path, agent_states: list[dict[str, Any]] | None = None) -> dict[str, list[str]]:
     """Trees whose owner has ended and no job uses, by the member who answers for them: a finished
     sub-agent's fall to its parent, a retired (`done`) member's stay its own (its team's managers
-    are told). The trees of agents who are there, of members who left to come back, and those
-    named after no agent are nobody's concern here."""
+    are told). The trees of agents who are there, of members who left to come back, symlinks whose
+    target is a live member's tree, and those named after no agent are nobody's concern here."""
     states = {a["agent"]: a for a in (store.agent_states() if agent_states is None else agent_states)}
     found: dict[str, list[str]] = {}
+    root_resolved: Path | None = None
     for e in entries(root):
+        if _is_live_tree(e, states):
+            continue
         o = owner(e, states)
         if o is None:
             continue
+        if (root / e).is_symlink():
+            if root_resolved is None:
+                try:
+                    root_resolved = root.resolve()
+                except OSError:
+                    root_resolved = root
+            if _is_live_alias(root, root_resolved, e, states):
+                continue
         st = states[o]
-        if st["parent"]:  # a sub-agent still registered: its own while it is active
-            if st["state"] != "active":
-                found.setdefault(st["parent"], []).append(e)
-        elif st["state"] == "done" or (len(e) > len(o) and e[len(o)] == "."):
-            found.setdefault(o, []).append(e)  # retired, or a finished sub-agent's tree
+        if st["parent"]:
+            found.setdefault(st["parent"], []).append(e)
+        else:
+            found.setdefault(o, []).append(e)
     if found:
         used = in_use(store, root)
         found = {m: kept for m, trees in found.items() if (kept := [t for t in trees if t not in used])}
