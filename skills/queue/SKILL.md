@@ -5,7 +5,7 @@ description: Schedule builds, tests, benchmarks, and gates via `queue` (`queue.t
 
 # Shared Machine & Job Queue (`queue`)
 
-Every build, test suite, benchmark or verification run goes through `queue`: work run beside it is invisible to its memory and fair-share admission. A probe of a few seconds stays in your shell. The one other exception: a direct build that the project's own skill or rules name (a queued job cannot update your tree), sized and declared as non-queue work.
+Every build, test suite, benchmark or verification run goes through `queue`: work run beside it is invisible to its memory and fair-share admission. A probe of a few seconds stays in your shell. The one other exception: a direct build that the project's own skill or rules name (a queued job cannot update your tree), sized and declared as non-queue work. An agent that does not follow these guidelines is throttled.
 
 ## What to submit
 | You want to run | Submit |
