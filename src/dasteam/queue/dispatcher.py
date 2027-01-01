@@ -3766,7 +3766,7 @@ class Dispatcher:
                 "mem_psi": wstate.get("mem_psi"),
                 # Its machine's services, by name (the worker measures them outside its shards).
                 "services_mem_gib": wstate.get("services_mem_gib"),
-                "mem_model": mem_model_summary(w_running, self.qcfg),
+                "mem_model": mem_model_summary(w_running, self.qcfg, now=st.now),
                 "exclusive": holds_exclusive(w_running, w_starts),
                 "draining": wname in st.plan_res.draining,
                 "capabilities": (None if self._probes and (wstate.get("capabilities") or {}).get("probes") != self._probes

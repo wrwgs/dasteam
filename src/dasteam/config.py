@@ -177,6 +177,10 @@ class QueueConfig:
     # tails above the typical peaks with factor 1: linearly within a key family, in quadrature
     # across families. Replaces `mem_tail_k`.
     mem_exceed_target: float = 0.02
+    # Live memory bound on running shards (default off): once a shard has run
+    # max(60 s, 0.5 * expected_s), its effective bound is min(start_bound, max(typical, 1.5 * mem_gib)),
+    # recomputed every tick so it rises again at once when the shard grows.
+    live_mem_bound: bool = False
     # An explicit cap overrides automatic cgroup-aware pacing (0 = unlimited).
     max_starts_per_tick: int | None = None
     # The most ready shards of one class (priority class and the machines that may run it) a plan
@@ -889,6 +893,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.predictor_per_machine = _bool(name, "predictor_per_machine", raw["predictor_per_machine"])
     if "archive_transfer" in raw:
         qc.archive_transfer = _bool(name, "archive_transfer", raw["archive_transfer"])
+    if "live_mem_bound" in raw:
+        qc.live_mem_bound = _bool(name, "live_mem_bound", raw["live_mem_bound"])
     for key in ("attempt_file_cap_mib", "attempt_job_cap_mib", "attempt_keep_days"):
         if getattr(qc, key) <= 0:
             raise ValueError(f"queues.{name}.{key} must be > 0")

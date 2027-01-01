@@ -1892,19 +1892,53 @@ def _mem_total(linear: float, typ_sum: float, tail_sq: float) -> float:
     return min(linear, typ_sum + math.sqrt(max(0.0, tail_sq)))
 
 
-def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> dict[str, Any]:
+LIVE_MEM_BOUND_MIN_S = 60.0
+LIVE_MEM_BOUND_ELAPSED_SHARE = 0.5
+LIVE_MEM_BOUND_FACTOR = 1.5
+
+
+def live_bound_gib(r: "RunningShardView", now: float) -> float:
+    """The live effective bound of a running shard (`live_mem_bound`).
+
+    Keeps the start bound until the shard has run `max(60 s, 0.5 * expected_s)`.
+    From then on, returns `min(bound_gib, max(eff_typical_gib, 1.5 * mem_gib))`,
+    recomputed every tick so it rises again at once when the shard grows.
+    """
+    elapsed = max(0.0, now - r.started_at)
+    if elapsed < max(LIVE_MEM_BOUND_MIN_S, LIVE_MEM_BOUND_ELAPSED_SHARE * r.expected_s):
+        return r.bound_gib
+    return min(r.bound_gib, max(r.eff_typical_gib, LIVE_MEM_BOUND_FACTOR * r.mem_gib))
+
+
+def running_mem_item(r: "RunningShardView", now: float, cfg: QueueConfig) -> tuple[float, ...]:
+    """`r.mem_item`, with `bound` lowered to `live_bound_gib(r, now)` when `cfg.live_mem_bound` is on."""
+    if not cfg.live_mem_bound:
+        return r.mem_item
+    bound = live_bound_gib(r, now)
+    if bound == r.bound_gib:
+        return r.mem_item
+    return _mem_commitment_item(
+        r.mem_gib, r.eff_typical_gib, bound, r.mean_gib,
+        r.combined_typical_gib, r.combined_bound_gib, r.combined_mean_gib,
+    )
+
+
+def mem_model_summary(
+    running: list["RunningShardView"], cfg: QueueConfig, *, now: float | None = None,
+) -> dict[str, Any]:
     """What admission assumed about `running` (one machine's shards), for the event log, to set
     against the memory actually in use: `used_gib` now, `peak_sum_gib` if all were at their
     typical peak at once, `mean_sum_gib` over the `mean_known` shards with a measured mean, and
-    the reservation for growth (`committed_gib`)."""
+    the reservation for growth (`committed_gib`). When `cfg.live_mem_bound` is on and `now` is
+    given, also records `live_bound_sum_gib` and `live_bound_active`."""
     committed = _committed_with_charge(
-        [r.mem_item for r in running],
+        [running_mem_item(r, now, cfg) if now is not None else r.mem_item for r in running],
         ((r.checkout, r.mapped_gib, r.mapped_resident_gib) for r in running),
         cfg.mem_pending_factor,
         [r.key_family for r in running],
     )
     known = [r for r in running if r.mean_gib is not None]
-    return {
+    out: dict[str, Any] = {
         "shards": len(running),
         "used_gib": round(sum(r.mem_gib for r in running), 2),
         "peak_sum_gib": round(sum(r.eff_typical_gib for r in running), 2),
@@ -1912,6 +1946,11 @@ def mem_model_summary(running: list["RunningShardView"], cfg: QueueConfig) -> di
         "mean_known": len(known),
         "committed_gib": round(committed, 2),
     }
+    if cfg.live_mem_bound and now is not None:
+        live_bounds = [live_bound_gib(r, now) for r in running]
+        out["live_bound_sum_gib"] = round(sum(live_bounds), 2)
+        out["live_bound_active"] = sum(1 for r, lb in zip(running, live_bounds, strict=True) if lb < r.bound_gib)
+    return out
 
 
 # How far the cores the running shards were admitted with may exceed the CPU budget. They may at
@@ -3120,7 +3159,7 @@ def _shadow_time(
     held_mapped = held_part if held_part is not None else (None, None, 0.0)
     cpu, room, t = cpu_avail_raw, avail_room_gib, 0.0
     for i, r in enumerate(pending):
-        rem_items = [p.mem_item for p in pending[i:]]
+        rem_items = [running_mem_item(p, now, cfg) for p in pending[i:]]
         parts = [(p.checkout, p.mapped_gib, p.mapped_resident_gib) for p in pending[i:]]
         need_committed = _committed_with_charge(
             [*rem_items, held.item_on(worker)], [*parts, held_mapped], cfg.mem_pending_factor,
@@ -3561,7 +3600,7 @@ class _Plan:
                 cpu_avail_raw=float(w.cpu_budget) - float(w.cpu_used),
                 cpu_avail=max(0.0, float(w.cpu_budget) - float(w.cpu_used)),
                 avail_room_gib=float(w.avail_room_gib),
-                load=_MemLoad.of((r.mem_item for r in w.running), (r.mapped_part for r in w.running),
+                load=_MemLoad.of((running_mem_item(r, now, cfg) for r in w.running), (r.mapped_part for r in w.running),
                                  cfg.mem_pending_factor, (r.key_family for r in w.running)),
                 running=list(w.running),
                 running_count=len(w.running),
@@ -4577,7 +4616,7 @@ class _Placement:
             got = self.memory_walks[w.host] = _timed(
                 self.fn_ms, "memory_walk", _MemWalk,
                 w.avail_room_gib,
-                (_WorkEnd(r.remaining_s(self.plan.now), r.mem_item, r.mapped_part, r.mem_gib, r.key_family) for r in w.running),
+                (_WorkEnd(r.remaining_s(self.plan.now), running_mem_item(r, self.plan.now, self.plan.cfg), r.mapped_part, r.mem_gib, r.key_family) for r in w.running),
                 self.plan.cfg.mem_pending_factor)
         return got
 
