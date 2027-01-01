@@ -691,12 +691,18 @@ def plain_model_estimate(pred: Any, raw: Any, spec: dict[str, Any], history: His
         mean = float(pred[0])
         src = "model"
     combined = typical, bound, mean
-    typical, bound, mean, src, mapped, charge = scheduler._apply_private_plan(history, spec, typical, bound, mean, src)
-    kept = combined if src == "private" else (None, None, None)
+    private = scheduler._private_plan_memory_with_level(history, spec, bound)
+    if private is None:
+        kept, mapped, charge, level = (None, None, None), None, None, None
+    else:
+        kept = combined
+        typical, bound, mean, mapped, charge, level = private
+        src = "private"
     measured = history.measured_cores(spec["key_exact"], spec["key_family"], spec["cores"]) or 0.0
     return PlanEstimate(typical_gib=typical, bound_gib=bound, mean_gib=mean, cores=max(float(pred[2]), measured),
                         expected_s=float(pred[4]), src=src, raw=tuple(float(v) for v in raw), mapped_gib=mapped,
-                        checkout=charge, combined_typical_gib=kept[0], combined_bound_gib=kept[1], combined_mean_gib=kept[2])
+                        checkout=charge, combined_typical_gib=kept[0], combined_bound_gib=kept[1], combined_mean_gib=kept[2],
+                        level=level)
 
 
 class PlainEstimates:
