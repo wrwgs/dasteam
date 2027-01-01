@@ -28,13 +28,22 @@ from dasteam.util import host_name
 DEADLINE_S = 10.0
 
 
+SERVER_MAX_LIFETIME_S = 5.0
+
+
 def _make_fast_keepalive_sse_server(
     comment_interval_s: float = 0.04,
+    max_lifetime_s: float = SERVER_MAX_LIFETIME_S,
 ) -> tuple[ThreadingHTTPServer, threading.Thread, str, list[dict[str, Any]], threading.Event, threading.Event]:
-    """Start a tiny SSE server emitting `: keepalive` comments every `comment_interval_s`."""
+    """Start a tiny SSE server emitting `: keepalive` comments every `comment_interval_s`.
+
+    Stops independently after `max_lifetime_s` so a client deadline regression fails
+    the test's elapsed-time assertion instead of hanging synchronous reads forever.
+    """
     pending: list[dict[str, Any]] = []
     ev_flag = threading.Event()
     stop_flag = threading.Event()
+    stop_deadline = time.monotonic() + max_lifetime_s
 
     class _Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -56,18 +65,27 @@ def _make_fast_keepalive_sse_server(
                 self.wfile.write(b": connected\n\n")
                 self.wfile.flush()
                 while not stop_flag.is_set():
-                    if ev_flag.wait(timeout=comment_interval_s):
+                    remaining = stop_deadline - time.monotonic()
+                    if remaining <= 0:
+                        stop_flag.set()
+                        break
+                    if ev_flag.wait(timeout=min(comment_interval_s, remaining)):
                         ev_flag.clear()
                         while pending:
                             item = pending.pop(0)
                             payload = f"data: {json.dumps(item)}\n\n".encode("utf-8")
                             self.wfile.write(payload)
                             self.wfile.flush()
+                    elif time.monotonic() >= stop_deadline:
+                        stop_flag.set()
+                        break
                     else:
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
             except OSError:
                 return
+            finally:
+                self.close_connection = True
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     srv.daemon_threads = True
@@ -82,10 +100,16 @@ def _make_store_server_with_fast_keepalive(
     config: Any,
     broker: EventBroker,
     comment_interval_s: float = 0.04,
+    max_lifetime_s: float = SERVER_MAX_LIFETIME_S,
 ) -> tuple[ThreadingHTTPServer, threading.Thread, str, threading.Event]:
-    """Wrap the real daemon handler so `/events` emits fast `: keepalive` comments."""
+    """Wrap the real daemon handler so `/events` emits fast `: keepalive` comments.
+
+    Stops independently after `max_lifetime_s` so a client deadline regression fails
+    the test's elapsed-time assertion instead of hanging synchronous reads forever.
+    """
     base_cls = _make_handler(store, broker, token=config.daemon_token)
     stop_flag = threading.Event()
+    stop_deadline = time.monotonic() + max_lifetime_s
 
     class _FastKeepaliveHandler(base_cls):  # type: ignore[misc,valid-type]
         def do_GET(self) -> None:  # noqa: N802
@@ -105,13 +129,20 @@ def _make_store_server_with_fast_keepalive(
                 self.wfile.write(b": connected\n\n")
                 self.wfile.flush()
                 while not stop_flag.is_set():
+                    remaining = stop_deadline - time.monotonic()
+                    if remaining <= 0:
+                        stop_flag.set()
+                        break
                     try:
-                        ev = q.get(timeout=comment_interval_s)
+                        ev = q.get(timeout=min(comment_interval_s, remaining))
                         if ev is None:
                             break
                         self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
                         self.wfile.flush()
                     except queue.Empty:
+                        if time.monotonic() >= stop_deadline:
+                            stop_flag.set()
+                            break
                         self.wfile.write(b": keepalive\n\n")
                         self.wfile.flush()
             except OSError:
@@ -256,6 +287,68 @@ class TestStreamEventsDeadline(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
             t.join(timeout=2.0)
+            tmp.cleanup()
+
+    def test_server_stop_deadline_bounds_broken_client_deadline(self) -> None:
+        """Regression control: ignoring the client deadline fails fast when the server hits max_lifetime_s."""
+        max_lifetime_s = 0.45
+        srv, t, url, _pending, _ev_flag, stop_flag = _make_fast_keepalive_sse_server(
+            comment_interval_s=0.04,
+            max_lifetime_s=max_lifetime_s,
+        )
+        tmp = tempfile.TemporaryDirectory()
+        cfg = load_config(home=Path(tmp.name) / "dasteam", allow_unsafe_fs=True)
+        remote = RemoteStore(cfg, url)
+        try:
+            t0 = time.monotonic()
+            # Simulate a broken deadline (deadline=None) with a long per-read timeout.
+            got = list(remote.stream_events(timeout=10.0))
+            elapsed = time.monotonic() - t0
+            self.assertEqual(got, [])
+            self.assertGreaterEqual(elapsed, max_lifetime_s * 0.7)
+            self.assertLess(elapsed, max_lifetime_s + 0.8)
+            self.assertTrue(stop_flag.is_set(), "server stop_flag should be set once max_lifetime_s elapses")
+        finally:
+            stop_flag.set()
+            remote.close()
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=2.0)
+            tmp.cleanup()
+
+    def test_store_server_stop_deadline_bounds_broken_client_deadline(self) -> None:
+        """Regression control: the wrapped daemon keepalive server stops independently at max_lifetime_s."""
+        max_lifetime_s = 0.45
+        tmp = tempfile.TemporaryDirectory()
+        home = Path(tmp.name) / "dasteam"
+        cfg = load_config(home=home, allow_unsafe_fs=True)
+        cfg.daemon_token = "tok-14668"
+        store = LocalStore(cfg)
+        broker = EventBroker()
+        srv, srv_thread, url, stop_flag = _make_store_server_with_fast_keepalive(
+            store,
+            cfg,
+            broker,
+            comment_interval_s=0.04,
+            max_lifetime_s=max_lifetime_s,
+        )
+        remote = RemoteStore(cfg, url)
+        try:
+            t0 = time.monotonic()
+            # Simulate a broken deadline (deadline=None) with a long per-read timeout.
+            got = list(remote.stream_events(timeout=10.0))
+            elapsed = time.monotonic() - t0
+            self.assertEqual(got, [])
+            self.assertGreaterEqual(elapsed, max_lifetime_s * 0.7)
+            self.assertLess(elapsed, max_lifetime_s + 0.8)
+            self.assertTrue(stop_flag.is_set(), "store server stop_flag should be set once max_lifetime_s elapses")
+        finally:
+            stop_flag.set()
+            remote.close()
+            srv.shutdown()
+            srv.server_close()
+            srv_thread.join(timeout=2.0)
+            store.close()
             tmp.cleanup()
 
 
