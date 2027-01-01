@@ -357,5 +357,88 @@ class TestRowsAreAsOldAsTheirShard(TempDirCase):
         self.assertEqual(got, {"T": 1000.0, instance_id("B", "m"): 400.0})
 
 
+class TestExclusiveHostBuildHold(unittest.TestCase):
+    """Regression for #14192 (job 0101-093628-b9de): an aged shard waiting for an exclusive host
+    build must never be placed on or aged-held on a worker without `exclusive = true`; when no
+    online host qualifies, it waits with `no-exclusive` (not failed) and starts when an exclusive
+    worker returns."""
+
+    def _b9de_job(self, *, pending_on: str | None = None, ready_at: float = NOW - 600.0) -> dict[str, Any]:
+        job = _job(
+            "0101-093628-b9de",
+            [
+                {**_spec("fixtures-445", kind="build", cores=1, expected_s=60.0), "pools": {"exclusive": 1}},
+                _spec("verdict", cores=1, expected_s=10.0, after=["fixtures-445"]),
+            ],
+            states={"fixtures-445": "done"},
+            running=True,
+        )
+        job.update(prio="medium", build_hosts=[])
+        job["shards"][1]["ready_at"] = ready_at
+        if pending_on is not None:
+            iid = instance_id("fixtures-445", pending_on)
+            job["build_hosts"].append({"build_id": "fixtures-445", "host": pending_on, "run": iid, "state": "pending"})
+            job["shards"].append({"shard_id": iid, "instance_of": "fixtures-445", "state": "ready", "ready_at": ready_at})
+        return job
+
+    def test_no_exclusive_worker_waits_and_never_holds(self) -> None:
+        workers = [
+            replace(_view(h, 16.0, []), allow_exclusive=False)
+            for h in ("adagio", "allegro", "alo-dev2", "mto-dev5", "presto")
+        ]
+        for pending_on in (None, "mto-dev5"):
+            with self.subTest(pending_on=pending_on):
+                job = self._b9de_job(pending_on=pending_on)
+                res = plan(jobs=[job], running=[], accounts=Accounts(aged_dispatches=1), history=History(),
+                           cfg=CFG, now=NOW, workers=workers, estimate=_estimate)
+                self.assertIsNone(res.aged_hold_for)
+                self.assertEqual(res.build_failed, [])
+                self.assertEqual(res.blocked_reasons[("0101-093628-b9de", "verdict")], "no-exclusive")
+                self.assertEqual(res.host_builds, [])
+
+    def test_stale_hold_on_non_exclusive_worker_ends_in_one_tick(self) -> None:
+        workers = [
+            replace(_view(h, 16.0, []), allow_exclusive=False)
+            for h in ("adagio", "alo-dev2", "mto-dev5", "presto")
+        ]
+        last = AgedHold("0101-093628-b9de", "verdict", "mto-dev5", promised_at=NOW - 30.0, since=NOW - 300.0)
+        res = plan(jobs=[self._b9de_job(pending_on="mto-dev5")], running=[], accounts=Accounts(aged_dispatches=1),
+                   history=History(), cfg=CFG, now=NOW, workers=workers, estimate=_estimate, last_hold=last)
+        self.assertIsNone(res.aged_hold_for)
+        self.assertEqual(res.aged_hold_end, "gone")
+        self.assertEqual(res.build_failed, [])
+        self.assertEqual(res.blocked_reasons[("0101-093628-b9de", "verdict")], "no-exclusive")
+
+    def test_exclusive_worker_absent_then_returns(self) -> None:
+        non_excl = replace(_view("mto-dev5", 16.0, []), allow_exclusive=False)
+        excl = replace(_view("alo-dev2", 16.0, []), allow_exclusive=True)
+        job = self._b9de_job()
+        absent = plan(jobs=[job], running=[], accounts=Accounts(aged_dispatches=1), history=History(),
+                      cfg=CFG, now=NOW, workers=[non_excl], estimate=_estimate)
+        self.assertEqual(absent.build_failed, [])
+        self.assertEqual(absent.blocked_reasons[("0101-093628-b9de", "verdict")], "no-exclusive")
+        self.assertIsNone(absent.aged_hold_for)
+        back = plan(jobs=[job], running=[], accounts=Accounts(aged_dispatches=1), history=History(),
+                    cfg=CFG, now=NOW + 30.0, workers=[non_excl, excl], estimate=_estimate)
+        self.assertEqual(back.build_failed, [])
+        self.assertEqual(back.placed[("0101-093628-b9de", "verdict")]["host"], "alo-dev2")
+
+    def test_places_on_exclusive_worker_and_releases_non_exclusive_hold(self) -> None:
+        busy_run = _run("other", "r0", NOW, cores=15.0, expected_s=300.0)
+        excl = replace(_view("alo-dev2", 16.0, [replace(busy_run, worker="alo-dev2")]), allow_exclusive=True)
+        non_excl = replace(_view("mto-dev5", 16.0, []), allow_exclusive=False)
+        last = AgedHold("0101-093628-b9de", "verdict", "mto-dev5", promised_at=NOW - 30.0, since=NOW - 300.0)
+        res = plan(jobs=[self._b9de_job(pending_on="mto-dev5")], running=list(excl.running),
+                   accounts=Accounts(aged_dispatches=1), history=History(), cfg=CFG, now=NOW,
+                   workers=[non_excl, excl], estimate=_estimate, last_hold=last)
+        self.assertEqual(res.build_failed, [])
+        self.assertEqual(res.placed[("0101-093628-b9de", "verdict")]["host"], "alo-dev2")
+        self.assertEqual(res.aged_hold_end, "host")
+        self.assertIsNotNone(res.aged_hold_moved)
+        assert res.aged_hold_moved is not None
+        self.assertEqual((res.aged_hold_moved["from"], res.aged_hold_moved["to"]), ("mto-dev5", "alo-dev2"))
+        self.assertNotIn(("0101-093628-b9de", "fixtures-445", "mto-dev5"), res.wanted)
+
+
 if __name__ == "__main__":
     unittest.main()

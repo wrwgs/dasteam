@@ -31,6 +31,7 @@ BLOCKED: dict[str, tuple[str, str]] = {
     "preempted": ("↯", "preempted"),
     "host-build": ("⚒", "its builds are requested or running on its host"),
     "host-build-failed": ("⚒", "a build it needs failed on every host that may run it"),
+    "no-exclusive": ("◆", "needs a worker with exclusive = true"),
     "too-large": ("▤", "it outgrew the memory of every host that may run it"),
     "same-key-build": ("⚒", "another job of its sources builds the same outputs"),
 }

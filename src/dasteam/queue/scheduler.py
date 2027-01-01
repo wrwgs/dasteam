@@ -4762,7 +4762,15 @@ class _Placement:
             return False
         on = self._builds_on(c.job_id, self._builds_before(c.job_id, c.shard_id), w.host)
         if not on.there:
-            if last.builds_at is None or any(state is not None and state[0] == "failed" for _, _, state, _ in on.steps):
+            if last.builds_at is None or any(
+                state is not None and state[0] == "failed"
+                or (
+                    (state is None or (state[0] == "pending" and not fetch_source(
+                        (self.build_rows.get((c.job_id, b, w.host)) or {}).get("via"))))
+                    and w.ineligible_reason(o, w.host) is not None
+                )
+                for b, o, state, _ in on.steps
+            ):
                 return False
             c.builds_in_s = max(NOT_THERE_S, last.builds_at - self.plan.now)
             self.start_waits[key] = {"start_why": last.why or "host-build"}
@@ -4903,7 +4911,9 @@ class _Placement:
                 done_at[b] = self.in_flight[(c.job_id, b, w.host)]
             else:  # not there: built after its own builds there (asked for already, or now)
                 before = max((done_at[d] for d in prereqs), default=0.0)
-                own_s = o.est_on(w.name).expected_s if self._may_build(c, o, w) else math.inf
+                build_why = w.ineligible_reason(o, w.host)
+                may_build = build_why is None and self._may_build(c, o, w)
+                own_s = o.est_on(w.name).expected_s if may_build else math.inf
                 done_at[b] = own_s + before
                 src = None
                 if got is None:
@@ -4912,8 +4922,9 @@ class _Placement:
                         src = fetched[0]
                         done_at[b] = max(before, fetched[1]) + fetched[2]
                         own_s = fetched[2]
-                    replay_s += own_s
-                    if all(d in done for d in prereqs):
+                    if math.isfinite(own_s):
+                        replay_s += own_s
+                    if all(d in done for d in prereqs) and math.isfinite(done_at[b]):
                         missing[b] = (done_at[b], src)
                 elif got == "pending" and fetch_source((self.build_rows.get((c.job_id, b, w.host)) or {}).get("via")):
                     fetched = self._fetch_s(c.job_id, b, w.host)
@@ -4923,6 +4934,23 @@ class _Placement:
         # Outputs not there are waited for, however short their making is predicted: a
         # build's estimate, or the time left of a run past its own, may be 0.
         return max(ready_s, NOT_THERE_S), missing, replay_s
+
+    def _unbuildable_reason(self, c: CandidateShard, hosts: list[_WorkerState]) -> str:
+        """Why `c` can obtain its needed builds on none of `hosts`: `host-build-failed` when a build
+        failed on any host that could run it, else the eligibility reason (e.g. `no-exclusive`)."""
+        inelig: list[str] = []
+        need = self._builds_before(c.job_id, c.shard_id)
+        for w in hosts:
+            on = self._builds_on(c.job_id, need, w.host)
+            for b, o, state, _ in on.steps:
+                got = None if state is None else state[0]
+                if got == "failed":
+                    return "host-build-failed"
+                if got is None or (got == "pending" and not fetch_source(
+                        (self.build_rows.get((c.job_id, b, w.host)) or {}).get("via"))):
+                    if (why := w.ineligible_reason(o, w.host)) is not None:
+                        inelig.append(why)
+        return inelig[0] if inelig else "host-build-failed"
 
     def _may_build(self, c: CandidateShard, build: CandidateShard, w: _WorkerState) -> bool:
         """Whether `c`, placed on `w`, would have `build` made there: its memory fits `w` when empty,
@@ -5255,8 +5283,10 @@ class _Placement:
                 if bound is not None and bound.ineligible_reason(c, c.target) is None:
                     ready_s, missing, _ = _timed(self.fn_ms, "ready_times", self._ready_s, c, bound)
                     if math.isinf(ready_s):
-                        self.plan.res.build_failed.append(key)
-                        self.plan.res.blocked_reasons[key] = "host-build-failed"
+                        why = self._unbuildable_reason(c, [bound])
+                        if why == "host-build-failed":
+                            self.plan.res.build_failed.append(key)
+                        self.plan.res.blocked_reasons[key] = why
                         unplaceable.add(key)
                     else:
                         is_pack = PACK_MARK in c.shard_id and bool(c.spec.get("instance_of"))
@@ -5303,14 +5333,16 @@ class _Placement:
                 else:
                     options[w.host] = self._option(w, c, ready_s, missing, exact=len(hosts) == 1)
             if all(math.isinf(v[2]) for v in options.values()):
-                self.plan.res.build_failed.append(key)
-                self.plan.res.blocked_reasons[key] = "host-build-failed"
+                why = self._unbuildable_reason(c, hosts)
+                if why == "host-build-failed":
+                    self.plan.res.build_failed.append(key)
+                self.plan.res.blocked_reasons[key] = why
                 unplaceable.add(key)
                 continue
             need = self._builds_before(c.job_id, c.shard_id)
             pick_from = hosts
-            if any(v[1] == math.inf for v in options.values()):  # not where its memory does not fit
-                pick_from = [w for w in hosts if options[w.host][1] != math.inf] or hosts
+            if any(math.isinf(v[1]) or math.isinf(v[2]) for v in options.values()):
+                pick_from = [w for w in hosts if not math.isinf(options[w.host][1]) and not math.isinf(options[w.host][2])] or hosts
             pending_hosts: set[str] = set()
             newcomers: list[_WorkerState] = []  # they join `pick_from` by their gain
             if need:

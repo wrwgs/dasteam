@@ -165,7 +165,9 @@ class PlainPlacement(scheduler._Placement):
             else:
                 prereqs = self._builds_before(c.job_id, b)
                 before = max((done_at[d] for d in prereqs), default=0.0)
-                own_s = o.est_on(w.name).expected_s if self._may_build(c, o, w) else math.inf
+                build_why = w.ineligible_reason(o, w.host)
+                may_build = build_why is None and self._may_build(c, o, w)
+                own_s = o.est_on(w.name).expected_s if may_build else math.inf
                 done_at[b] = own_s + before
                 src = None
                 if got is None:
@@ -174,8 +176,9 @@ class PlainPlacement(scheduler._Placement):
                         src = fetched[0]
                         done_at[b] = max(before, fetched[1]) + fetched[2]
                         own_s = fetched[2]
-                    replay_s += own_s
-                    if all(d in done for d in prereqs):
+                    if math.isfinite(own_s):
+                        replay_s += own_s
+                    if all(d in done for d in prereqs) and math.isfinite(done_at[b]):
                         missing[b] = (done_at[b], src)
                 elif got == "pending" and scheduler.fetch_source((self.build_rows.get((c.job_id, b, w.host)) or {}).get("via")):
                     fetched = self._fetch_s(c.job_id, b, w.host)
