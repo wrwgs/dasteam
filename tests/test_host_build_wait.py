@@ -366,7 +366,7 @@ class TestExclusiveHostBuildHold(unittest.TestCase):
         job = _job(
             "0101-093628-b9de",
             [
-                _spec("fixtures-445", kind="build", cores=1, expected_s=60.0, pools={"exclusive": 1}),
+                {**_spec("fixtures-445", kind="build", cores=1, expected_s=60.0), "pools": {"exclusive": 1}},
                 _spec("verdict", cores=1, expected_s=10.0, after=["fixtures-445"]),
             ],
             states={"fixtures-445": "done"},
