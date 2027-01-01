@@ -16,6 +16,7 @@ from typing import Any
 from ..config import DasteamConfig
 from ..daemon.github import pr_display_state, pr_url
 from ..machine_names import MachineNames, display_names
+from ..managed.sessions import published_sessions
 from ..managed.tokens import token_rows
 from ..msg.service import capacity_text, down_tag, format_message_headline, stale_status_minutes
 from ..offers import count_running_by_offer, find_offer_key
@@ -667,6 +668,7 @@ def collect(
     archived = sorted(t["name"] for t in store.list_topics(include_archived=True) if t.get("archived_at") is not None)
     live = {t for r in roster if r.get("state") not in ("done", "retired") for t in (r.get("topics") or [])}
 
+    session_mem, _ = published_sessions(store)
     used = mem_used_gib(m)
     shards_gib = sum(job_mem.values())
     mem = None
@@ -690,7 +692,10 @@ def collect(
         "jobs": ranked,
         "prs": pr_groups(watches, config.web.get("pr_links", "github")),
         "roster": [{**r, "stale_min": stale_status_minutes(r, now), "down_text": down_tag(r, config.timezone).strip() or None,
-                    "capacity": capacity_text(r)}
+                    "capacity": capacity_text(r),
+                    # A managed member's session by its cgroup (`managed/sessions.py`), None without one.
+                    "session_mem": next((session_mem[t, r["agent_key"]] for t in r.get("topics") or []
+                                         if (t, r["agent_key"]) in session_mem), None)}
                    for r in order_roster(roster)],
         "alerts": [a for a in alerts if not a.get("topic") or a["topic"] in live],
         "archived_topics": archived,

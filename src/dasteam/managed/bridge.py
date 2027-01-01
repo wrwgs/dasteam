@@ -65,7 +65,7 @@ from ..file_links import machine_name
 from ..offers import normalize_offers
 from ..platform.metrics import boot_id
 from ..util import Conflict, NotFound, StoreBusy, UsageError, host_name, now_ts, owner_name, serve_until_signalled
-from . import websocket
+from . import sessions, websocket
 from .limits import LimitPoller
 from .tokens import TokenCollector
 from .models import AmbiguousModel, ModelSuggestions
@@ -3777,6 +3777,9 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: thread
     server = make_server(bridge, listen)
     publisher = threading.Thread(target=bridge.run_publisher, name="files-state" if file_only else "managed-state", daemon=True)
     publisher.start()
+    # Also without a team here: members of other hosts' teams run here over SSH.
+    threading.Thread(target=sessions.run_publisher, name="managed-sessions", daemon=True,
+                     args=(store, bridge.host if isinstance(bridge, HostBridge) else bridge.mg.host, bridge.stop)).start()
     if isinstance(bridge, HostBridge):
         # A daemon thread, not joined: a CLI it waits for ends by itself.
         mg = Managed(store, config)

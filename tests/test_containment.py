@@ -12,7 +12,8 @@ import shutil
 import signal
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from collections.abc import Iterator
+from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from unittest import mock
 
@@ -87,7 +88,9 @@ class FakeCgroups:
                     self._populate(child, text)
         return self._write(path, text)
 
-    def detect(self, *, delegated: str | None) -> CgroupV2Backend | None:
+    @contextmanager
+    def kernel(self, *, delegated: str | None = None) -> Iterator[None]:
+        """Code run in it sees Linux and this tree's rules."""
         unit = self.mount / delegated if delegated is not None else None
         c = "dasteam.platform.containment."
         with mock.patch.dict(os.environ, {"DASTEAM_CGROUP": ""}), mock.patch(c + "sys.platform", "linux"), \
@@ -96,6 +99,19 @@ class FakeCgroups:
                 mock.patch.object(Path, "mkdir", lambda p, *a, **k: self._fake_mkdir(p, *a, **k)), \
                 mock.patch.object(Path, "rmdir", lambda p: shutil.rmtree(p)), \
                 mock.patch.object(Path, "write_text", lambda p, *a, **k: self._fake_write(p, *a, **k)):
+            yield
+
+    def set_up(self) -> Path:
+        """As `dasteam-cgroup-setup` leaves it: `<mount>/dasteam`, with the controllers."""
+        top = self.mount / "dasteam"
+        with self.kernel():
+            (self.mount / "cgroup.subtree_control").write_text("+cpu +memory +pids")
+            top.mkdir()
+            (top / "cgroup.subtree_control").write_text("+cpu +memory +pids")
+        return top
+
+    def detect(self, *, delegated: str | None) -> CgroupV2Backend | None:
+        with self.kernel(delegated=delegated):
             return CgroupV2Backend.detect(self.mount, queue="q", mem_limit_gib=4.0)
 
 

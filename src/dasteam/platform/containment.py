@@ -200,8 +200,9 @@ class CgroupV2Backend(ContainmentBackend):
 
     def protected_cpu_s(self) -> float | None:
         """The usage of `dasteam`'s sibling cgroups weighted above it (`init`, with the agents,
-        after `dasteam-cgroup-setup`): under contention the kernel gives them their CPU first,
-        so the queue need not hold CPU back for them."""
+        after `dasteam-cgroup-setup`), and of the managed sessions' cgroup where it is weighted
+        above `work`: under contention the kernel gives them their CPU first, so the queue need
+        not hold CPU back for them."""
         top = self.top
         try:
             own = int((top / "cpu.weight").read_text(encoding="utf-8"))
@@ -220,6 +221,15 @@ class CgroupV2Backend(ContainmentBackend):
                         any_protected = True
             except (OSError, ValueError):
                 continue
+        try:
+            sessions = top / "sessions"
+            if int((sessions / "cpu.weight").read_text(encoding="utf-8")) > int(
+                    (top / "work" / "cpu.weight").read_text(encoding="utf-8")):
+                stat = dict(ln.split() for ln in (sessions / "cpu.stat").read_text(encoding="utf-8").splitlines())
+                total += int(stat["usage_usec"]) / 1_000_000.0
+                any_protected = True
+        except (OSError, ValueError, KeyError):
+            pass  # no managed session has a cgroup
         return total if any_protected else None
 
     def hold_services(self, pids: set[int]) -> None:
@@ -276,7 +286,9 @@ class CgroupV2Backend(ContainmentBackend):
             for d in (work, qdir):
                 d.mkdir(exist_ok=True)
                 _enable_controllers(d)
-            if not _own_cgroup(mount).is_relative_to(top):
+            own = _own_cgroup(mount)
+            # Started from a managed session, it leaves that session's cgroup and limits.
+            if not own.is_relative_to(top) or own.is_relative_to(top / "sessions"):
                 (ctl / "cgroup.procs").write_text(str(os.getpid()), encoding="utf-8")
             probe = qdir / f".probe-{os.getpid()}"
             probe.mkdir(exist_ok=True)
