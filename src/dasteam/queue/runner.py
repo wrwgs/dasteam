@@ -11,6 +11,7 @@ import math
 import os
 import re
 import resource
+import shutil
 import signal
 import stat
 import subprocess
@@ -327,6 +328,12 @@ def run_gate(argv: list[str]) -> int:
         env["QUEUE_WHO"] = str(spec["who"])
     for k, v in (spec.get("env") or {}).items():
         env[str(k)] = str(v)
+    own_tmp_dir: str | None = None
+    if not env.get("TMPDIR"):
+        # Set TMPDIR to a short attempt-local dir under the system temp dir when unset or empty,
+        # so commands expanding "$TMPDIR/..." do not target "/..." and Unix sockets stay short.
+        own_tmp_dir = tempfile.mkdtemp(prefix="q-")
+        env["TMPDIR"] = own_tmp_dir
     env.pop(rewrite.SOURCE_TREE_ENV, None)
     if source_tree is not None:
         env[rewrite.SOURCE_TREE_ENV] = source_tree
@@ -348,6 +355,8 @@ def run_gate(argv: list[str]) -> int:
     # The claim is durable before the gate opens. Add the actual exec point atomically so the
     # parent can distinguish worker/startup and tree preparation from the command itself.
     if claim_data is not None:
+        if own_tmp_dir is not None:
+            claim_data["tmpdir"] = own_tmp_dir
         claim_data["exec_at"] = round(now_ts(), 3)
         atomic_write_text(claim_path, json.dumps(claim_data))
     os.execvpe(cmd[0], cmd, env)
@@ -881,6 +890,12 @@ def run_attempt(token_path: str | Path) -> int:
         unit_oom, oom_killed = backend.unit_oom_events(unit)
         cgroup_peak_gib = backend.unit_memory_peak_gib(unit)
         backend.cleanup_unit(unit)
+        try:
+            saved_tmpdir = json.loads(claim_path.read_text(encoding="utf-8")).get("tmpdir")
+            if isinstance(saved_tmpdir, str) and saved_tmpdir:
+                shutil.rmtree(saved_tmpdir, ignore_errors=True)
+        except Exception:
+            pass
         reap_end_at = now_ts()
         if oom_killed and exit_code != 0 and not timed_out:
             cap_gib = float(spec["cap_gib"]) if spec.get("cap_gib") is not None else None

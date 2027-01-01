@@ -2911,37 +2911,59 @@ class Dispatcher:
 
     def _collided(self, st: TickState, jr: _JobRec, sr: _ShardRec, rec: dict[str, Any], times: dict[str, Any]) -> bool:
         """Whether the failed attempt is run again because it collided: Lake was refused a read-only
-        file (`perm_denied`) in a `.lake` of its checkout while another shard of the job ran there.
-        Each Lake build also restores or builds what is missing in the packages it depends on, which
-        its declared writes do not say, so two at once write one file and the later one fails. The
-        `.lake` counts from now on as written by this shard, and by each Lake build that ran beside
-        it, so that they exclude each other. A task that is not idempotent is not run again."""
+        file (`perm_denied`) in a `.lake` of its checkout while another shard ran there on the same
+        host (in this job, or in another job sharing the checkout). Each Lake build also restores or
+        builds what is missing in the packages it depends on, which its declared writes do not say,
+        so two at once write one file and the later one fails. The `.lake` counts from now on as
+        written by this shard and by every shard that ran beside it (whatever its kind or declared
+        writes), so that they exclude each other. A task that is not idempotent is not run again."""
         paths = collided_paths(jr.job["manifest"], rec.get("perm_denied"))
-        beside = [s for s in jr.job["shards"]
-                  if s["shard_id"] != sr.sid and s.get("attempt_host") == sr.sh.get("attempt_host")
-                  and s.get("started_at") and s["started_at"] < st.now
-                  and (s["state"] == "running" or (s.get("ended_at") or 0.0) > sr.started_at)]
+        if not paths or not (sr.spec.get("kind") == "build" or sr.spec.get("idempotent")):
+            return False
+        sr_host = sr.sh.get("attempt_host")
+        sr_scope = self._job_keys(jr.job).scope(sr.spec)
+        beside: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]] = []
+        for other in st.jobs:
+            same_job = other["id"] == jr.job["id"]
+            overlapping = [
+                s for s in other["shards"]
+                if not (same_job and s["shard_id"] == sr.sid)
+                and s.get("attempt_host") == sr_host
+                and s.get("started_at") and s["started_at"] < st.now
+                and (s["state"] == "running" or (s.get("ended_at") or 0.0) > sr.started_at)
+            ]
+            if not overlapping:
+                continue
+            other_specs = jr.spec_by_id if same_job else shard_specs(other)
+            other_keys = None if same_job else self._job_keys(other)
+            for s in overlapping:
+                bspec = other_specs.get(s["shard_id"])
+                if not same_job and (bspec is None or other_keys.scope(bspec) != sr_scope):
+                    continue
+                beside.append((other, s, bspec))
         # One that collided beside this shard and waits to run again has no attempt any more: it noted this one.
-        if not paths or not (beside or sr.key in self._collisions) or not (sr.spec.get("kind") == "build" or sr.spec.get("idempotent")):
+        if not (beside or sr.key in self._collisions):
             return False
         n = self._collisions.get(sr.key, 0)
         again = n < COLLISION_REQUEUES
+        beside_labels = sorted(
+            s["shard_id"] if other["id"] == jr.job["id"] else f"{other['id']}/{s['shard_id']}"
+            for other, s, _ in beside
+        )[:8]
         self.events.event("write_collision", st.now, worker=sr.wname, job=jr.job["id"], shard=sr.sid,
-                          attempt=sr.att_n, paths=paths, beside=sorted(s["shard_id"] for s in beside)[:8],
+                          attempt=sr.att_n, paths=paths, beside=beside_labels,
                           requeued=again, times=times, **self._perm_denied_fields(rec),
                           **self._workload_fields(sr.spec))
         if not again:
             return False
         self._collisions[sr.key] = n + 1
-        for s in beside:
-            self._collisions.setdefault((jr.job["id"], s["shard_id"]), 0)
-        noted = self._collided_writes.setdefault(jr.job["id"], {})
-        beside_specs = [jr.spec_by_id[s["shard_id"]] for s in beside if s["shard_id"] in jr.spec_by_id]
-        for spec in [sr.spec, *(s for s in beside_specs if s.get("kind") == "build" and any(
-                ".lake" in Path(w).parts for w in s.get("writes") or []))]:
+        for other, s, _ in beside:
+            self._collisions.setdefault((other["id"], s["shard_id"]), 0)
+        for target_job, spec in [(jr.job, sr.spec), *((other, bspec) for other, _, bspec in beside if bspec is not None)]:
+            noted = self._collided_writes.setdefault(target_job["id"], {})
             sid = str(spec.get("instance_of") or spec["id"])
             noted[sid] = sorted({*noted.get(sid, []), *paths})
-        jr.job["collided_writes"] = noted
+            target_job["collided_writes"] = noted
         row = self._build_row(jr.job, sr.sid, None, sr.wname, st.now)
         if row is not None:
             jr.build_updates.append(row)
