@@ -95,21 +95,28 @@ class TestRunnerJobEnv(unittest.TestCase):
         self.assertEqual(job_env["QUEUE_WHO"], "Alice")
 
     def test_tmpdir_defaults_to_attempt_scratch_dir_when_unset_or_empty(self) -> None:
+        # Clear tempfile's cached dir inside each patched env so a parent TMPDIR (e.g. from the
+        # queue runner itself) does not stick to tempfile.gettempdir() while the child gate process
+        # sees TMPDIR unset or empty.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             base_env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
             with mock.patch.dict(os.environ, base_env, clear=True):
                 job_env = self.run_job(root, who="Alice")
+                with mock.patch.object(tempfile, "tempdir", None):
+                    default_tmpdir = Path(tempfile.gettempdir())
             expected = Path(job_env["TMPDIR"])
-            self.assertEqual(expected.parent, Path(tempfile.gettempdir()))
+            self.assertEqual(expected.parent, default_tmpdir)
             self.assertTrue(expected.name.startswith("q-"))
             self.assertFalse(expected.exists())
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             with mock.patch.dict(os.environ, {"TMPDIR": ""}):
                 job_env = self.run_job(root, who="Alice")
+                with mock.patch.object(tempfile, "tempdir", None):
+                    default_tmpdir = Path(tempfile.gettempdir())
             expected = Path(job_env["TMPDIR"])
-            self.assertEqual(expected.parent, Path(tempfile.gettempdir()))
+            self.assertEqual(expected.parent, default_tmpdir)
             self.assertTrue(expected.name.startswith("q-"))
             self.assertFalse(expected.exists())
         with tempfile.TemporaryDirectory() as td:
