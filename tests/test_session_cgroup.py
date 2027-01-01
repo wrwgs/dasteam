@@ -11,7 +11,9 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -22,7 +24,7 @@ from unittest import mock
 from dasteam.config import load_config
 from dasteam.daemon.monitor import SESSION_MEMORY_KIND, TeamMonitor
 from dasteam.managed import sessions as published
-from dasteam.managed.sessions import publish_sessions, published_sessions, session_limits
+from dasteam.managed.sessions import Relief, publish_sessions, published_sessions, session_limits
 from dasteam.managed.team import Managed
 from dasteam.platform import session_cgroup
 from dasteam.platform.containment import GIB, CgroupV2Backend
@@ -30,6 +32,7 @@ from dasteam.platform.metrics import HostSampler
 from dasteam.store.db import LocalStore
 from dasteam.tui.snapshot import collect
 from dasteam.tui.top import render_frame
+from dasteam.util import StoreBusy, host_name
 from test_containment import FakeCgroups
 
 PAGE = Path(__file__).resolve().parents[1] / "src" / "dasteam" / "tui" / "web_page.html"
@@ -73,6 +76,9 @@ class TestSessionCgroup(unittest.TestCase):
         self.tree.enter(os.getpid(), top / "work")
         self.assertIsNone(self.enter())
         self.assertEqual(self.tree.own, top / "work")
+        with self.tree.kernel():
+            self.assertFalse(session_cgroup.available(self.mount))
+            self.assertIsNone(session_cgroup.relieve("my.team.Ada", cli_pid=None, mount=self.mount))
         with mock.patch("dasteam.platform.session_cgroup.sys.platform", "darwin"):
             self.assertIsNone(session_cgroup.enter("t", "Ada", mount=self.mount))
             self.assertFalse(session_cgroup.available(self.mount))
@@ -106,7 +112,8 @@ class TestSessionCgroup(unittest.TestCase):
         for name, limits, gib in (("Ada", {"mem_high_gib": 12, "cpu_max_cores": 4}, 8), ("Bob", {}, 20)):
             cg = self.enter(name, **limits)
             assert cg is not None
-            (cg / "memory.stat").write_text(f"anon {int(gib * GIB)}\nfile {int(90 * GIB)}\nshmem 0\n")
+            (cg / "memory.stat").write_text(f"anon {int(gib * GIB)}\nfile {int(90 * GIB)}\nshmem 0\nfile_mapped {int(3 * GIB)}\n")
+            (cg / "memory.events").write_text("low 0\nhigh 7\nmax 0\n")
         self.tree._write(top / "sessions" / "my.team.Ada" / "cgroup.procs", "4242\n")
         self.enter("Eve")
         self.tree._write(top / "sessions" / "my.team.Bob" / "cgroup.procs", "4243\n")
@@ -115,8 +122,10 @@ class TestSessionCgroup(unittest.TestCase):
         with self.tree.kernel(), mock.patch.object(session_cgroup, "_largest", return_value=big) as largest:
             rows = session_cgroup.sessions(self.mount)
         self.assertEqual(rows, [
-            {"topic": "my.team", "member": "Ada", "mem_gib": 8.0, "high_gib": 12.0, "cpu_cores": 4.0, "largest": big},
-            {"topic": "my.team", "member": "Bob", "mem_gib": 20.0, "high_gib": None, "cpu_cores": None}])
+            {"topic": "my.team", "member": "Ada", "mem_gib": 8.0, "high_gib": 12.0, "cpu_cores": 4.0,
+             "full": True, "high_events": 7, "largest": big},
+            {"topic": "my.team", "member": "Bob", "mem_gib": 20.0, "high_gib": None, "cpu_cores": None,
+             "full": False, "high_events": 7}])
         largest.assert_called_once_with([4242])
 
     def test_the_largest_process_by_name_and_directory(self) -> None:
@@ -125,8 +134,91 @@ class TestSessionCgroup(unittest.TestCase):
         (proc / "7" / "comm").write_text("lean\n")
         (proc / "7" / "cwd").symlink_to("/work/tree")
         with mock.patch.object(session_cgroup, "proc_private_gib", side_effect=lambda p: {6: 1.0, 7: 9.126}[p]):
-            self.assertEqual(session_cgroup._largest([6, 7], proc), {"command": "lean", "cwd": "/work/tree", "gib": 9.13})
+            self.assertEqual(session_cgroup._largest([6, 7], proc), {"pid": 7, "command": "lean", "cwd": "/work/tree", "gib": 9.13})
         self.assertIsNone(session_cgroup._largest([], proc))
+
+
+class TestRelief(unittest.TestCase):
+    """Which process of a session is ended, and how."""
+
+    def table(self, *rows: tuple[int, int, int, int, int, str]) -> dict[int, Any]:
+        return {pid: session_cgroup._Proc(*rest) for pid, *rest in rows}
+
+    def test_the_clis_own_processes(self) -> None:
+        none: frozenset[str] = frozenset()
+        # tmux or sshd (1) -> the CLI (10) -> a tool's shell (20, a session of its own) -> lean (21); an
+        # orphan (30) and its child (31); an MCP server (40) and what it started (41).
+        claude = self.table((10, 1, 10, 10, 5, "claude"), (20, 10, 20, 20, 0, "zsh"), (21, 20, 20, 20, 0, "lean"),
+                            (30, 1, 30, 30, 0, "server"), (31, 30, 30, 30, 0, "worker"),
+                            (40, 10, 40, 40, 0, "mcp"), (41, 40, 40, 40, 0, "sh"), (42, 41, 40, 40, 0, "node"))
+        for recorded in (10, None, 999):  # 999: the recorded one is gone
+            self.assertEqual(session_cgroup._clis(claude, recorded, none), ({10}, {21, 30, 31}), recorded)
+        # A launcher (10) that runs the CLI (11) as its child; a tool (13) is in the same process group.
+        agy = self.table((10, 1, 10, 10, 5, "agent-dispatch"), (11, 10, 10, 10, 5, "agy"), (12, 11, 10, 10, 5, "bash"),
+                         (13, 12, 10, 10, 5, "lake"))
+        self.assertEqual(session_cgroup._clis(agy, 11, none), ({10, 11}, {13}))
+        self.assertEqual(session_cgroup._clis(agy, None, none), ({10, 11, 12, 13}, set()))  # which is the CLI is not known
+        # The CLI's helper (12) runs its tool commands, with a shell (13 -> 14) or without (15).
+        grok = self.table((10, 1, 10, 10, 5, "grok"), (11, 10, 11, 11, 0, "sh"), (12, 11, 11, 11, 0, "node"),
+                          (13, 12, 13, 13, 0, "sh"), (14, 13, 13, 13, 0, "node"), (15, 12, 15, 15, 0, "lean"))
+        cli, endable = session_cgroup._clis(grok, 10, frozenset({"node"}))
+        self.assertEqual((cli, endable), ({10, 12}, {13, 14, 15}))
+        # No pane and no recorded process: nothing may be ended.
+        left = self.table((30, 1, 30, 30, 0, "server"))
+        self.assertEqual(session_cgroup._clis(left, None, none), ({30}, set()))
+
+    def test_reading_the_process_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "10").mkdir()
+            (Path(tmp) / "10" / "stat").write_text("10 (a (b) c) S 1 11 12 34816 11 0\n")
+            self.assertEqual(session_cgroup._table([10, 99], Path(tmp)), self.table((10, 1, 11, 12, 34816, "a (b) c")))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "pidfd needs Linux")
+    def test_sigterm_then_sigkill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cg = Path(tmp)
+            for trap, want in (("", "SIGTERM"), ("trap '' TERM; ", "SIGKILL")):
+                with subprocess.Popen(["sh", "-c", f"{trap}echo up; while :; do sleep 0.05; done"], stdout=subprocess.PIPE) as p:
+                    assert p.stdout is not None
+                    p.stdout.readline()
+                    (cg / "cgroup.procs").write_text("1\n")
+                    self.assertIsNone(session_cgroup._end(p.pid, cg, 0.5))  # no longer in the session
+                    self.assertIsNone(p.poll())
+                    (cg / "cgroup.procs").write_text(f"{p.pid}\n")
+                    self.assertEqual(session_cgroup._end(p.pid, cg, 0.5), want)
+                    self.assertEqual(p.wait(10), -getattr(signal, want))
+
+    def relieve(self, **gib: float) -> tuple[int, str | None]:
+        """What is ended in an agy session at 12 GiB, its processes this large, by pid."""
+        names = {"agy": 10, "language_server": 11, "bash": 20, "lake": 21}
+        procs = self.table((10, 1, 10, 10, 5, "agy"), (11, 10, 11, 11, 0, "language_server"), (20, 10, 20, 20, 0, "bash"),
+                           (21, 20, 20, 20, 0, "lake"))
+        sizes = {names[n]: g for n, g in gib.items()}
+
+        def largest(pids: list[int]) -> dict[str, Any] | None:
+            return max(({"pid": p, "gib": sizes.get(p, 0.01)} for p in pids), key=lambda b: b["gib"], default=None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = FakeCgroups(Path(tmp), "init")
+            tree.set_up()
+            with tree.kernel():
+                cg = session_cgroup.enter("t", "Ada", mem_high_gib=12, mount=Path(tmp))
+            assert cg is not None
+            tree._write(cg / "cgroup.procs", "10\n11\n20\n21\n")
+            tree.own = Path(tmp) / "init"
+            with tree.kernel(), mock.patch.object(session_cgroup, "_largest", side_effect=largest), \
+                    mock.patch.object(session_cgroup, "_table", return_value=procs), \
+                    mock.patch.object(session_cgroup, "_end", return_value="SIGTERM") as end:
+                done = session_cgroup.relieve("t.Ada", cli_pid=10, mount=Path(tmp))
+        assert done is not None
+        self.assertEqual(end.call_count, done["signal"] is not None)
+        return done["pid"], done["signal"]
+
+    def test_a_tools_process_is_ended_never_the_clis_own(self) -> None:
+        self.assertEqual(self.relieve(agy=1, language_server=2, lake=9), (21, "SIGTERM"))
+        self.assertEqual(self.relieve(agy=1, language_server=8, lake=6), (21, "SIGTERM"))  # not the larger server
+        self.assertEqual(self.relieve(agy=1, language_server=11), (11, None))  # no tool worth ending
+        self.assertEqual(self.relieve(agy=7, lake=5), (10, None))  # the CLI itself is the largest
 
 
 class TestPublished(unittest.TestCase):
@@ -214,6 +306,71 @@ class TestPublished(unittest.TestCase):
         fired: list[dict[str, Any]] = []
         mon._session_memory(fired, self.now + 60)
         self.assertEqual(fired, [])
+
+    def looks(self, relief: Relief, *looks: tuple[float, bool, int]) -> list[dict[str, Any]]:
+        """A row per look (time, full, events)."""
+        out = []
+        for at, full, events in looks:
+            row = self.row(11.9 if full else 2.0, full=full, high_events=events)
+            with redirect_stderr(io.StringIO()):
+                relief.look([row], at)
+            out.append(row)
+        return out
+
+    def test_a_session_at_its_limit_is_relieved_after_a_minute(self) -> None:
+        done = {"pid": 20, "command": "lean", "cwd": "/w", "gib": 9.0, "signal": "SIGTERM"}
+        with mock.patch.object(session_cgroup, "relieve", return_value=done) as relieve:
+            relief = Relief(self.store)
+            self.looks(relief, (0, True, 1), (15, True, 2), (30, True, 3), (45, True, 4))
+            relieve.assert_not_called()
+            [row] = self.looks(relief, (60, True, 5))
+            relieve.assert_called_once_with("t.Ada", cli_pid=None, helpers=frozenset())
+            self.assertEqual(row["ended"], [{**done, "at": 60, "limit_gib": 12.0}])
+            self.looks(relief, (75, True, 6), (105, True, 7))
+            self.assertEqual(relieve.call_count, 1)
+            self.looks(relief, (120, True, 8))  # still there: the next one
+            self.assertEqual(relieve.call_count, 2)
+            [row] = self.looks(relief, (130, False, 8))
+            self.assertEqual(len(row["ended"]), 2)
+            [row] = self.looks(relief, (1100, False, 8))
+            self.assertEqual(row["ended"], [])
+
+    def test_below_the_limit_or_not_throttled_starts_the_minute_again(self) -> None:
+        with mock.patch.object(session_cgroup, "relieve") as relieve:
+            self.looks(Relief(self.store), (0, True, 1), (30, False, 2), (45, True, 3), (100, True, 4))
+            self.looks(Relief(self.store), (0, True, 1), (30, True, 1), (80, True, 2))
+            self.looks(Relief(self.store), (0, False, 1), (60, False, 9), (120, False, 99))  # page cache only
+        relieve.assert_not_called()
+
+    def test_the_recorded_cli_process_of_this_host(self) -> None:
+        relief = Relief(self.store)
+        for host, want in ((host_name(), 77), ("elsewhere", None)):
+            with mock.patch.object(self.store, "cli_session", return_value={"cli_pid": 77, "host": host}):
+                self.assertEqual(relief._cli("t", "Ada"), (want, frozenset()))
+        err = io.StringIO()
+        with mock.patch.object(self.store, "managed_member", side_effect=StoreBusy("away")), redirect_stderr(err):
+            self.assertEqual(relief._cli("t", "Ada"), (None, frozenset()))
+
+    def test_the_alert_names_the_process_that_was_ended(self) -> None:
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9)
+        ended = {"pid": 20, "command": "lean", "cwd": "/w/tree", "gib": 9.0, "signal": "SIGKILL", "at": 500.0, "limit_gib": 12.0}
+        self.report("h2", self.row(2.0, ended=[ended]))
+        [alert] = self.check(mon)
+        self.assertEqual([a["id"] for a in self.check(mon, 30)], [alert["id"]])  # once
+        self.assertEqual(alert["owner"], "Ada")
+        for part in ("hung at its 12 GiB memory limit", "lean in /w/tree, 9.0 GiB; SIGKILL", "through the queue"):
+            self.assertIn(part, alert["detail"])
+        self.report("h2", self.row(2.0, ended=[ended, {**ended, "at": 620.0}]))
+        self.assertEqual(len(self.check(mon)), 2)
+
+    def test_the_cli_at_the_limit_is_told_to_the_managers_too(self) -> None:
+        self.store.join_session(session_id="m", agent="Mars", topics=["t"], role="manager", status="x")
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9)
+        self.report("h2", self.row(11.9, stuck={"pid": 10, "command": "claude", "cwd": "/w", "gib": 11.0, "signal": None}))
+        [alert] = self.check(mon)
+        self.assertIn("claude in /w, 11.0 GiB), which is never ended", alert["detail"])
+        [mail] = [m for m in self.store.recent_messages(topics=["t"], limit=50) if SESSION_MEMORY_KIND in str(m["subject"])]
+        self.assertEqual(sorted(mail["to"]), ["Ada", "Mars"])
 
     def test_it_resolves_below_the_share_but_not_on_a_monitors_restart(self) -> None:
         def monitor() -> TeamMonitor:
