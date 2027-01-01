@@ -6,12 +6,28 @@ declares queue-only when run outside a queue shard.
 
 In a project's `queue.toml`:
     [hooks]
-    queue_only = ["build-tool", "test-tool run"]
+    queue_only = ["build-tool", "test-tool run", "scripts/run-tests.py ... --run"]
+
+Pattern syntax:
+- Each entry is split into shell tokens (`shlex.split`).
+- The first token is the command: a bare name (no `/`) matches the invoked command's basename
+  (e.g. `build-tool` matches `/opt/bin/build-tool`); a path containing `/` matches after normalizing
+  leading `./` and redundant slashes, either exactly or as a trailing path suffix
+  (e.g. `scripts/run-tests.py` matches `./scripts/run-tests.py` and `/repo/scripts/run-tests.py`,
+  not `other_scripts/run-tests.py`).
+- Literal tokens match in order as a prefix after the command.
+- The wildcard token `...` matches zero or more intervening tokens, so later tokens can be
+  required anywhere after the command (e.g. `scripts/run-tests.py ... --run` refuses
+  `scripts/run-tests.py --suite unit --run` and allows `scripts/run-tests.py --suite unit`).
+- Commands invoked through a `python`/`python3` interpreter prefix (including versioned names like
+  `python3.12` and interpreter flags such as `-u`, `-B`, `-W <arg>`, `-X <arg>`) also match the
+  script path and its arguments; `-c` and `-m` are not unwrapped.
+- Leading `...` is rejected by `queue.toml` validation (`QueueGraph.load`).
 
 - **Inside a queue shard (`QUEUE_SHARD` or `QUEUE_ID` set):** allowed immediately.
-- **Outside a queue shard:** any simple command whose basename and leading tokens match an entry
-  in `[hooks] queue_only` (including after `cd`, env assignments, `env`/`nohup`/`exec`/etc., or
-  inside `sh -c`/`bash -c`/`zsh -c`) is refused with the one-line reason
+- **Outside a queue shard:** any simple command matching an entry in `[hooks] queue_only`
+  (including after `cd`, env assignments, `env`/`nohup`/`exec`/etc., or inside
+  `sh -c`/`bash -c`/`zsh -c`) is refused with the one-line reason
   `run it with queue run/submit`.
 - **Covers sub-agents:** no store lookup is needed, so every session and sub-agent working under
   that `queue.toml` is covered with minimal latency.
@@ -24,6 +40,8 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
+import re
 import shlex
 import sys
 import tomllib
@@ -38,6 +56,11 @@ QUEUE_GUARD_CLIS = ("claude", "codex", "agy")
 _CODEX_SHELL_TOOLS = frozenset({"bash", "shell", "shell_command", "local_shell", "exec_command"})
 _SHELL_WRAPPERS = frozenset({"sh", "bash", "zsh"})
 _MAX_SHELL_DEPTH = 3
+_WILDCARD = "..."
+_PYTHON_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?$")
+_PYTHON_BOOL_FLAGS = re.compile(r"^-[bBdEiIOOPqsSuvx]+$")
+_PYTHON_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs"})
+_PYTHON_STOP_FLAGS = frozenset({"-c", "-m", "-h", "--help", "-V", "--version", "-"})
 
 
 def queue_guard_command(bin_cmd: str, cli: str) -> str:
@@ -105,9 +128,88 @@ def _load_queue_only(path: Path) -> list[tuple[str, list[str]]]:
             tokens = shlex.split(text)
         except ValueError:
             continue
-        if tokens:
+        if tokens and tokens[0] != _WILDCARD:
             out.append((text, tokens))
     return out
+
+
+def _norm_cmd(token: str) -> str:
+    return posixpath.normpath(token)
+
+
+def _match_command(cmd_tok: str, pat_tok: str) -> bool:
+    pat_norm = _norm_cmd(pat_tok)
+    cmd_norm = _norm_cmd(cmd_tok)
+    if "/" in pat_norm:
+        return cmd_norm == pat_norm or cmd_norm.endswith("/" + pat_norm)
+    return cmd_norm.rsplit("/", 1)[-1] == pat_norm
+
+
+def _match_pattern(cmd_tokens: list[str], pat_tokens: list[str]) -> bool:
+    if not cmd_tokens or not pat_tokens or pat_tokens[0] == _WILDCARD:
+        return False
+    segments: list[list[str]] = [[]]
+    for tok in pat_tokens:
+        if tok == _WILDCARD:
+            if segments[-1]:
+                segments.append([])
+        else:
+            segments[-1].append(tok)
+    if not segments[-1]:
+        segments.pop()
+    first = segments[0]
+    if len(cmd_tokens) < len(first):
+        return False
+    if not _match_command(cmd_tokens[0], first[0]):
+        return False
+    if cmd_tokens[1 : len(first)] != first[1:]:
+        return False
+    pos = len(first)
+    for seg in segments[1:]:
+        n = len(seg)
+        found = -1
+        for i in range(pos, len(cmd_tokens) - n + 1):
+            if cmd_tokens[i : i + n] == seg:
+                found = i + n
+                break
+        if found < 0:
+            return False
+        pos = found
+    return True
+
+
+def _strip_python_prefix(words: list[str]) -> list[str] | None:
+    """If `words` invokes a script through a `python`/`python3` interpreter, return the script
+    and its arguments; otherwise return None."""
+    if not words:
+        return None
+    interp = words[0].rsplit("/", 1)[-1]
+    if not _PYTHON_RE.match(interp):
+        return None
+    i = 1
+    n = len(words)
+    while i < n:
+        tok = words[i]
+        if tok == "--":
+            i += 1
+            break
+        if tok in _PYTHON_STOP_FLAGS:
+            return None
+        if tok in _PYTHON_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+            i += 1
+            continue
+        if _PYTHON_BOOL_FLAGS.match(tok):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return None
+        break
+    if i >= n:
+        return None
+    return words[i:]
 
 
 def _cd_target(words: list[str], cur_dir: Path) -> Path | None:
@@ -170,10 +272,14 @@ def _find_match(
         patterns = rules_cache[qpath]
         if not patterns:
             continue
-        cmd_tokens = [name, *words[1:]]
-        for pat_text, pat_tokens in patterns:
-            if len(cmd_tokens) >= len(pat_tokens) and cmd_tokens[: len(pat_tokens)] == pat_tokens:
-                return pat_text, qpath
+        candidates = [words]
+        script_words = _strip_python_prefix(words)
+        if script_words is not None:
+            candidates.append(script_words)
+        for cand in candidates:
+            for pat_text, pat_tokens in patterns:
+                if _match_pattern(cand, pat_tokens):
+                    return pat_text, qpath
     return None
 
 

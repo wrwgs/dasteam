@@ -35,7 +35,7 @@ class TestQueueGuard(unittest.TestCase):
         (self.repo / ".git").mkdir()
         (self.repo / "queue.toml").write_text(
             'version = 1\nproject = "proj"\nqueue = "default"\n\n'
-            '[hooks]\nqueue_only = ["buildtool build", "heavycheck"]\n',
+            '[hooks]\nqueue_only = ["buildtool build", "heavycheck", "scripts/run-tests.py ... --run"]\n',
             encoding="utf-8",
         )
         self.sub = self.repo / "pkg" / "sub"
@@ -203,13 +203,84 @@ class TestQueueGuard(unittest.TestCase):
         subprocess.run(["sh", "-c", cprobe], input=b'{"tool_name":"read_file","tool_input":{"path":"a"}}', check=True)
         self.assertFalse(marker.exists())
 
+    def test_refuses_wildcard_and_python_prefix_and_dot_slash(self) -> None:
+        pat = "scripts/run-tests.py ... --run"
+        refused = (
+            "scripts/run-tests.py --run",
+            "./scripts/run-tests.py --run",
+            "scripts//run-tests.py --run",
+            "scripts/run-tests.py --suite unit --run",
+            "scripts/run-tests.py --suite unit --run --verbose",
+            "/repo/scripts/run-tests.py --run",
+            "python scripts/run-tests.py --run",
+            "python3 scripts/run-tests.py --run",
+            "python3 ./scripts/run-tests.py --suite unit --run",
+            "/usr/bin/python3 scripts/run-tests.py --run",
+            "python3.12 -u -B ./scripts/run-tests.py --suite unit --run",
+            "python3 -W default -X utf8 scripts/run-tests.py --run",
+            "python3 -- ./scripts/run-tests.py --run",
+            "env PYTHONPATH=src python3 scripts/run-tests.py --suite unit --run",
+            "sh -c 'python3 ./scripts/run-tests.py --suite unit --run'",
+        )
+        for cmd in refused:
+            with self.subTest(cmd=cmd):
+                reason = self._claude_reason(cmd)
+                self.assertIn("run it with queue run/submit", reason)
+                self.assertIn(pat, reason)
+
+        allowed = (
+            "scripts/run-tests.py",
+            "scripts/run-tests.py --suite unit",
+            "./scripts/run-tests.py --list",
+            "python3 scripts/run-tests.py",
+            "python3 scripts/run-tests.py --suite unit --dry-run",
+            "other_scripts/run-tests.py --run",
+            "python3 -c 'print(1)' scripts/run-tests.py --run",
+            "python3 -m pytest scripts/run-tests.py --run",
+            "python3 --version",
+            "python3 --unknown-opt scripts/run-tests.py --run",
+        )
+        for cmd in allowed:
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self._claude_reason(cmd), "")
+
+    def test_multiple_wildcards_and_ordered_segments(self) -> None:
+        multi = self.tmp / "multi"
+        multi.mkdir()
+        (multi / ".git").mkdir()
+        (multi / "queue.toml").write_text(
+            'version = 1\nproject = "multi"\nqueue = "default"\n\n'
+            '[hooks]\nqueue_only = ["tool sub ... --a ... --b", "runner ... --mode fast"]\n',
+            encoding="utf-8",
+        )
+        self.assertIn("run it with queue run/submit", self._claude_reason("tool sub --a --b", cwd=multi))
+        self.assertIn("run it with queue run/submit", self._claude_reason("tool sub x --a y z --b w", cwd=multi))
+        self.assertEqual(self._claude_reason("tool sub --b --a", cwd=multi), "")
+        self.assertEqual(self._claude_reason("tool sub --a", cwd=multi), "")
+        self.assertIn("run it with queue run/submit", self._claude_reason("runner x --mode fast y", cwd=multi))
+        self.assertEqual(self._claude_reason("runner --mode slow", cwd=multi), "")
+        self.assertEqual(self._claude_reason("runner --mode x fast", cwd=multi), "")
+
+    def test_leading_wildcard_ignored_in_hook(self) -> None:
+        bad = self.tmp / "leadwild"
+        bad.mkdir()
+        (bad / ".git").mkdir()
+        (bad / "queue.toml").write_text(
+            'version = 1\n[hooks]\nqueue_only = ["... --run"]\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(self._claude_reason("scripts/run-tests.py --run", cwd=bad), "")
+
     def test_queue_graph_validates_hooks_queue_only(self) -> None:
         graph = QueueGraph.load(self.repo / "queue.toml")
-        self.assertEqual(graph.queue_only, ["buildtool build", "heavycheck"])
+        self.assertEqual(graph.queue_only, ["buildtool build", "heavycheck", "scripts/run-tests.py ... --run"])
         for content in (
             'version = 1\n[hooks]\nextra = true\n',
             'version = 1\n[hooks]\nqueue_only = "bad"\n',
             'version = 1\n[hooks]\nqueue_only = [""]\n',
+            'version = 1\n[hooks]\nqueue_only = ["... --run"]\n',
+            'version = 1\n[hooks]\nqueue_only = ["..."]\n',
+            'version = 1\n[hooks]\nqueue_only = ["buildtool \'unclosed"]\n',
             'version = 1\nhooks = "bad"\n',
         ):
             bad = self.tmp / "invalid.toml"

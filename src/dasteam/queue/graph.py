@@ -9,6 +9,7 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import subprocess
 import tomllib
 from collections.abc import Collection, Mapping
@@ -61,7 +62,11 @@ def _interpolate(val: Any, env_map: dict[str, str], *, strict: bool = True) -> A
 
 
 def parse_queue_only(raw: Any, source: str) -> list[str]:
-    """Validate `[hooks]` in a `queue.toml` and return its `queue_only` command prefixes."""
+    """Validate `[hooks]` in a `queue.toml` and return its `queue_only` command patterns.
+
+    Each entry is split with `shlex.split` and must start with a command token, not `...`.
+    The wildcard token `...` matches zero or more intervening tokens after the command.
+    """
     if raw is None:
         return []
     if not isinstance(raw, dict):
@@ -78,7 +83,14 @@ def parse_queue_only(raw: Any, source: str) -> list[str]:
     for i, entry in enumerate(items):
         if not isinstance(entry, str) or not entry.strip():
             raise UsageError(f"{source}: [hooks] queue_only[{i}] must be a non-empty string")
-        out.append(entry.strip())
+        text = entry.strip()
+        try:
+            tokens = shlex.split(text)
+        except ValueError as e:
+            raise UsageError(f"{source}: [hooks] queue_only[{i}] is not valid shell tokens: {e}") from e
+        if not tokens or tokens[0] == "...":
+            raise UsageError(f"{source}: [hooks] queue_only[{i}] must start with a command, not '...'")
+        out.append(text)
     return out
 
 

@@ -104,6 +104,19 @@ action = "refuse"
 message = "the inspection needs its producer in the same job"
 ```
 
+## Hooks
+
+`[hooks]` declares commands that PreToolUse hooks refuse outside a queue shard:
+
+```toml
+[hooks]
+queue_only = ["build-tool", "test-tool run", "scripts/run-tests.py ... --run"]
+```
+
+- Entries are split with `shlex.split`. A bare command name matches by basename; a path containing `/` matches after normalizing leading `./` and redundant slashes, either exactly or as a `/<path>` suffix.
+- Literal tokens match as a prefix after the command. `...` matches zero or more intervening tokens so later flags can be required anywhere after the command (e.g. `scripts/run-tests.py ... --run` refuses `--run` anywhere in the arguments while allowing calls without `--run`). An entry cannot start with `...`.
+- Invocations through `python`/`python3` (including versioned names like `python3.12` and flags such as `-u`, `-B`, `-W <arg>`, `-X <arg>`) also match the script and its arguments; `-c` and `-m` are not unwrapped.
+
 ## Rules & Contracts
 - **`${VAR}` interpolation**: works inside strings, arrays, and tables under `[defaults]`, `[nodes]`, and `[generators]`; unset variables fail fast at compile time. `${QUEUE_TOML_DIR}` is the directory of the `queue.toml` itself, for scripts kept beside it.
 - **Node fields**: `cmd` (`list[str]` or `str`, supports `{jobs}`), `cwd`, `after` (required for a node that is no build: the build nodes it needs, or `[]` when it needs none), `kind` (`build`|`task`), `outputs` (required non-empty for `build`; omit or `[]` for `task`; `writes` is accepted as a synonym, not both), `inputs` (the files whose size determines the shard's cost, e.g. the source files it checks; each must exist or lie in an ancestor's `outputs`; their count and total size are taken once at submit and recorded with each run for the resource model; an input not yet written, a directory or one that cannot be `stat`-ed counts as unknown), `cores`, `expected_s`, `timeout_s`, `idempotent`, `always` (runs even if deps failed), `long` (reason string required when `expected_s` or learned median exceeds 300s; it does not lift the queue's 1800s ceiling per shard, which kills), `pools` (e.g. `{ gpu = 1 }`; `{ exclusive = 1 }` empties one host whose machine allows it for the shard (the others continue) and needs an architect's approval), `profile` (optional history profile name for resource learning), `mem_cap_gib`, `env`, `label`. Unknown keys on a shard or in `defaults` are refused (with a close-match suggestion when close to a known key).
