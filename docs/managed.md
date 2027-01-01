@@ -101,6 +101,21 @@ The **resume id** is the CLI session id the Stop hook already records for the me
 
 When the CLI exits, the pane stays (`remain-on-exit`) and shows the exit status. `start` respawns the pane (`respawn-pane`) in the same session. `add`, every successful `start` (including those through `restart` and `reset`), and every member pane that `restore` creates or respawns store a fresh start token before launching it; checking a running pane or leaving it running during `restore` does not rotate the token. The token is never listed or returned in CLI, bridge, or dashboard member payloads.
 
+### A session's cgroup
+
+On Linux with cgroup v2 set up by `dasteam-cgroup-setup` ([scheduling.md](scheduling.md#containment)), `dasteam managed run` moves itself into the cgroup `dasteam/sessions/<topic>.<NAME>`, beside the queue's `dasteam/work`, before it execs the CLI, on the host the member runs on. The CLI and everything it starts stay there, also what outlives it. Two keys under `[managed]` of that host's `config.toml` limit it; both are unset by default, which is no limit:
+
+- `session_mem_high_gib`: `memory.high`. Above it the kernel slows the session's processes down. With it the session gets no swap (`memory.swap.max = 0`): one that swapped past its limit would pause the queue's starts on the whole machine. There is never a `memory.max`: a CLI that stalls is seen and recovered, one that is killed loses work.
+- `session_cpu_max_cores`: `cpu.max`, the cores the session's processes use together.
+
+What follows from it:
+
+- **When.** A session gets its cgroup and the limits configured at that time when it starts. One that ran before has none until its next restart; `dasteam managed list` counts those of each team that run on a host with cgroups (`outside a session cgroup until restarted: 2 of 5 running (Ada, Bob)`; `--json`: each member's `in_cgroup`, null where it is not known).
+- **Shown.** `dasteam serve` on each host publishes every 15 s what its sessions hold: anonymous, shared and swapped memory, without the page cache, which the kernel drops first. `dasteam top`, the dashboard's member row and `dasteam managed list` show it.
+- **Alert.** `session_memory` ([monitor.md](monitor.md#alerts)) tells the member above 60% of the limit: builds and tests go through the queue.
+- **CPU share.** All sessions together are weighted 4:1 above the queue's shards, as the agents in `init` are. `init` is in turn weighted 4:1 above sessions and shards together.
+- **Not in it.** A Codex member's tool commands run in the host's shared Codex server, so they are in that server's cgroup, not in the member's: its session holds the terminal client only. A service (`dasteam up`), a dispatcher or a tmux server that a member starts leaves the session's cgroup for `dasteam/ctl`. Plain shells, macOS, and hosts where systemd owns the cgroup root have no session cgroups.
+
 ### Moving to another execution host
 
 `dasteam managed restart NAME --host H` ends the member's CLI and starts it on `H`, one of the team's `ssh_hosts` or the team's own host by its name (as `dasteam managed list` shows it), resuming its recorded conversation; its registration then names `H` (none for the own host), so every later `start`, `restart`, `reset` and `restore` runs it there. The CLI on `H` uses the account signed in there. This needs a transcript directory that both hosts share (for Claude Code, `~/.claude/projects`), and the same working directory path on both.
@@ -233,6 +248,8 @@ Configuration (`config.toml`):
 enabled = true                  # false: dasteam serve leaves the bridge out
 listen = "100.64.0.1:8767"      # every host's bridge, unless its host has an entry
 ssh_hosts = ["build1", "build2"] # hosts Add member may select, locally validated by grammar
+session_mem_high_gib = 12       # memory.high of each member's session (Linux cgroups); unset: no limit
+session_cpu_max_cores = 4       # cpu.max of each member's session, in cores; unset: no limit
 
 [managed.hosts.box2]            # <host>: the host key, $DASTEAM_HOST_NAME, else the host name
 listen = "100.64.0.2:8767"      # only the bridge of box2

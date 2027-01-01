@@ -25,6 +25,8 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from ..platform import session_cgroup
+
 # The socket of a team made while a host had one team: its server keeps it until it next starts
 # (`Managed.start_server`). The store records each team's socket (`managed_teams.socket`).
 SOCKET = "dasteam"
@@ -163,6 +165,7 @@ class Tmux:
         if self.running():
             return False
         self._make_socket_dir()
+        session_cgroup.leave()  # run by a member, it would hold every team member in that session's limits
         argv = [*systemd_user_scope(), *self.argv("-f", str(CONF), "start-server")]
         p = subprocess.run(argv, env=self.env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
         if p.returncode != 0 or not self.running():

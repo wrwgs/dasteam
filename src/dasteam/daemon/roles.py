@@ -53,7 +53,7 @@ from ..config import DasteamConfig
 from ..managed.bridge import configured_files_listen, configured_listen, files_lock_name, serve_bridge
 from ..managed.bridge import lock_name as bridge_lock_name
 from ..managed.team import managed_host
-from ..platform import keepawake, singleton
+from ..platform import keepawake, session_cgroup, singleton
 from ..queue.predictor import train_lock_path
 from ..store import checkpoint
 from ..store.client import RemoteStore, open_store
@@ -323,6 +323,7 @@ class Control:
         logs.mkdir(parents=True, exist_ok=True)
         assert r.log is not None  # a daemon of its own: it has a command and a log
         log = logs / r.log(self)
+        session_cgroup.leave()  # a service started by a member is not part of its session
         with log.open("a", encoding="utf-8") as fh:
             fh.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S %Z')} dasteam up on {self.host}\n")
             fh.flush()

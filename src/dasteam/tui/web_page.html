@@ -3993,11 +3993,16 @@ function memberAllow(c) {
   b._allow = c.id;
   return b;
 }
+// What a managed member's session holds, by its cgroup (`session_mem`), and the limits it has.
+function memberMemText(m) {
+  return `session memory ${m.mem_gib.toFixed(1)} GiB` + (m.high_gib ? ` of ${m.high_gib} GiB` : "") + (m.cpu_cores ? `, at most ${m.cpu_cores} cores` : "");
+}
 // `more`: an asleep managed member's Start and Remove, on its one line; its free slots are not usable.
 function memberParts(r, needsYou, c, parent, more) {
-  const free = parent || more ? "" : memberFreeChip(r);
+  const free = parent || more ? "" : memberFreeChip(r), mem = r.session_mem;
   return [el("span", { class: "mname" }, memberName(r, parent), memberDot(r, needsYou)), memberPhrase(r, parent), c ? limitMark(c.limits, c.limitsStale) : null,
-    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null, parent ? null : memberAllow(c), memberSeen(r), parent ? null : memberOpen(c))];
+    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null, parent ? null : memberAllow(c),
+      mem ? el("span", { class: "num faint age", title: memberMemText(mem), text: mem.mem_gib.toFixed(1) + "G" }) : null, memberSeen(r), parent ? null : memberOpen(c))];
 }
 // The lines under a member's first.
 function memberUnder(r, fold, oneLine) {
@@ -4006,7 +4011,7 @@ function memberUnder(r, fold, oneLine) {
 // The whole line as text: the row's accessible name.
 function memberLineText(r) {
   return [r.agent, r.role && r.role !== "member" ? r.role : "", r.state, memberCliText(r), r.age_s != null ? "seen " + age(r.age_s) + " ago" : "",
-    r.stale_min != null ? `status ≥${r.stale_min}m older than the work` : "", r.down_text || "", memberFreeChip(r), r.status || ""]
+    r.stale_min != null ? `status ≥${r.stale_min}m older than the work` : "", r.down_text || "", memberFreeChip(r), r.session_mem ? memberMemText(r.session_mem) : "", r.status || ""]
     .filter(Boolean).join(" · ");
 }
 // What every row has: its hover card (memberHover) after 150 ms of hover on its name, on keyboard focus and, on

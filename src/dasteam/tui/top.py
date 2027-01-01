@@ -499,11 +499,14 @@ def render_frame(
         cli_w = max(len(str(r["cli"])) for r in shown_roster)
         tags = [st.cache(str(r["cli"]), bool(r["cache_warm"]), cli_w) for r in shown_roster]
         tag_w = max(_visible_len(t) for t in tags)
-        for r, name, state_s, tag in zip(shown_roster, names, states, tags):
+        # What each managed session holds, in a column only where a host has cgroups for them.
+        mems = [f"{r['session_mem']['mem_gib']:.1f}G" if r.get("session_mem") else "" for r in shown_roster]
+        mem_w = max(len(x) for x in mems)
+        for r, name, state_s, tag, mem_s in zip(shown_roster, names, states, tags, mems):
             agent_s = _cut(name, name_w)
             lines.append(
                 f"  {agent_s:<{name_w}} {fmt_age_short(r['age_s']):>4} {_pad(state_s, state_w)} "
-                f"{_pad(tag, tag_w)}  {st.stale(r['stale_min'])}{st.down(r.get('down_text'))}{capacity_tag(r)}{link_refs(str(r['status']))}".rstrip()
+                f"{_pad(tag, tag_w)}  {f'{mem_s:>{mem_w}}  ' if mem_w else ''}{st.stale(r['stale_min'])}{st.down(r.get('down_text'))}{capacity_tag(r)}{link_refs(str(r['status']))}".rstrip()
             )
 
     # Open alerts

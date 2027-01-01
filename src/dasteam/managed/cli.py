@@ -320,7 +320,13 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
                     model = (f" {m['model']}" if m.get("model") else "") + (f" via {m['proxy']}" if m.get("proxy") else "")
                     execution = f" on {m['host']}" if m.get("host") else ""
                     print(f"  {m['name']} ({m['cli']}{model}, {m['role']}{execution}): "
-                          f"{_session_text(s, m['state_known'])}{act}")
+                          f"{_session_text(s, m['state_known'])}{act}"
+                          + (f", {m['cgroup']['mem_gib']:.1f} GiB" if m.get("cgroup") else ""))
+                counted = [m for m in t["members"] if m.get("in_cgroup") is not None]
+                outside = [m["name"] for m in counted if not m["in_cgroup"]]
+                if outside:
+                    print(f"  outside a session cgroup until restarted: {len(outside)} of {len(counted)} running "
+                          f"({', '.join(outside)})")
                 if t.get("shells"):  # sessions of the server that are no members (the dashboard's Terminal)
                     shells = [x["name"] + (f" on {x['host']}" if x.get("host") else "") for x in t["shells"]]
                     print(f"  plain shells, not members: {', '.join(shells)}")

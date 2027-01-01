@@ -33,6 +33,7 @@ from ..adapters.chat import get_chat_adapter
 from ..adapters.launch import MANAGED_CLIS, adapter
 from ..adapters.limits import kill_group, parse_reply_detail
 from ..adapters.transcript import session_outage
+from ..platform import session_cgroup
 from ..platform.process import children, parent_and_name
 from ..config import DasteamConfig
 from ..levels import format_free, level_name, load_free, session_level
@@ -48,6 +49,7 @@ from ..util import (
     validate_topic,
 )
 from .models import can_list, live_models, remote_live_models, resolve_model
+from .sessions import published_sessions, session_limits
 from .tmux import SOCKET, Tmux, team_socket
 
 # Set by `dasteam managed run` for the CLI of a member: `<topic>/<name>`.
@@ -1410,16 +1412,24 @@ class Managed:
     def list(self, topic: str | None = None, *, local: bool = True) -> list[dict[str, Any]]:
         """The managed teams (or `topic`'s), with per member its session's state, and apart from
         the members the plain shells of the team's server (`shells`, as `shell_entries`), and whether
-        its bridge opens one on a member's execution host (`ssh_shells`)."""
+        its bridge opens one on a member's execution host (`ssh_shells`). A member's `cgroup` is what its
+        session's cgroup holds (`published_sessions`), and `in_cgroup` whether its running session has
+        one; None when it does not run, or its host has no cgroups or does not say."""
         out = []
-        for team in self.store.list_managed_teams():
+        teams = self.store.list_managed_teams()  # first: a store daemon from before managed teams has none
+        cgroups, cgroup_hosts = published_sessions(self.store)
+        for team in teams:
             if topic is not None and team["topic"] != topic.lower():
                 continue
             state = self.host_state(team, local=local)
             sessions = {k.lower(): v for k, v in ((state or {}).get("sessions") or {}).items()}
             members = []
             for m in self.store.list_managed_members(topic=team["topic"]):
-                members.append({**external_member(m), "session": sessions.get(m["name"].lower()), "state_known": state is not None})
+                session = sessions.get(m["name"].lower())
+                cgroup = cgroups.get((team["topic"], m["name"].lower()))
+                counted = bool(session and session.get("running")) and cgroup_hosts.get(m.get("host") or team["host"], False)
+                members.append({**external_member(m), "session": session, "state_known": state is not None,
+                                "cgroup": cgroup, "in_cgroup": cgroup is not None if counted else None})
             out.append({"topic": team["topic"], "host": team["host"], "bridge_url": team.get("bridge_url"),
                         "online": state is not None, "server": (state or {}).get("server"),
                         "bridge_code": (state or {}).get("code"), "members": members,
@@ -1478,6 +1488,7 @@ class Managed:
         how = f"resuming {resume}" if resume else "reset" if reset else "fresh"
         print(f"dasteam managed: {m['name']} ({m['cli']}, {how}) in {m['cwd']} at "
               f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')}", flush=True)
+        self._enter_cgroup(team["topic"], m["name"])
         try:
             os.chdir(m["cwd"])
             os.execvpe(argv[0], argv, env)
@@ -1485,6 +1496,18 @@ class Managed:
             print(f"dasteam managed: cannot start {argv[0]}: {e}", file=sys.stderr, flush=True)
             return 127
         return 0  # not reached
+
+    def _enter_cgroup(self, topic: str, name: str) -> None:
+        """Put this process, the member's CLI from here on, in the member's cgroup (docs/managed.md,
+        "A session's cgroup"). A failure is said in the pane and never keeps the CLI from starting."""
+        mem, cpu, wrong = session_limits(self.config.managed)
+        for line in wrong:
+            print(f"dasteam managed: {line}", file=sys.stderr, flush=True)
+        try:
+            session_cgroup.enter(topic, name, mem_high_gib=mem, cpu_max_cores=cpu)
+        except OSError as e:
+            print(f"dasteam managed: {name} runs without a cgroup of its own, so without limits: {e}",
+                  file=sys.stderr, flush=True)
 
 
 __all__ = ["CONTROLS", "DEFAULT_MOVE_TEMPLATE", "DEFAULT_PROMPT", "DEFAULT_RESET_TEMPLATE", "DEFAULT_RESUME_TEMPLATE",

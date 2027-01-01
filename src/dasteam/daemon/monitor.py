@@ -22,9 +22,11 @@ from ..config import DasteamConfig
 from ..fans.install import START as FAN_SERVICE_START
 from ..levels import format_free, normalize_free
 from ..managed.limits import LIMITS_KEPT_S, account_limits, account_of, reset_text
+from ..managed.sessions import published_sessions
 from ..managed.team import published_state
 from ..platform.metrics import DiskSpace, GIB, HostSampler
 from ..platform.notify import notify_owner
+from ..platform.session_cgroup import ALERT_SHARE
 from ..queue import cache_prune, speed, start_check
 from ..scratch import size as scratch_size
 from ..scratch.report import fmt_size
@@ -74,6 +76,10 @@ PANE_ALERT_KINDS = frozenset({
     "managed_pane_unresponsive",
 })
 PANE_QUESTION_STATES = frozenset({"permission", "limit", "login"})
+
+# A managed session that holds more than `ALERT_SHARE` of its memory limit for this long (`_session_memory`).
+SESSION_MEMORY_KIND = "session_memory"
+SESSION_MEMORY_S = 120.0
 
 # The fans of the machines (`_fans`, docs/fans.md): a safety rule in effect, by the fan service's word
 # for it, and a service that does not run where its config is. A worker that has not reported for
@@ -178,6 +184,7 @@ class TeamMonitor:
         )
         self.sampler = HostSampler()
         self._low_mem_streak = 0
+        self._session_over: dict[str, float] = {}  # since when, by alert key (`_session_memory`)
         self._check_durations: deque[float] = deque(maxlen=CHECK_SUMMARY_EVERY)
         self._check_count = 0
         self.github = github
@@ -793,6 +800,7 @@ class TeamMonitor:
         exited_keys, unknown_teams = self._managed_exits(fired)
         pane_keys, unknown_pane_teams = self._managed_panes(fired, everyone)
         limit_keys = self._account_limits(fired, ts)
+        session_keys, session_hosts = self._session_memory(fired, ts)
         store_unreachable_keys = self._check_daemon_health(fired, sorted(active_teams))
         fan_keys, fans_unknown = self._fans(fired, ts)
         bridge_collision_keys = {
@@ -833,6 +841,9 @@ class TeamMonitor:
                   and open_a.get("topic") not in unknown_pane_teams):
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == LIMIT_ALERT_KIND and open_a.get("dedup_key") not in limit_keys:
+                self.store.resolve_alert(alert_id=open_a["id"])
+            elif (akind == SESSION_MEMORY_KIND and open_a.get("dedup_key") not in session_keys
+                  and str(open_a.get("dedup_key")).split(":")[1] in session_hosts):
                 self.store.resolve_alert(alert_id=open_a["id"])
             elif akind == "host_low_disk":
                 if self.disk_alert_gib == 0 or (disk and disk.free >= self.disk_alert_gib * GIB):
@@ -1003,6 +1014,37 @@ class TeamMonitor:
                 detail = f"{name}: {w['window']}{scope} {w['used_percent']:.0f}%" + (f", resets {resets}" if resets else "")
                 fired.append(self._emit_alert(kind=LIMIT_ALERT_KIND, dedup_key=key, teams=topics, detail=detail))
         return keys
+
+    def _session_memory(self, fired: list[dict[str, Any]], ts: float) -> tuple[set[str], set[str]]:
+        """Alert a managed member whose session has held more than `ALERT_SHARE` of its memory limit for
+        `SESSION_MEMORY_S`, then (on escalation) its managers, naming the largest process. Returns the
+        keys of the sessions above it now, however long, so that a monitor's restart resolves no open
+        alert, and the hosts that report: the alerts of the others stay."""
+        rows, hosts = published_sessions(self.store)
+        members = {(str(t["topic"]), str(m["name"]).lower()) for t in (self.store.list_managed_teams() if rows else [])
+                   for m in self.store.list_managed_members(topic=t["topic"])}
+        over: dict[str, float] = {}
+        for (topic, member), r in rows.items():
+            if (topic, member) not in members:
+                continue  # another store's, or removed since
+            limit = r.get("high_gib")
+            if not limit or r["mem_gib"] <= ALERT_SHARE * limit:
+                continue
+            key = f"{SESSION_MEMORY_KIND}:{r['host']}:{topic}:{member}"
+            over[key] = self._session_over.get(key, ts)
+            if ts - over[key] < SESSION_MEMORY_S:
+                continue
+            name = r["member"]
+            head = (f"{name}'s session on {r['host']} holds {r['mem_gib']:.1f} GiB of its {limit:g} GiB memory limit; "
+                    "above the limit the kernel slows it down")
+            big = r.get("largest") or {}
+            what = (f" Largest process: {sanitize_line(str(big['command']))} in {sanitize_line(str(big.get('cwd') or '?'))}, "
+                    f"{big['gib']:.1f} GiB." if big else "")
+            fired.append(self._emit_alert(
+                kind=SESSION_MEMORY_KIND, dedup_key=key, teams=[topic], agent=member, owner=name, mail_subject=head,
+                detail=f"{head}.{what} Builds and tests go through the queue (`queue run`): end the ones that run in the session."))
+        self._session_over = over
+        return set(over), set(hosts)
 
     def _managed_exits(self, fired: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
         """Managed teams: alert a team's managers when a member's CLI has exited (its pane shows
