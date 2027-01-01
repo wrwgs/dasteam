@@ -116,6 +116,22 @@ assert.equal(where, "term/o/add");
 assert.deepEqual([body.name, body.cli, body.role, body.cwd, body.host, body.prompt], [null, "claude", "developer", "/srv", "dev3", null]);
 assert.equal(a.f.name.attrs.required, undefined);
 assert.equal(a.f.cli.attrs.required, undefined);
+// The form has no team dropdown: the clicked button fixes the team.
+assert.equal(a.choice, undefined);
+assert.equal(a.form.all().filter(n => n.attrs.id === "addteam" || n.attrs.for === "addteam").length, 0);
+
+// addCardPlace positions the popup beside the trigger button (right, else left, else below/above), always inside the 8px viewport margin.
+eval(fn("addCardPlace"));
+// Room on the right (typical desktop: team card on the left).
+assert.deepEqual(addCardPlace({ left: 360, right: 390, top: 200, bottom: 222 }, 560, 400, 1440, 900), [396, 200]);
+// Right overflows bottom: clamp vertically inside viewport.
+assert.deepEqual(addCardPlace({ left: 360, right: 390, top: 700, bottom: 722 }, 560, 400, 1440, 900), [396, 492]);
+// No room on the right, room on the left.
+assert.deepEqual(addCardPlace({ left: 900, right: 930, top: 200, bottom: 222 }, 560, 400, 1440, 900), [334, 200]);
+// Neither side fits: below the button, clamped horizontally inside viewport.
+assert.deepEqual(addCardPlace({ left: 400, right: 430, top: 100, bottom: 122 }, 560, 400, 800, 700), [8, 128]);
+// Neither side fits and below overflows: above the button.
+assert.deepEqual(addCardPlace({ left: 400, right: 430, top: 550, bottom: 572 }, 560, 400, 800, 700), [8, 144]);
 })().catch(e => { console.error(e); process.exit(1); });
 """
 

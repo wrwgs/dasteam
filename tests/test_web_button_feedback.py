@@ -646,22 +646,20 @@ const lastToast = () => byId.toast.children.at(-1);
   assert.equal(sc._gone, true);
   assert.equal(lastToast().classList.contains("done"), true);
 
-  // 7. submitAdd: busy + choice disabled -> done toast when popup closes.
+  // 7. submitAdd: busy -> done toast when popup closes (team selector removed; destination is fixed by button).
   const addA = {
     team: { topic: "t1" }, template: "", saved: {}, offerRows: [],
     f: { name: { value: "Nova" }, cli: { value: "claude" }, role: { value: "developer" }, cwd: { value: "/tmp" },
          model: { value: "" }, args: { value: "" }, proxy: { value: "" }, host: { value: "" }, prompt: { value: "" } },
-    choice: new Node("select"), button: new Node("button"), note: new Node("span"), form: new Node("form"),
+    button: new Node("button"), note: new Node("span"), form: new Node("form"),
   };
   const addP = submitAdd(addA);
   assert.equal(addA.button.disabled, true);
-  assert.equal(addA.choice.disabled, true);
   assert.equal(addA.button.getAttribute("aria-busy"), "true");
   assert.equal(addA.button.classList.contains("btn-busy"), true);
   pendingFetches.shift().resolve(okResp({ name: "Nova", started: true }));
   await addP;
   assert.equal(addA.button.disabled, false);
-  assert.equal(addA.choice.disabled, false);
   assert.equal(addA.button.classList.contains("btn-done"), true);
   assert.equal(lastToast().classList.contains("done"), true);
   assert.ok(lastToast().textContent.includes("Nova"));

@@ -1560,28 +1560,37 @@ ADD_MEMBER_BROWSER = STATE_SERVER + r"""
       if (width === 390) await page.click("#filterclose");
       const shots = process.env.DASTEAM_ADD_MEMBER_SHOTS;
       if (shots) await page.screenshot({ path: path.join(shots, `add-member-${width}.png`) });
-      await button.click();
-      assert.deepEqual(await choice.locator("option").allTextContents(), ["alpha", "beta"]);
-      assert.equal(await choice.inputValue(), "alpha");
-      const draft = { name: "Dora", role: "reviewer", model: "custom", args: "--foo" };
-      for (const [key, value] of Object.entries(draft)) await page.fill(`#addbody [name=${key}]`, value);
-      await page.selectOption("#addbody [name=cli]", "codex");
-      await choice.selectOption("beta");
-      const retained = await page.locator("#addbody form").evaluate(form => {
-        const { name, role, model, args, cli } = Object.fromEntries(new FormData(form));
-        return { name, role, model, args, cli };
-      });
-      assert.ok(await choice.evaluate(e => e === document.activeElement));
+      // In all-teams view, the top button is hidden and each managed team title has its own Add member button.
+      assert.ok(await button.isHidden());
+      const alphaBtn = page.locator('.teamhead .taddbtn[aria-label="Add member to alpha"]');
+      const betaBtn = page.locator('.teamhead .taddbtn[aria-label="Add member to beta"]');
+      assert.ok(await alphaBtn.isVisible() && await betaBtn.isVisible());
+      await alphaBtn.click();
+      assert.ok(await page.isVisible("#addcard"));
+      assert.equal(await choice.count(), 0);
+      assert.match(await page.textContent("#addhost"), /alpha/);
+      // Close popup (backdrop intercepts clicks while open), then open beta from its team title button.
+      await page.click("#addclose");
+      assert.ok(await page.isHidden("#addcard"));
+      await betaBtn.click();
+      assert.ok(await page.isVisible("#addcard"));
+      assert.equal(await choice.count(), 0);
+      assert.match(await page.textContent("#addhost"), /west/);
+      assert.equal(await page.inputValue("#addbody textarea"), "Welcome to beta");
+      assert.equal(await page.inputValue("#teamselect"), "");
+      const box = await page.locator("#addcard").boundingBox();
+      assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= width && box.y + box.height <= (width === 390 ? 844 : 900));
+      if (width === 390) assert.equal(Math.round(box.left ?? box.x), 0);
+      if (width === 390) assert.ok(box.width >= width - 20, `phone popup should span viewport width, got ${box.width}`);
       assert.ok(await page.locator("#addcard").evaluate(e => e.scrollWidth <= e.clientWidth));
+      await page.selectOption("#addbody [name=cli]", "codex");
       assert.ok(await page.isEnabled("#addbody [name=proxy]"));
       const cwd = page.locator("#addbody [name=cwd]");
       await cwd.fill("/work/beta");
       await page.evaluate(() => termSync({ ...snap, managed: [...snap.managed].reverse() }));
-      assert.equal(await choice.inputValue(), "beta");
       assert.equal(await cwd.inputValue(), "/work/beta");
       assert.equal(await page.inputValue("#addbody textarea"), "Welcome to beta");
       assert.match(await page.textContent("#addhost"), /west/);
-      assert.equal(await page.inputValue("#teamselect"), "");
       if (shots) await page.screenshot({ path: path.join(shots, `add-member-popup-${width}.png`) });
       await page.route("**/term/*/add", route => route.fulfill({ json: {} }));
       const request = page.waitForRequest(/\/term\/.*\/add$/);
@@ -1591,8 +1600,8 @@ ADD_MEMBER_BROWSER = STATE_SERVER + r"""
       // Only managed teams changed. No roster entry or message mentions this team yet.
       await page.evaluate(() => accept({ ...snap, managed: [...snap.managed,
         { topic: "empty", host: "east", online: true, members: [], shells: [] }] }));
-      await button.click();
-      assert.equal(await choice.inputValue(), "beta", "reopening keeps the last team after success");
+      await page.locator('.teamhead .taddbtn[aria-label="Add member to beta"]').click();
+      assert.match(await page.textContent("#addhost"), /west/);
       // Hold the add until the snapshot removes its team and a different form is open.
       const late = await page.evaluate(async () => {
         const alerts = [], original = termPost, originalAlert = window.alert, before = snap;
@@ -1603,22 +1612,20 @@ ADD_MEMBER_BROWSER = STATE_SERVER + r"""
           const pending = submitAdd(term.add);
           accept({ ...before, managed: before.managed.filter(t => t.topic !== "beta") });
           const closed = activePopup === null;
-          document.getElementById("termaddbtn").click();
+          document.querySelector('.teamhead .taddbtn[aria-label="Add member to alpha"]').click();
           if (fail) reject(new Error("name taken")); else resolve({});
           await pending;
           return [closed, activePopup, term.add.team.topic];
         };
         const success = await finish(false);
         accept(before);
-        const select = document.getElementById("addteam");
-        select.value = "beta"; select.dispatchEvent(new Event("change"));
+        document.querySelector('.teamhead .taddbtn[aria-label="Add member to beta"]').click();
         const failure = await finish(true);
         termPost = original; window.alert = originalAlert;
         return { success, failure, alerts };
       });
       assert.deepEqual(late, { success: [true, "addmember", "alpha"], failure: [true, "addmember", "alpha"],
                                alerts: ["Could not add a member to beta: name taken"] });
-      assert.deepEqual(retained, { ...draft, cli: "codex" });
       assert.equal(await button.getAttribute("title"), "Add member");
       assert.equal(await button.getAttribute("aria-label"), "Add member");
       await page.click("#addclose");

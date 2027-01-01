@@ -206,7 +206,7 @@ class Node_ { constructor(tag) { this.nodeType = 1; this.tag = tag; this.attrs =
   replaceChildren(...ks) { for (const k of this.children) k.parentNode = null; this.children = []; this.append(...ks); }
   get lastElementChild() { return this.children.filter(c => c.tag).pop() || null; }
   set textContent(t) { this._text = t; this.children = []; } get textContent() { return this._text != null ? this._text : this.children.map(c => c.text != null ? c.text : c.textContent).join(""); }
-  get classList() { return { contains: c => this.className.split(" ").includes(c) }; }
+  get classList() { return { contains: c => this.className.split(" ").includes(c), toggle: (c, on) => { const s = new Set(this.className.split(" ").filter(Boolean)); if (on === undefined ? !s.has(c) : on) s.add(c); else s.delete(c); this.className = [...s].join(" "); } }; }
   focus() { document.activeElement = this; }
   all() { return [this, ...this.children.filter(c => c.tag).flatMap(c => c.all())]; } }
 const byId = { roster: new Node_("div"), rcount: new Node_("span") };
@@ -221,7 +221,7 @@ const term = { teams: [], cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
 eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
-      fn("cardGlyph"), fn("memberCliText"), fn("memberFree"), fn("memberFreeChip"), fn("memberStatusText"), fn("memberStatus"), fn("memberPhrase"), fn("limitClass"), fn("limitName"), fn("limitText"), fn("limitTop"), fn("limitFigure"), fn("limitMark"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberSeen"), fn("memberOpen"), fn("memberAllow"), fn("offersText"), fn("offersSet"), fn("memberUnder"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("renderRoster"), fn("toggleKids"), fn("toggleTeam"), fn("teamNeeds"), fn("teamShells"),
+      fn("cardGlyph"), fn("memberCliText"), fn("memberFree"), fn("memberFreeChip"), fn("memberStatusText"), fn("memberStatus"), fn("memberPhrase"), fn("limitClass"), fn("limitName"), fn("limitText"), fn("limitTop"), fn("limitFigure"), fn("limitMark"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberSeen"), fn("memberOpen"), fn("memberAllow"), fn("offersText"), fn("offersSet"), fn("memberUnder"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("addMemberIcon"), fn("renderRoster"), fn("toggleKids"), fn("toggleTeam"), fn("teamNeeds"), fn("teamShells"),
       page.match(/^const kv = .*$/m)[0],
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
