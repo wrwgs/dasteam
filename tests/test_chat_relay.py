@@ -51,6 +51,64 @@ def running(pid: int) -> bool:
     return bool(p.stdout.strip()) and not p.stdout.strip().startswith("Z")
 
 
+class TestChatRejoin(unittest.TestCase):
+    def test_open_card_follows_new_session_while_old_file_still_exists(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": tmp}):
+            project = Path(tmp) / "projects" / "example"
+            project.mkdir(parents=True)
+            old, new = project / "old.jsonl", project / "new.jsonl"
+            old.write_text(user("before"), encoding="utf-8")
+            current = mock.Mock(return_value=("old", str(old)))
+            tail = TranscriptTail(CLAUDE_CHAT_ADAPTER, "old", str(old), session=current)
+            self.assertEqual(tail.poll()[0]["events"][0]["text"], "before")
+            current.return_value = (None, None)
+            tail._refresh_at = 0
+            self.assertEqual(tail.poll(), [])
+            current.return_value = ("new", None)
+            tail._refresh_at = 0
+            gap, = tail.poll()
+            self.assertTrue(gap["reset"])
+            self.assertEqual(gap["events"], [])
+            self.assertIsNone(tail.known_path)
+            new.write_text(user("after"), encoding="utf-8")
+            tail._refresh_at = 0
+            frame, = tail.poll()
+            self.assertTrue(frame["reset"])
+            self.assertEqual([e["text"] for e in frame["events"]], ["after"])
+
+    def test_rejoin_after_old_file_disappears_clears_question_and_context(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": tmp}):
+            project = Path(tmp) / "projects" / "example"
+            project.mkdir(parents=True)
+            old, new = project / "old.jsonl", project / "new.jsonl"
+            ask = {"type": "tool_use", "id": "q1", "name": "AskUserQuestion",
+                   "input": {"questions": [{"question": "Which host?"}]}}
+            old.write_text(json.dumps({"type": "assistant", "message": {
+                "model": "claude-opus-5-6", "content": [ask],
+                "usage": {"input_tokens": 0, "cache_read_input_tokens": 400000},
+            }}) + "\n", encoding="utf-8")
+            current = mock.Mock(return_value=("old", str(old)))
+            tail = TranscriptTail(CLAUDE_CHAT_ADAPTER, "old", str(old), session=current)
+            first, = tail.poll()
+            self.assertTrue(first["question"])
+            self.assertEqual(first["context"]["tokens"], 400000)
+            tail._refresh_at = float("inf")
+            old.unlink()
+            self.assertEqual(tail.poll(), [])
+            self.assertIsNone(tail._path)
+            current.return_value = ("new", None)
+            gap, = tail.poll()
+            self.assertTrue(gap["reset"])
+            self.assertEqual(gap["events"], [])
+            self.assertFalse(gap["question"])
+            self.assertIsNone(gap["context"])
+            new.write_text(json.dumps({"type": "assistant", "message": {"content": "after"}}) + "\n",
+                           encoding="utf-8")
+            frame, = tail.poll()
+            self.assertTrue(frame["reset"])
+            self.assertEqual([(e["kind"], e["text"]) for e in frame["events"]], [("assistant", "after")])
+
+
 class FakeWS:
     def __init__(self) -> None:
         self.frames: list[dict] = []

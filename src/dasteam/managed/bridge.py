@@ -1080,7 +1080,7 @@ class ChatTarget(NamedTuple):
 class TranscriptTail:
     """Reads a session's transcript JSONL on the machine that holds it, as frames of common events.
 
-    `session` looks the session up again while its id or path is not known."""
+    `session` looks up the current session on each refresh so an attached card follows a rejoin."""
 
     def __init__(self, adapter: ChatAdapter, session_id: str | None, known_path: str | None, *,
                  show_notice: bool = True,
@@ -1129,13 +1129,20 @@ class TranscriptTail:
         return data[self._read_len:]
 
     def _find(self) -> None:
-        if not self.session_id or not self.known_path:
-            sid, path = self._session()
-            self.session_id = sid or self.session_id
-            self.known_path = path or self.known_path
+        # A member can rejoin while this card stays attached. A failed lookup
+        # leaves the last pair intact, but a new id never inherits the old path.
+        sid, path = self._session()
+        changed = bool(sid and sid != self.session_id)
+        if changed:
+            self.session_id, self.known_path = sid, path
+        elif path:
+            self.known_path = path
         found = self.adapter.find_transcript(self.session_id, self.known_path)
-        if found != self._path:
+        if changed or found != self._path:
+            self._parser = self.adapter.make_parser()
             self._path = found
+            self._beside = None
+            self._meter = self.adapter.make_meter()
             self._restart()
             self._pending_questions.clear()
 
@@ -1144,10 +1151,14 @@ class TranscriptTail:
         its start), `context` (the header's context meter; None: no figure) and `question` (the CLI
         waits for an answer to one), each only when it changed."""
         now_m = time.monotonic()
+        previous_id = self.session_id
         if self._path is None or now_m >= self._refresh_at:
             self._refresh_at = now_m + 2.0
             self._find()
         reset, events = self._read()
+        # Drop the previous session's questions even before the new file exists.
+        if previous_id and previous_id != self.session_id:
+            reset = True
         if self._beside is not None:
             if not reset:  # read as they are written: that is their time where the transcript has none
                 now = time.time()
