@@ -100,14 +100,18 @@ class TestRunnerJobEnv(unittest.TestCase):
             base_env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
             with mock.patch.dict(os.environ, base_env, clear=True):
                 job_env = self.run_job(root, who="Alice")
-            expected = root / "log.tmp"
-            self.assertEqual(job_env["TMPDIR"], str(expected))
+            expected = Path(job_env["TMPDIR"])
+            self.assertEqual(expected.parent, Path(tempfile.gettempdir()))
+            self.assertTrue(expected.name.startswith("q-"))
             self.assertFalse(expected.exists())
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             with mock.patch.dict(os.environ, {"TMPDIR": ""}):
                 job_env = self.run_job(root, who="Alice")
-            self.assertEqual(job_env["TMPDIR"], str(root / "log.tmp"))
+            expected = Path(job_env["TMPDIR"])
+            self.assertEqual(expected.parent, Path(tempfile.gettempdir()))
+            self.assertTrue(expected.name.startswith("q-"))
+            self.assertFalse(expected.exists())
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             custom = root / "custom-tmp"
