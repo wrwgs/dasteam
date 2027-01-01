@@ -70,7 +70,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
 
 from ..util import atomic_write_text
-from .gittree import GitError, gc_auto, git, git_env, remote_env
+from .gittree import GitError, gc_auto, git, git_env, is_transient_transport_error, remote_env, retry_transport
 from .source import project_url
 
 DIR = ".checkouts"
@@ -207,9 +207,11 @@ class CheckoutPool:
                 fetch = ("--git-dir", str(mirror), "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, commit)
                 env = git_env(**remote_env(url, self.token))
                 try:
-                    git(*fetch, env=env)
-                except GitError:
-                    git(*fetch, env=env)
+                    retry_transport(lambda: git(*fetch, env=env))
+                except GitError as e:
+                    if is_transient_transport_error(str(e)):
+                        raise
+                    retry_transport(lambda: git(*fetch, env=env))
         return mirror
 
     @contextmanager
