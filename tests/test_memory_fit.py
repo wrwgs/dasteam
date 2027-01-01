@@ -16,7 +16,7 @@ import unittest.mock
 from pathlib import Path
 from typing import Any
 
-from dasteam.config import QueueConfig, load_config
+from dasteam.config import QueueConfig, _merge_queue_cfg, load_config
 from dasteam.queue import dispatcher, scheduler
 from dasteam.queue.blocked import describe
 from dasteam.queue.mem_spread import KILL_HOST, KILL_OWN
@@ -100,6 +100,51 @@ class TestWhereItFits(unittest.TestCase):
 
         self.assertEqual((res().placed[("j", "t")]["host"], res().wanted), ("large", {("j", "big", "large")}))
         self.assertEqual(res(requires=["x"]).host_builds, [("j", "big", "small")])  # `t` may run nowhere else
+
+
+class TestPressure(unittest.TestCase):
+    def test_only_new_admissions_use_reduced_room(self) -> None:
+        for gib in (8.0, 12.0):
+            host = _host("vm", 10, pressure_reserve_gib=4, allow_exclusive=True)
+            large = {**_job("j", [{**_big(gib), "pools": {"exclusive": 1}}]), "prio": "high"}
+            small = _job("s", [_spec("small")])
+            res = _plan([large, small], [host], now=NOW + 3 * CFG.aging_s, reached={BIG: 8})
+            self.assertEqual(_started(res), [("small", "vm")])
+            self.assertEqual(res.blocked_reasons[BIG], "mem")
+            self.assertEqual((res.draining, res.aged_hold_for, res.too_large), ([], None, []))
+            self.assertEqual(_started(_plan([large], [host])), [])
+            host.pressure_reserve_gib = 0
+            self.assertEqual(_started(_plan([large], [host])), [("big", "vm")])
+
+    def test_real_previous_excess_still_fails_against_physical_capacity(self) -> None:
+        res = _plan([_job("j", [_big(12)])], [_host("vm", 10, pressure_reserve_gib=4)], reached={BIG: 11})
+        self.assertEqual(res.too_large, [("j", "big", 11, 10)])
+
+    def test_pressure_does_not_transfer_the_oversize_exception(self) -> None:
+        hosts = [_host("vm", 10, pressure_reserve_gib=4), _host("other", 7)]
+        for gib in (8, 12):
+            self.assertEqual(_started(_plan([_job("j", [_big(gib)])], hosts)), [])
+        self.assertEqual(_started(_plan([_job("j", [_big(7)])], hosts)), [("big", "other")])
+
+    def test_build_dependency_waits_without_a_failure_or_hold(self) -> None:
+        job = _job("j", [_big(8, kind="build"), _spec("t", after=["big"])], states={"big": "done"}, running=True)
+        job["build_hosts"] = []
+        host = _host("vm", 10, pressure_reserve_gib=4)
+        res = _plan([job, _job("s", [_spec("small")])], [host], now=NOW + 3 * CFG.aging_s)
+        self.assertEqual(_started(res), [("small", "vm")])
+        self.assertEqual(res.blocked_reasons[("j", "t")], "mem")
+        self.assertEqual((res.build_failed, res.aged_hold_for, res.host_builds), ([], None, []))
+        self.assertEqual(_plan([job], [host, _host("other", 10)]).host_builds, [("j", "big", "other")])
+
+    def test_configuration(self) -> None:
+        self.assertEqual(QueueConfig().pressure_groups, {})
+        group = dict(compressor_gib=10, swap_used_gib=2, reserves_gib={"vm": 4})
+        for bad in (0, -1, True, float("inf"), float("nan"), "1"):
+            for g in (dict(group, compressor_gib=bad), dict(group, reserves_gib={"vm": bad})):
+                with self.assertRaises(ValueError):
+                    _merge_queue_cfg("q", {"pressure_groups": {"mac": g}})
+        with self.assertRaises(ValueError):
+            _merge_queue_cfg("q", {"pressure_groups": {"mac": group, "other": group}})
 
 
 class TestHold(unittest.TestCase):
@@ -359,6 +404,38 @@ class TestDispatcher(unittest.TestCase):
         job = self.store.get_job("j")
         assert job is not None
         self.assertEqual((job["state"], self.disp._reached), ("failed", {}))
+
+    def test_pressure_crossings_are_per_reporter_and_stale_reports_clear(self) -> None:
+        self.disp.qcfg.pressure_groups = _merge_queue_cfg("q", {"pressure_groups": {
+            "mac": dict(compressor_gib=10, swap_used_gib=5, reserves_gib={"vm": 4, "peer": 1}),
+            "second": dict(compressor_gib=9, swap_used_gib=3, reserves_gib={"other": 2}),
+        }}).pressure_groups
+        clock = [1_800_000_000.0]
+
+        def tick(compressor: Any, swap: Any, *, stale: bool = False) -> list[float]:
+            self._worker("mac", 20, compressor_gib=compressor, swap_used_gib=swap)
+            if stale:
+                clock[0] += WORKER_STALE_S + 1
+            self._worker("second", 10, compressor_gib=0, swap_used_gib=3)
+            for name in ("vm", "peer", "other"):
+                self._worker(name, 10)
+            st = self.disp._tick_inputs(False)
+            views = {w.name: w for w in self.disp._worker_views(st)}
+            self.assertEqual(views["vm"].max_room_gib, 10)
+            for gib in (8, 12):
+                starts = _started(_plan([_job("j", [_big(gib)])], [views["vm"]]))
+                self.assertEqual(starts, [] if views["vm"].pressure_reserve_gib else [("big", "vm")])
+            return [views[name].pressure_reserve_gib for name in ("vm", "peer", "other")]
+
+        with unittest.mock.patch.object(time, "time", lambda: clock[0]):
+            self.assertEqual(tick(10, 0), [4, 1, 2])
+            self.assertEqual(tick(8, 0), [4, 1, 2])
+            self.assertEqual(tick(7, 3), [0, 0, 2])
+            self.assertEqual(tick(0, 5), [4, 1, 2])
+            self.assertEqual(tick(10, 5, stale=True), [0, 0, 2])
+            self.assertEqual(tick(9, 4), [0, 0, 2])
+            for bad in (None, True, "1", -1):
+                self.assertEqual(tick(10, bad), [0, 0, 2])
 
     def test_room_the_host_had_a_moment_ago_counts(self) -> None:
         self._run("a")

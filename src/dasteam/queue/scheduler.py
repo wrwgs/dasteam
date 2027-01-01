@@ -2660,6 +2660,7 @@ class WorkerView:
     # The factor of the CPU limit it sets each shard (`config.shard_cpu_cap`); 0: it sets none, or
     # publishes none.
     shard_cpu_cap_factor: float = 0.0
+    pressure_reserve_gib: float = 0.0  # subtracted from avail_room_gib only for admission
 
 
 @dataclass(frozen=True)
@@ -3259,6 +3260,11 @@ class _WorkerState:
     only: frozenset[str] = frozenset()
     max_room_gib: float | None = None  # `WorkerView.max_room_gib`
     shard_cpu_cap_factor: float = 0.0  # `WorkerView.shard_cpu_cap_factor`
+    pressure_reserve_gib: float = 0.0
+    pressure_waits: set[tuple[str, str]] = field(default_factory=set)
+
+    def waits_for_pressure(self, c: CandidateShard) -> bool:
+        return bool(self.pressure_waits) and (c.job_id, c.shard_id) in self.pressure_waits
 
     @property
     def host(self) -> str:
@@ -3268,7 +3274,13 @@ class _WorkerState:
     @functools.cached_property
     def total_room_gib(self) -> float:
         """Its room once the shards running at the start of the plan have ended."""
-        return self.avail_room_gib + sum(r.mem_gib for r in self.running)
+        # Physical capacity still decides too-large failures and the single oversize host.
+        return self.avail_room_gib + self.pressure_reserve_gib + sum(r.mem_gib for r in self.running)
+
+    def pressure_blocks(self, cand: CandidateShard, cfg: QueueConfig) -> bool:
+        """No amount of draining could admit it while the reserve is active."""
+        return (self.pressure_reserve_gib > 0
+                and load_on(cand, self.name, cfg).committed_gib > self.total_room_gib - self.pressure_reserve_gib)
 
     def fits_when_empty(self, cand: CandidateShard, cfg: QueueConfig) -> bool:
         """Whether the memory `cand` reserves fits here once the running shards have ended."""
@@ -3450,7 +3462,7 @@ def _memory_s(w: _WorkerState | WorkerView, c: CandidateShard, *, walk: _MemWalk
             cfg=cfg,
             worker=w.name,
             cand_load=own,
-            oversize=oversize,
+            oversize=None if w.pressure_reserve_gib else oversize,
         )
         if why is None:
             first, high = at_s, mid - 1
@@ -3618,7 +3630,8 @@ class _Plan:
                 cpu_budget=max(1.0, float(w.cpu_budget)),
                 cpu_avail_raw=float(w.cpu_budget) - float(w.cpu_used),
                 cpu_avail=max(0.0, float(w.cpu_budget) - float(w.cpu_used)),
-                avail_room_gib=float(w.avail_room_gib),
+                avail_room_gib=float(w.avail_room_gib) - w.pressure_reserve_gib,
+                pressure_reserve_gib=w.pressure_reserve_gib,
                 load=_MemLoad.of((running_mem_item(r, now, cfg) for r in w.running), (r.mapped_part for r in w.running),
                                  cfg.mem_pending_factor, (r.key_family for r in w.running)),
                 running=list(w.running),
@@ -3700,19 +3713,19 @@ class _Plan:
 
     def _admits_when_empty(self, c: CandidateShard, w: _WorkerState) -> bool:
         """Whether admission takes `c` on `w` once its running shards have ended."""
-        return w.fits_when_empty(c, self.cfg) or self._oversize(c, w.name)
+        return not w.pressure_blocks(c, self.cfg) and (w.fits_when_empty(c, self.cfg) or self._oversize(c, w.name))
 
-    def _drop_too_large(self) -> None:
+    def _drop_too_large(self, candidates: list[CandidateShard]) -> list[CandidateShard]:
         """Take out the shards that no host can hold: an attempt of it had reached a size above the
         most room any host that may run it has had lately (`PlanResult.too_large`), or each of the
         last runs of its command had when memory ended it, not long ago (`KILLED_RUNS_AGE_S`). While
         a host is away none is: it may be the one that holds the shard."""
         if self.reached.hosts_away or not (self.reached.gib or self.reached.rooms_watched):
-            return
+            return candidates
         rooms = {w.name: max(w.total_room_gib, w.max_room_gib or 0.0) for w in self.worker_states}
         least = min(rooms.values(), default=math.inf)
         kept: list[CandidateShard] = []
-        for c in self.pool_cands:
+        for c in candidates:
             reached = self.reached.of(c.job_id, c.shard_id, c.spec)
             runs = self.history.last_kills(c.spec) if self.reached.rooms_watched else ()
             size = min(gib for _, gib in runs) if runs and self.now - runs[-1][0] < KILLED_RUNS_AGE_S else 0.0
@@ -3727,7 +3740,7 @@ class _Plan:
                 self.res.blocked_reasons[(c.job_id, c.shard_id)] = "too-large"
             else:
                 kept.append(c)
-        self.pool_cands = kept
+        return kept
 
     @staticmethod
     def _pin(job: dict[str, Any]) -> str | None:
@@ -3827,7 +3840,7 @@ class _Plan:
             before = builds_before(lead_specs, drain_lead.shard_id) - builds_without_outputs(lead_job)
             lead_builds = frozenset(sid for sid, sp in lead_specs.items() if sp.get("instance_of") in before)
             for w in self.worker_states:
-                w.draining = w.allow_exclusive and w.eligible(drain_lead)
+                w.draining = w.allow_exclusive and w.eligible(drain_lead) and not w.waits_for_pressure(drain_lead)
             self.res.draining = [w.name for w in self.worker_states if w.draining]
         self.drain_lead, self.lead_builds = drain_lead, lead_builds
 
@@ -3875,7 +3888,7 @@ class _Plan:
     def _usable(self, w: _WorkerState, c: CandidateShard) -> bool:
         """Whether `c` may start on `w`: eligible there, and `w` is not draining for an exclusive
         shard of `c`'s class or a higher one."""
-        if not w.eligible(c):
+        if not w.eligible(c) or w.waits_for_pressure(c):
             return False
         return not (
             w.draining
@@ -3919,7 +3932,7 @@ class _Plan:
             rows_over=w.rows_over,
             cfg=self.cfg,
             worker=w.name,
-            oversize=oversize,
+            oversize=None if w.pressure_reserve_gib else oversize,
         )
 
     def _only_why(self, cand: CandidateShard) -> str | None:
@@ -4758,7 +4771,7 @@ class _Placement:
         key = (c.job_id, c.shard_id)
         last = self.last_placed[key]
         w = self.workers_by_host.get(last.host)
-        if w is None or w.ineligible_reason(c, None) is not None:
+        if w is None or w.waits_for_pressure(c) or w.ineligible_reason(c, None) is not None:
             return False
         on = self._builds_on(c.job_id, self._builds_before(c.job_id, c.shard_id), w.host)
         if not on.there:
@@ -4877,7 +4890,60 @@ class _Placement:
                 steps=steps)
         return got
 
-    def _ready_s(self, c: CandidateShard, w: _WorkerState) -> tuple[float, dict[str, tuple[float, str | None]], float]:
+    def pressure_waits(self) -> None:
+        """Defer pressure waits before exclusive and class drains or aged holds.
+
+        Leave physical eligibility intact for oversize and too-large decisions. A missing
+        build that waits for pressure is temporary, never a failed host build.
+        """
+        if not any(w.pressure_reserve_gib for w in self.plan.worker_states):
+            return
+        kept, deferred = [], []
+        for c in self.plan.candidates:
+            hosts = self.plan._hosts_of(c)
+            for w in hosts:
+                if w.pressure_blocks(c, self.plan.cfg):
+                    w.pressure_waits.add((c.job_id, c.shard_id))
+                elif self._builds_before(c.job_id, c.shard_id):
+                    # Use the same routes as placement. A fetch can fit when a
+                    # rebuild cannot, and an existing fetch cannot switch to a build.
+                    self._ready_s(c, w, probe=True)
+            if any(w.waits_for_pressure(c) for w in hosts) and not any(
+                    not w.waits_for_pressure(c) and self.plan._admits_when_empty(c, w)
+                    and math.isfinite(self._ready_s(c, w, probe=True)[0]) for w in hosts):
+                deferred.append(c)
+            else:
+                kept.append(c)
+        # A real prior excess still fails against physical room, even under pressure.
+        for c in self.plan._drop_too_large(deferred):
+            self.plan.res.blocked_reasons[(c.job_id, c.shard_id)] = "mem"
+        self.plan.candidates = kept
+        self.pack_ends.clear()  # Placement must time new packs after admission sets the drains.
+
+    def _fetch_blocked(self, job_id: str, build: str, w: _WorkerState, src: str) -> bool:
+        if w.pressure_reserve_gib:
+            row = self._archive_cand(job_id, build, w.host, src)
+            if row is not None and w.pressure_blocks(row, self.plan.cfg):
+                return True
+        source = self.workers_by_host.get(src)
+        if source is None or not source.pressure_reserve_gib:
+            return False
+        # A pending fetch is bound to its original source, even if another
+        # archive would now be faster. Only an unstarted pack needs admission.
+        if (job_id, build, src) in self.packs_in_flight:
+            return False
+        selected = self._source(job_id, build, w.host)
+        if selected is not None and selected[0] == src and selected[1] is not None:
+            return False
+        sid = pack_id(build, src)
+        if any(s["shard_id"] == sid and s["state"] in ("running", "done")
+               for s in self.plan.jobs_by_id[job_id]["shards"]):
+            return False
+        pack = self._archive_cand(job_id, build, src, src)
+        return pack is not None and source.pressure_blocks(pack, self.plan.cfg)
+
+    def _ready_s(self, c: CandidateShard, w: _WorkerState, *, probe: bool = False
+                 ) -> tuple[float, dict[str, tuple[float, str | None]], float]:
         """When the outputs of the builds `c` needs (`_builds_before`) are on `w`, and each
         frontier build `w` lacks and is not building with its own finish time: 0 for those it has,
         the remaining time of one it runs, never for one that failed there, else its predicted
@@ -4893,7 +4959,8 @@ class _Placement:
         on = self._builds_on(c.job_id, self._builds_before(c.job_id, c.shard_id), w.host)
         if on.there:
             return 0.0, {}, 0.0
-        self.plan.res.ready_missing += 1
+        if not probe:
+            self.plan.res.ready_missing += 1
         done_at: dict[str, float] = {}
         done: set[str] = set()
         missing: dict[str, tuple[float, str | None]] = {}
@@ -4912,12 +4979,21 @@ class _Placement:
             else:  # not there: built after its own builds there (asked for already, or now)
                 before = max((done_at[d] for d in prereqs), default=0.0)
                 build_why = w.ineligible_reason(o, w.host)
-                may_build = build_why is None and self._may_build(c, o, w)
+                local_blocked = w.pressure_blocks(o, self.plan.cfg)
+                may_build = not local_blocked and build_why is None and self._may_build(c, o, w)
                 own_s = o.est_on(w.name).expected_s if may_build else math.inf
                 done_at[b] = own_s + before
                 src = None
+                pending_src = fetch_source((self.build_rows.get((c.job_id, b, w.host)) or {}).get("via"))
                 if got is None:
                     fetched = self._fetch_s(c.job_id, b, w.host)
+                    source = self.sources.get((c.job_id, b, w.host))
+                    if source is not None and self._fetch_blocked(c.job_id, b, w, source[0]):
+                        if not may_build:
+                            w.pressure_waits.add((c.job_id, c.shard_id))
+                        fetched = None
+                    if fetched is None and local_blocked:
+                        w.pressure_waits.add((c.job_id, c.shard_id))
                     if fetched is not None and max(before, fetched[1]) + fetched[2] < done_at[b]:
                         src = fetched[0]
                         done_at[b] = max(before, fetched[1]) + fetched[2]
@@ -4926,10 +5002,18 @@ class _Placement:
                         replay_s += own_s
                     if all(d in done for d in prereqs) and math.isfinite(done_at[b]):
                         missing[b] = (done_at[b], src)
-                elif got == "pending" and fetch_source((self.build_rows.get((c.job_id, b, w.host)) or {}).get("via")):
-                    fetched = self._fetch_s(c.job_id, b, w.host)
-                    if fetched is not None:
-                        done_at[b] = max(before, fetched[1]) + fetched[2]
+                elif got == "pending" and pending_src:
+                    if self._fetch_blocked(c.job_id, b, w, pending_src):
+                        w.pressure_waits.add((c.job_id, c.shard_id))
+                        done_at[b] = math.inf
+                    else:
+                        fetched = self._fetch_s(c.job_id, b, w.host)
+                        if fetched is not None:
+                            done_at[b] = max(before, fetched[1]) + fetched[2]
+                        elif local_blocked:
+                            w.pressure_waits.add((c.job_id, c.shard_id))
+                elif local_blocked:
+                    w.pressure_waits.add((c.job_id, c.shard_id))
         ready_s = max(done_at.values(), default=0.0)
         # Outputs not there are waited for, however short their making is predicted: a
         # build's estimate, or the time left of a run past its own, may be 0.
@@ -4938,6 +5022,8 @@ class _Placement:
     def _unbuildable_reason(self, c: CandidateShard, hosts: list[_WorkerState]) -> str:
         """Why `c` can obtain its needed builds on none of `hosts`: `host-build-failed` when a build
         failed on any host that could run it, else the eligibility reason (e.g. `no-exclusive`)."""
+        if any(w.waits_for_pressure(c) for w in hosts):
+            return "mem"
         inelig: list[str] = []
         need = self._builds_before(c.job_id, c.shard_id)
         for w in hosts:
@@ -5312,7 +5398,8 @@ class _Placement:
                             c.placed = self.targets[key]
                             c.builds_in_s = ready_s
                 continue
-            hosts = [w for w in self.plan.worker_states if w.ineligible_reason(c, None) is None]
+            hosts = [w for w in self.plan.worker_states
+                     if not w.waits_for_pressure(c) and w.ineligible_reason(c, None) is None]
             if not hosts:
                 unplaceable.add(key)
                 continue
@@ -5531,9 +5618,10 @@ def plan(
         p.res.aged_hold_end = last_hold and "gone"
         p.res.host_waits = _host_waits_summary(p.ready_cands, p.worker_states, p.res, {}, p.host_why, lambda w, c: True)
         return p.res
-    _timed(fn_ms, "admission", p._admission)
-    _timed(fn_ms, "drop_too_large", p._drop_too_large)
     placement = _timed(fn_ms, "placement_facts", _Placement, p, planned or {}, last_placed or {}, fn_ms=fn_ms)
+    placement.pressure_waits()
+    _timed(fn_ms, "admission", p._admission)
+    p.pool_cands = _timed(fn_ms, "drop_too_large", p._drop_too_large, p.pool_cands)
     _timed(fn_ms, "_Placement.run", placement.run)
     p._note_first_builds()
     held, shadow_time = _timed(fn_ms, "_aged_hold", p._aged_hold)
@@ -5603,6 +5691,7 @@ def _host_waits_summary(
                     add(entry, "started", cores)
                     continue
                 why = (host_why.get(key, {}).get(w.host)
+                       or ("mem" if w.waits_for_pressure(c) else None)
                        or (None if usable(w, c) else "drain-for-exclusive")
                        or res.blocked_reasons.get(key) or "no-worker")
             add(entry["why"], why, cores)

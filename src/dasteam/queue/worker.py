@@ -1161,6 +1161,8 @@ class QueueWorker:
             "queue_working_set_v1_gib": None if queue_working_set is None else round(queue_working_set, 2),
             "queue_priv_gib": round(queue_priv, 2),
             "avail_room_gib": round(avail_room, 2),
+            **({"compressor_gib": metrics.compressor_gib, "swap_used_gib": metrics.swap_used_gib}
+               if sys.platform == "darwin" else {}),
             "swap_out_mib_s": round(metrics.swap_out_mib_s, 2),
             "refault_mib_s": round(refault_mib_s, 2),
             "scan_mib_s": round(scan_mib_s, 2),

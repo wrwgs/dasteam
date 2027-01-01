@@ -330,6 +330,7 @@ dasteam: perm_denied <path> mode=0444 nlink=2 ino=123 uid=1000 mtime=1766700000 
 | `core_env` | none | Table of environment variable name to floor: the dispatcher sets each in every shard to its declared `cores` rounded up, at least the floor ([below](#thread-count-variables-from-the-declared-cores)) |
 | `mem_limit_gib` | none | Kernel memory cap of all shards (cgroups) |
 | `mem_reserve_gib` | 8 | Host memory kept free of new starts |
+| `pressure_groups` | none | Extra room kept free on workers sharing a Mac ([below](#mac-memory-pressure)) |
 | `mem_cgroup_reserve_gib` | 2 | Cushion below `mem_limit_gib` |
 | `mem_kill_gib` | 4 | Host headroom below which a shard is evicted |
 | `mem_pending_factor` | 1.0 | Weight of running shards' growth to their typical peak |
@@ -364,6 +365,27 @@ dasteam: perm_denied <path> mode=0444 nlink=2 ino=123 uid=1000 mtime=1766700000 
 The kernel's caps (`cpu_limit_cores`, `shard_cpu_cap_factor`, `mem_limit_gib`) are set where the shards run: each worker reads them from its own machine's `config.toml` at its start, so they are per machine.
 
 Machine-wide: `[machine] name` (this machine's name, by default its short host name: where the results of a job submitted here are applied; its worker publishes it), `[machine] checkouts`, `cache_dirs` and `cache_cap` (its worker's data, [deployment.md](deployment.md)), `[capabilities]`, `[local]`, `[machine] remote` (the git server as this machine reaches it, [deployment.md](deployment.md#git-server-and-checkouts)). A key the code does not read is ignored and named at the dispatcher's start.
+
+### Mac memory pressure
+
+A native macOS worker can report pressure for workers inside a VM on the same Mac.
+On the dispatcher, name the native reporter and list each affected worker with its own
+reserve. Groups must be disjoint. Calibrate all values against observed memory use before
+enabling this setting. These example numbers are illustrative.
+
+```toml
+[queues.default.pressure_groups.native]
+compressor_gib = 10
+swap_used_gib = 5
+reserves_gib = { vm = 4, sibling = 1 }
+```
+
+Either threshold activates the reserves. Both signals must fall below 80% of their
+thresholds to clear them. A missing, stale or invalid reading clears that group's
+reserves immediately. Only new starts are restricted, including oversized starts
+on idle workers. Running shards and physical capacity checks are unchanged.
+Compare the worker's `avail_room_gib` with `pressure.effective_room_gib` in tick
+events, alongside the reporter, signals and reserve.
 
 ### Thread-count variables from the declared cores
 
