@@ -31,18 +31,76 @@ empty directory.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from typing import TypeVar
+
+_T = TypeVar("_T")
 
 GITLINK_MODE = b"160000"
 GITLINK_REASON = "the tree holds a populated submodule (gitlink)"
 
+# A failed git transport call against the store server is retried only when git's message says the
+# transport failed (the network, the connection, a brief store restart, HTTP 502/503/504): that may
+# pass. A rejected ref, a denied access, an authentication failure, an HTTP 4xx refusal, and a local
+# object error would fail again the same way, so they fail at once. The final verdicts are checked
+# first because an authentication failure also ends the connection and a 4xx also says unable to
+# access.
+_FINAL_GIT_ERROR = re.compile(
+    r"rejected|denied|already exists|non-fast-forward|fetch first|cannot lock ref|"
+    r"not a valid object|bad object|missing object|does not appear to be a git repository|"
+    r"unpack failed|corrupt|authentication failed|could not read username|"
+    r"returned error: 4\d\d|\bhttp 4\d\d\b",
+    re.I,
+)
+_TRANSIENT_GIT_ERROR = re.compile(
+    r"empty reply from server|connection (reset|refused|closed|timed out)|failed to connect|"
+    r"recv failure|timed out|could not resolve|name resolution|network is unreachable|"
+    r"early eof|hung up unexpectedly|unexpected disconnect|broken pipe|rpc failed|"
+    r"returned error: 50[234]|\bhttp 50[234]\b|ssh: connect to host|kex_exchange_identification|"
+    r"could not read from remote repository|unable to access",
+    re.I,
+)
+TRANSPORT_RETRY_DEADLINE_S = 60.0
+_TRANSPORT_INITIAL_DELAY_S = 1.0
+_TRANSPORT_MAX_DELAY_S = 8.0
+
 
 class GitError(Exception):
     """A git command failed; the message carries its stderr."""
+
+
+def is_transient_transport_error(message: str) -> bool:
+    """Whether a git error message indicates a transient transport failure (connection drop, empty
+    reply, refused/reset, HTTP 502/503/504) that may succeed after a brief store restart."""
+    return not _FINAL_GIT_ERROR.search(message) and bool(_TRANSIENT_GIT_ERROR.search(message))
+
+
+def retry_transport(fn: Callable[[], _T], *, deadline_s: float = TRANSPORT_RETRY_DEADLINE_S,
+                    initial_delay_s: float = _TRANSPORT_INITIAL_DELAY_S,
+                    max_delay_s: float = _TRANSPORT_MAX_DELAY_S) -> _T:
+    """Run `fn()`, retrying `GitError` when `is_transient_transport_error` matches, with capped
+    exponential backoff until `deadline_s` of retry time has elapsed."""
+    started = time.monotonic()
+    waited = 0.0
+    delay = initial_delay_s
+    while True:
+        try:
+            return fn()
+        except GitError as e:
+            if not is_transient_transport_error(str(e)):
+                raise
+            remaining = min(deadline_s - waited, deadline_s - (time.monotonic() - started))
+            if remaining <= 0:
+                raise
+            pause = min(delay, remaining)
+            time.sleep(pause)
+            waited += pause
+            delay = min(delay * 2.0, max_delay_s)
 
 
 # The variable a worker hands its runner processes the store server's token in, for the git

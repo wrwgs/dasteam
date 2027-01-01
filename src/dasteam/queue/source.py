@@ -61,7 +61,17 @@ from pathlib import Path
 from typing import Any, Callable, Collection, Mapping
 
 from ..util import UsageError, atomic_write_text
-from .gittree import GITLINK_REASON, GitError, gc_auto, git, remote_env, toplevel, untracked, write_tree
+from .gittree import (
+    GITLINK_REASON,
+    GitError,
+    gc_auto,
+    git,
+    remote_env,
+    retry_transport,
+    toplevel,
+    untracked,
+    write_tree,
+)
 
 INCOMING = "refs/queue/incoming/"
 JOB_REFS = "refs/queue/"
@@ -232,11 +242,11 @@ def _push_incoming(root: str, url: str, commit: str, incoming: str, env: dict[st
     args = ("-C", root, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
             "push", "--quiet", "--no-verify", url, f"{commit}:{incoming}")
     try:
-        git(*args, env=env)
+        retry_transport(lambda: git(*args, env=env))
     except GitError as e:
         if not _is_gc_prune_race(e):
             raise
-        git(*args, env=env)
+        retry_transport(lambda: git(*args, env=env))
 
 
 def snapshot(workspace: str | os.PathLike[str], remote: str | os.PathLike[str], *,

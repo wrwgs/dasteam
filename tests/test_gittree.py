@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from dasteam.queue import gittree
 
@@ -137,6 +138,91 @@ class TestIdentity(unittest.TestCase):
     def test_unknown_identity_agrees_with_nothing(self) -> None:
         self.assertFalse(gittree.same_sources(None, None))
         self.assertFalse(gittree.same_sources("t", None))
+
+
+class TransportRetryTests(unittest.TestCase):
+    def test_transient_transport_errors_are_retried_and_final_errors_are_not(self) -> None:
+        transient = [
+            "git push: fatal: unable to access 'http://127.0.0.1:7742/git/default/abc/': Empty reply from server",
+            "git push: error: RPC failed; curl 52 Empty reply from server",
+            "git push: fatal: unable to access 'http://127.0.0.1:7742/git/default/abc/': Failed to connect: Connection refused",
+            "git push: fatal: unable to access 'http://127.0.0.1:7742/git/default/abc/': Recv failure: Connection reset by peer",
+            "git fetch: error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502",
+            "git fetch: fatal: unable to access 'http://127.0.0.1:7742/git/default/abc/': The requested URL returned error: 503",
+            "git push: error: RPC failed; HTTP 504 curl 22 The requested URL returned error: 504",
+            "git push: fatal: the remote end hung up unexpectedly",
+            "git push: send-pack: unexpected disconnect while reading sideband packet",
+        ]
+        for msg in transient:
+            with self.subTest(transient=msg):
+                self.assertTrue(gittree.is_transient_transport_error(msg))
+
+        final = [
+            "git push: fatal: Authentication failed for 'http://127.0.0.1:7742/git/default/abc/'",
+            "git push: fatal: unable to access 'http://127.0.0.1:7742/git/default/abc/': The requested URL returned error: 401",
+            "git push: fatal: unable to access 'http://127.0.0.1:7742/git/default/abc/': The requested URL returned error: 403",
+            "git fetch: fatal: unable to access 'http://127.0.0.1:7742/git/default/abc/': The requested URL returned error: 404",
+            "git push: error: RPC failed; HTTP 403 curl 22",
+            "git push: ! [rejected] abc -> refs/queue/results/j/w.1 (non-fast-forward)",
+            "git push: error: cannot lock ref 'refs/queue/results/j/w.1': reference already exists",
+            "git push: fatal: could not read Username for 'http://127.0.0.1:7742': terminal prompts disabled",
+            "git push: fatal: bad object 0123456789abcdef",
+            "git fetch: fatal: couldn't find remote ref refs/heads/missing",
+        ]
+        for msg in final:
+            with self.subTest(final=msg):
+                self.assertFalse(gittree.is_transient_transport_error(msg))
+
+    def test_retry_transport_backs_off_for_about_a_minute_before_failing(self) -> None:
+        calls = 0
+
+        def always_empty() -> None:
+            nonlocal calls
+            calls += 1
+            raise gittree.GitError("git push: fatal: unable to access 'http://127.0.0.1:7742/git/default/abc/': Empty reply from server")
+
+        with mock.patch.object(gittree.time, "sleep") as slept:
+            with self.assertRaisesRegex(gittree.GitError, "Empty reply from server"):
+                gittree.retry_transport(always_empty)
+        delays = [c.args[0] for c in slept.call_args_list]
+        self.assertEqual(calls, len(delays) + 1)
+        self.assertAlmostEqual(sum(delays), gittree.TRANSPORT_RETRY_DEADLINE_S, places=3)
+        self.assertEqual(delays[:4], [1.0, 2.0, 4.0, 8.0])
+        self.assertEqual(max(delays), 8.0)
+
+    def test_retry_transport_succeeds_after_store_restart_delay(self) -> None:
+        calls = 0
+
+        def recovers() -> str:
+            nonlocal calls
+            calls += 1
+            if calls <= 4:
+                raise gittree.GitError("git push: fatal: unable to access 'http://127.0.0.1:7742/git/default/abc/': Empty reply from server")
+            return "ok"
+
+        with mock.patch.object(gittree.time, "sleep") as slept:
+            got = gittree.retry_transport(recovers)
+        self.assertEqual(got, "ok")
+        self.assertEqual(calls, 5)
+        self.assertEqual([c.args[0] for c in slept.call_args_list], [1.0, 2.0, 4.0, 8.0])
+
+    def test_retry_transport_fails_immediately_on_auth_or_ref_conflict(self) -> None:
+        for msg in (
+            "git push: fatal: unable to access 'http://127.0.0.1:7742/git/default/abc/': The requested URL returned error: 403",
+            "git push: ! [rejected] abc -> refs/queue/results/j/w.1 (non-fast-forward)",
+        ):
+            with self.subTest(msg=msg):
+                calls = 0
+
+                def fail() -> None:
+                    nonlocal calls
+                    calls += 1
+                    raise gittree.GitError(msg)
+
+                with mock.patch.object(gittree.time, "sleep") as slept:
+                    with self.assertRaises(gittree.GitError):
+                        gittree.retry_transport(fail)
+                self.assertEqual((calls, slept.call_count), (1, 0))
 
 
 if __name__ == "__main__":

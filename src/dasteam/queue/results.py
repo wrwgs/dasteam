@@ -39,7 +39,15 @@ import tempfile
 import time
 from typing import Any, Iterable
 
-from .gittree import GITLINK_MODE, GitError, git, git_env, remote_env
+from .gittree import (
+    GITLINK_MODE,
+    GitError,
+    git,
+    git_env,
+    is_transient_transport_error,
+    remote_env,
+    retry_transport,
+)
 
 RESULT_REFS = "refs/queue/results/"
 # A kept result stays this long after its job ended (as a history base does), then the sweep deletes it.
@@ -54,7 +62,6 @@ _COMMITTER = {
     "GIT_COMMITTER_NAME": "dasteam queue", "GIT_COMMITTER_EMAIL": "queue@dasteam.invalid",
     "GIT_AUTHOR_DATE": "1700000000 +0000", "GIT_COMMITTER_DATE": "1700000000 +0000",
 }
-_PUSH_TRIES = 3
 
 
 class ResultError(Exception):
@@ -322,36 +329,15 @@ def _sizes(top: str, env: dict[str, str], oids: list[str]) -> dict[str, int]:
     return got
 
 
-# A failed push is tried again only when git's message says the transport failed (the network,
-# the connection, the remote end gone): that may pass. A rejected ref, a denied access and a local
-# object error would fail again the same way, so they fail at once (exit `RESULT_EXIT`). The
-# final verdicts are checked first: an authentication failure also ends the connection, and an
-# HTTP server's refusal (4xx) is final.
-_PUSH_FINAL = re.compile(r"rejected|denied|already exists|not a valid object|bad object|missing object|"
-                         r"does not appear to be a git repository|unpack failed|corrupt|"
-                         r"authentication failed|could not read username|returned error: 4\d\d", re.I)
-_PUSH_TRANSPORT = re.compile(r"connection (reset|refused|closed|timed out)|timed out|could not resolve|"
-                             r"name resolution|network is unreachable|early eof|hung up unexpectedly|"
-                             r"broken pipe|rpc failed|ssh: connect to host|kex_exchange_identification|"
-                             r"could not read from remote repository|unable to access", re.I)
-
-
 def _transport_error(message: str) -> bool:
-    return not _PUSH_FINAL.search(message) and bool(_PUSH_TRANSPORT.search(message))
+    return is_transient_transport_error(message)
 
 
 def _push(top: str, env: dict[str, str], url: str, refspec: str) -> None:
-    """Push `refspec` to `url`; a transport failure is tried again, `_PUSH_TRIES` times in all
-    (`_transport_error`), any other fails at once."""
-    for i in range(_PUSH_TRIES):
-        try:
-            git("-C", top, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
-                "push", "--quiet", "--no-verify", url, refspec, env=env)
-            return
-        except GitError as e:
-            if i + 1 == _PUSH_TRIES or not _transport_error(str(e)):
-                raise
-            time.sleep(1.0 + i)
+    """Push `refspec` to `url`; a transient transport failure is retried with backoff
+    (`gittree.retry_transport`), any other fails at once."""
+    retry_transport(lambda: git("-C", top, "-c", "core.hooksPath=/dev/null", "-c", "push.negotiate=true",
+                                "push", "--quiet", "--no-verify", url, refspec, env=env))
 
 
 # -- a checkout before and after a shard ---------------------------------------------------------
@@ -797,10 +783,12 @@ def reader(root: str, into: str) -> str:
 def fetch(bare: str, url: str, commit: str, token: str | None = None) -> None:
     """Fetch result `commit` (with its parent, the job's commit) from the project's repository
     `url` on the git server into `bare` (`reader`), with the store server's `token` for an http(s)
-    `url` (`gittree.remote_env`); `GitError` when the server no longer has it or cannot be
+    `url` (`gittree.remote_env`); retries transient transport errors with backoff
+    (`gittree.retry_transport`), raising `GitError` when the server no longer has it or cannot be
     reached."""
-    git("--git-dir", bare, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", url, commit,
-        env=git_env(**remote_env(url, token)))
+    env = git_env(**remote_env(url, token))
+    retry_transport(lambda: git("--git-dir", bare, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+                                url, commit, env=env))
 
 
 def diff_text(bare: str, commit: str) -> bytes:

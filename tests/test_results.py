@@ -430,6 +430,56 @@ with mock.patch.object(results.os, "rename", kill_after_rename):
             got = self.result(["res"], shard="W2")
         self.assertEqual((len(pushes), slept.call_count, got["n_files"]), (2, 1, 1))
 
+    def test_push_and_fetch_retry_across_empty_reply_store_restart(self) -> None:
+        self.write(**{"res/restart.txt": "r"})
+        pushes, real = [], results.git
+
+        def empty_reply_then_ok(*a: str, **k: object) -> bytes:
+            if "push" in a:
+                pushes.append(a)
+                if len(pushes) <= 3:
+                    raise results.GitError(
+                        "git push: fatal: unable to access 'http://127.0.0.1:7742/git/default/ee078be/': Empty reply from server"
+                    )
+            return real(*a, **k)
+
+        with mock.patch.object(results, "git", empty_reply_then_ok), mock.patch.object(results.time, "sleep") as slept:
+            got = self.result(["res"], shard="W3")
+        self.assertEqual((len(pushes), got["n_files"]), (4, 1))
+        self.assertEqual([c.args[0] for c in slept.call_args_list], [1.0, 2.0, 4.0])
+
+        fetches = 0
+
+        def fetch_503_then_ok(*a: str, **k: object) -> bytes:
+            nonlocal fetches
+            if "fetch" in a:
+                fetches += 1
+                if fetches == 1:
+                    raise results.GitError(
+                        "git fetch: fatal: unable to access 'http://127.0.0.1:7742/git/default/ee078be/': The requested URL returned error: 503"
+                    )
+            return b""
+
+        with mock.patch.object(results, "git", fetch_503_then_ok), mock.patch.object(results.time, "sleep") as slept:
+            results.fetch(str(self.bare), "http://127.0.0.1:7742/git/default/ee078be", got["commit"])
+        self.assertEqual((fetches, [c.args[0] for c in slept.call_args_list]), (2, [1.0]))
+
+        auth_pushes = 0
+
+        def auth_fail(*a: str, **k: object) -> bytes:
+            nonlocal auth_pushes
+            if "push" in a:
+                auth_pushes += 1
+                raise results.GitError(
+                    "git push: fatal: unable to access 'http://127.0.0.1:7742/git/default/ee078be/': The requested URL returned error: 403"
+                )
+            return real(*a, **k)
+
+        with mock.patch.object(results, "git", auth_fail), mock.patch.object(results.time, "sleep") as slept:
+            with self.assertRaisesRegex(results.ResultError, "403"):
+                self.result(["res"], shard="W4")
+        self.assertEqual((auth_pushes, slept.call_count), (1, 0))
+
     def test_only_the_declared_paths_are_in_the_result_binary_deleted_and_modes_kept(self) -> None:
         self.write(**{"res/new.txt": "n", "res/b.txt": "b2", "other.txt": "undeclared"})
         (self.tree / "res" / "c.txt").unlink()
