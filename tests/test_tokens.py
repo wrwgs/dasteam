@@ -400,10 +400,11 @@ assert.equal(body()[1].attrs.card, undefined);  // no tokens: no members to show
 ui.topic = "a"; renderTokens({ ...s, tokens: [], active_models });
 assert.equal(layoutHas.has("tokens"), true);
 assert.deepEqual(cells(shown[0]).slice(1).map(r => r.slice(0, 2)), [["opus-5-5", "2"], ["total", "2"]]);
-// Allowance entries show A/N with a title of members and sub-agents running; 0/N still gets a row; total stays sum of count.
+// Allowance entries show A/N (members + sub-agents / members + allowance) with a breakdown title; 0/N still gets a row; total stays sum of count.
 const offered_models = {
   total: [
-    { model: "claude-opus-5-5", count: 3, members: 1, subagents: 2, allowed: 4 },
+    { model: "claude-opus-5-5", count: 7, members: 5, subagents: 2, allowed: 4 },
+    { model: "claude-sonnet-5-5", count: 3, members: 1, subagents: 2, allowed: 4 },
     { model: "gpt-6.2-sol", count: 1 },
     { model: "gemini", count: 0, members: 0, subagents: 0, allowed: 2 },
   ],
@@ -413,14 +414,16 @@ const offered_models = {
 };
 ui.topic = null; renderTokens({ ...s, tokens: rows, active_models: offered_models });
 assert.deepEqual(cells(shown[0]).slice(1).map(r => r.slice(0, 2)), [
-  ["opus-5-5", "2/4"],
+  ["opus-5-5", "7/9"],
+  ["sonnet-5-5", "3/5"],
   ["6.2-sol", "1"],
   ["gemini", "0/2"],
-  ["total", "4"],
+  ["total", "11"],
 ]);
-assert.equal(body()[0].kids[1].attrs.title, "1 member, 2 of 4 sub-agents running");
-assert.equal(body()[1].kids[1].attrs.title, undefined);
-assert.equal(body()[2].kids[1].attrs.title, "0 members, 0 of 2 sub-agents running");
+assert.equal(body()[0].kids[1].attrs.title, "7 of 9 (5 members, 2 of 4 sub-agents running)");
+assert.equal(body()[1].kids[1].attrs.title, "3 of 5 (1 member, 2 of 4 sub-agents running)");
+assert.equal(body()[2].kids[1].attrs.title, undefined);
+assert.equal(body()[3].kids[1].attrs.title, "0 of 2 (0 members, 0 of 2 sub-agents running)");
 ui.topic = "a"; renderTokens({ ...s, tokens: [], active_models: offered_models });
 assert.equal(layoutHas.has("tokens"), true);
 assert.deepEqual(cells(shown[0]).slice(1).map(r => r.slice(0, 2)), [["gemini", "0/2"], ["total", ""]]);
