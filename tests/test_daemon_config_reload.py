@@ -25,6 +25,7 @@ from unittest import mock
 
 from dasteam.config import load_config
 from dasteam.daemon.server import start_daemon
+from dasteam.queue import capabilities
 from dasteam.queue.cli import run_cli as queue_cli
 from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.worker import worker_state_key
@@ -126,6 +127,48 @@ class TestDaemonConfigReload(unittest.TestCase):
             team=team,
         )
         return manifest
+
+    def test_capabilities_at_commit_local_and_remote(self) -> None:
+        old = {"retired": "true", "kept": "true"}
+        new = {"added": "true", "kept": "false"}
+
+        def normalized(*requires: str) -> dict:
+            manifest, _ = validate_manifest(
+                {"workspace": str(self.ws), "shards": [
+                    {"id": "first", "cmd": ["true"], "after": []},
+                    {"id": "last", "cmd": ["true"], "after": ["first"], "requires": list(requires)},
+                ]},
+                base_dir=self.ws, check_paths=False, capabilities=old,
+            )
+            return manifest
+
+        for queue, store in (("local", self.local_store), ("remote", self.remote)):
+            with self.subTest(queue=queue):
+                def submit(name: str, manifest: dict) -> dict:
+                    return store.submit_job(queue_name=queue, job_id=f"{queue}-{name}", who="Hector",
+                                            team="dasteam", prio="medium", manifest=manifest)
+
+                def publish(probes: dict) -> None:
+                    self.local_store.set_queue_meta(queue, capabilities.META_KEY, {"probes": probes})
+
+                # No worker is registered in either queue. Before first publication the
+                # store permits direct submissions, even with requirements.
+                submit("early", normalized("kept"))
+                publish(old)
+                stale = normalized("retired", "kept")
+                retained = normalized("kept")
+                existing = submit("existing", stale)
+                publish(new)
+                self.assertEqual(self.local_store.get_job(existing["id"]), existing)
+                with self.assertRaisesRegex(UsageError, "shard 'last' requires retired: .*defined: added, kept"):
+                    submit("late", stale)
+                self.assertIsNone(self.local_store.get_job(f"{queue}-late"))
+                # Reusing the id also checks that neither shard was partially inserted.
+                submit("late", retained)
+                publish({})
+                with self.assertRaisesRegex(UsageError, "requires kept: .*defined: none"):
+                    submit("empty", retained)
+                submit("empty", normalized())
 
     def test_pin_teams_reload_live_for_remote_and_local_without_restart(self) -> None:
         """Editing `pin_teams` in `<home>/config.toml` is live for both LocalStore and RemoteStore."""

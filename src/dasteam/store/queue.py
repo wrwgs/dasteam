@@ -14,10 +14,10 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
-from ..queue import source
+from ..queue import capabilities, source
 from ..queue.bell import dispatcher_bell, ring
 from ..queue.eventlog import QueueEventLog
-from ..queue.manifest import KeptManifest, pin_refused_team
+from ..queue.manifest import KeptManifest, pin_refused_team, unknown_capabilities
 from ..queue.mem_spread import KILL_HOST, KILL_OWN
 from ..queue.scheduler import PRIO_RANK, effective_prio
 from ..util import (
@@ -106,6 +106,23 @@ class QueueMixin:
         manifest_json = json.dumps(manifest)
         submitted_json = None if submitted is None else json.dumps(submitted, default=str)
         with self._tx(write=True) as conn:
+            # Validation can predate a dispatcher restart. Serialize this check with
+            # set_queue_meta so no withdrawal can commit between the read and insert.
+            if any(sh.get("requires") for sh in manifest.get("shards", [])):
+                row = conn.execute(
+                    "SELECT value_json FROM queue_meta WHERE queue_name = ? AND key = ?",
+                    (queue_name, capabilities.META_KEY),
+                ).fetchone()
+                # A store may accept jobs before its first publication. Once published,
+                # even an empty probes map is authoritative, regardless of online workers.
+                if row is not None:
+                    published = json.loads(row["value_json"])
+                    probes = published.get("probes") if isinstance(published, dict) else None
+                    defined = probes if isinstance(probes, dict) else {}
+                    for sh in manifest["shards"]:
+                        unknown = sorted(n for n in sh.get("requires", []) if n not in defined)
+                        if unknown:
+                            raise UsageError(unknown_capabilities(sh["id"], unknown, defined))
             for candidate in ([job_id] if job_id is not None else _job_id_candidates(ts)):
                 inserted = conn.execute(
                     """
