@@ -1416,8 +1416,9 @@ class Managed:
         session's cgroup holds (`published_sessions`), and `in_cgroup` whether its running session has
         one; None when it does not run, or its host has no cgroups or does not say."""
         out = []
+        teams = self.store.list_managed_teams()  # first: a store daemon from before managed teams has none
         cgroups, cgroup_hosts = published_sessions(self.store)
-        for team in self.store.list_managed_teams():
+        for team in teams:
             if topic is not None and team["topic"] != topic.lower():
                 continue
             state = self.host_state(team, local=local)
