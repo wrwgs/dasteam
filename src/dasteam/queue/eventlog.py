@@ -7,7 +7,8 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
 - `tick`: every dispatcher tick: per worker (`workers`) its CPU, memory and swap and its
   machine's services' memory (`services_mem_gib`, by name) as its heartbeat reports them and
   `mem_model` (what admission assumed of that machine's running shards, see
-  `scheduler.mem_model_summary`), running and waiting shards with wait reasons, and any aged hold
+  `scheduler.mem_model_summary`; with `live_mem_bound` on, also `live_bound_sum_gib` and
+  `live_bound_active`), running and waiting shards with wait reasons, and any aged hold
   with its shadow time; `mem_waits`: of the shards waiting for memory (`waits.mem` counts all),
   the first 50 in the plan's order, each `[job, shard, key family, GiB, host]`
   (`scheduler.PlanResult.mem_waits`; absent when none does); `replans`: the waiting shards planned
