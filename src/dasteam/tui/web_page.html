@@ -1034,6 +1034,7 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
 .teamhead > .tneeds { flex: none; margin-left: auto; display: flex; gap: 8px; font-size: 11.5px; color: var(--text); white-space: nowrap; }
 .teamhead > .tneeds + .tcount { margin-left: 0; }
 .teamhead > .tcount { flex: none; margin-left: auto; font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+.teamhead > .taddbtn { margin-left: 0; min-height: 20px; padding: 1px 5px; }
 /* Add member: a popup, as it is seldom used (the Model card's frame). */
 #addcard { display: none; position: fixed; z-index: 4; top: 64px; right: 16px; width: min(560px, calc(100vw - 32px));
   max-height: calc(100vh - 80px); overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
@@ -1563,6 +1564,7 @@ body.file-view main section.fcard > .hgrip { display: none !important; }
   .tbtns .tview button { min-width: 44px; min-height: 38px; }
   .taddbtn { min-width: 44px; min-height: 44px; border-radius: 8px; } .taddbtn .tbtn-ico { width: 20px; height: 20px; }
   section > h2 > .taddbtn { margin-block: -10px; }
+  .teamhead > .taddbtn { margin-block: -4px; }
   .tcard .tdot { margin-left: -4px; }
   #powermenu { font-size: 15px; min-width: 230px; border-radius: 12px; }
   #powermenu .pmhead { font-size: 13.5px; padding: 8px 14px; }
@@ -2864,9 +2866,14 @@ function setPopup(kind) {
     b.classList.toggle("on", k === "filter" ? (Boolean(ui.topic) || kind === "filter") : kind === k);
   }
   if (snap) render();  // the Model card draws only while open
+  if (kind === "addmember" && typeof addCardPosition === "function") addCardPosition();
 }
 for (const b of document.querySelectorAll("[data-open-popup]")) {
-  b.addEventListener("click", () => { const k = b.dataset.openPopup; setPopup(activePopup === k ? null : k); });
+  b.addEventListener("click", () => {
+    const k = b.dataset.openPopup;
+    if (k === "addmember") { addOpen(term.teams[0], b); return; }
+    setPopup(activePopup === k ? null : k);
+  });
 }
 // The Model button opens the Model card (a popup, `data-open-popup`); its × closes it.
 document.getElementById("modelclose").addEventListener("click", () => setPopup(null));
@@ -4166,7 +4173,10 @@ function renderRoster(s) {
       const label = nameToken(t || "(no team)", { class: "team" }, "div");
       const arrow = el("span", { class: "tarrow", "aria-hidden": "true" });
       const btn = el("button", { type: "button", class: "tfold", onclick: () => toggleTeam(t) }, arrow, label);
-      return { node: el("div", { class: "teamnode" }), arrow, btn, count: el("span", { class: "tcount" }), head: el("div", { class: "teamhead" }, btn), list: el("ul", { class: "kids" }) };
+      const addBtn = el("button", { type: "button", class: "taddbtn", title: `Add member to ${t}`, "aria-label": `Add member to ${t}`,
+        onclick: ev => { ev.stopPropagation(); const mt = term.teams.find(x => x.topic === t); if (mt) addOpen(mt, ev.currentTarget); } },
+        addMemberIcon());
+      return { node: el("div", { class: "teamnode" }), arrow, btn, count: el("span", { class: "tcount" }), addBtn, head: el("div", { class: "teamhead" }, btn), list: el("ul", { class: "kids" }) };
     });
     const folded = ui.foldedTeams.has(t);
     tn.arrow.textContent = folded ? "▸" : "▾";
@@ -4191,7 +4201,9 @@ function renderRoster(s) {
     // The heading counts the team's members and the free slots its rows show.
     const free = awake.reduce((a, n) => a + memberFree(n.r), 0);
     tn.count.textContent = `${list.length} member${list.length === 1 ? "" : "s"}` + (free ? ` · ${free} free` : "");
-    setChildren(tn.head, [tn.btn, folded ? teamNeeds(awake, card) : null, tn.count]);
+    const showTeamAdd = !ui.topic && term.teams.some(x => x.topic === t);
+    if (tn.addBtn.classList) tn.addBtn.classList.toggle("on", typeof activePopup !== "undefined" && activePopup === "addmember" && !!term.add && term.add.team.topic === t);
+    setChildren(tn.head, [tn.btn, folded ? teamNeeds(awake, card) : null, tn.count, showTeamAdd ? tn.addBtn : null]);
     setChildren(tn.node, [tn.head, folded ? null : tn.list]);
     return tn.node;
   }));
@@ -4921,7 +4933,7 @@ document.getElementById("qbtn").addEventListener("click", questionsReveal);
 // refresh); only their texts change. `teams` are the managed teams shown, `cards` their members'
 // cards by id (`termId`: team and member), `add` the Add member form of the selected team.
 const TERM_IDLE_MS = 120000;
-const term = { teams: [], cards: new Map(), add: null, xterm: null, selected: null, closedShells: new Set(), focusShell: null, homes: new Map(), lastInput: -Infinity, lastPointer: null };
+const term = { teams: [], cards: new Map(), add: null, addAnchor: null, xterm: null, selected: null, closedShells: new Set(), focusShell: null, homes: new Map(), lastInput: -Infinity, lastPointer: null };
 function terminalActive(now = Date.now()) {
   return document.visibilityState === 'visible' && document.hasFocus()
     && Number.isFinite(term.lastInput) && now - term.lastInput < TERM_IDLE_MS;
@@ -11350,7 +11362,7 @@ function addWrite(topic, saved) {
   all[topic] = saved;
   try { localStorage.setItem("dasteam-add-member", JSON.stringify(all)); } catch (e) {}
 }
-function addCard(team, choose = null) {
+function addCard(team) {
   const f = {};
   const input = (name, attrs) => (f[name] = el("input", { name, ...attrs }));
   f.cli = el("select", { name: "cli" }, (team.clis || ["claude", "codex"]).map(x => el("option", { value: x, text: x })));
@@ -11401,9 +11413,7 @@ function addCard(team, choose = null) {
   a.button = el("button", { type: "submit", text: "Add member" });
   a.bridgeNote = el("div", { class: "tnote bad tbridge" });
   const row = (label, field) => [el("label", { text: label }), field];
-  if (choose) a.choice = el("select", { id: "addteam", onchange: ev => choose(ev.target.value) });
   a.form = el("form", { class: "taddform", onsubmit: ev => { ev.preventDefault(); submitAdd(a); } }, a.bridgeNote,
-    ...(choose ? [el("label", { for: "addteam", text: "team" }), a.choice] : []),
     // Blank: the CLI's model names the member in the theme of the team's names (docs/managed.md).
     row("name", input("name", { pattern: "[A-Za-z0-9][A-Za-z0-9_-]*", placeholder: "blank: the model picks one in the team's theme" })), row("CLI", f.cli),
     row("role", input("role", { value: "developer", required: "" })),
@@ -11622,13 +11632,6 @@ function addPromptNote(a) {
 // did; it reports no code state when it is older than the check itself.
 function addSync(a, team) {
   a.team = team;
-  if (a.choice) {
-    const topics = term.teams.map(t => t.topic);
-    if ([...a.choice.children].map(o => o.value).join("\n") !== topics.join("\n")) {
-      a.choice.replaceChildren(...topics.map(value => el("option", { value, text: value })));
-      a.choice.value = team.topic;
-    }
-  }
   const f = a.f, hosts = team.ssh_hosts || [];
   if ([...f.host.children].slice(1).map(o => o.value).join("\n") !== hosts.join("\n")) {
     const want = f.host.value || addSaved(team).host || "";
@@ -11712,7 +11715,7 @@ async function submitAdd(a) {
     if (a.form.isConnected && activePopup === "addmember") setPopup(null);
     return res;
   }, {
-    group: a.choice ? [a.choice] : [],
+    group: [],
     done: res => `Added member${res?.name ? " " + res.name : body.name ? " " + body.name : ""} to ${a.team.topic}${res?.model_asked ? ` (model ${res.model_asked} → ${res.model})` : ""}`,
     onError: e => {
       const error = String(e.message || e);
@@ -11727,23 +11730,84 @@ async function submitAdd(a) {
     },
   });
 }
-// The popup's destination is independent of the dashboard filter in the all-teams view.
-function addShow(team) {
-  const choose = topic => {
-    const previous = term.add.f;
-    addShow(term.teams.find(t => t.topic === topic));
-    const next = term.add.f;
-    for (const key of ["name", "role", "model", "args"]) next[key].value = previous[key].value;
-    if ([...next.cli.options].some(o => o.value === previous.cli.value)) {
-      next.cli.value = previous.cli.value;
-      next.cli.dispatchEvent(new Event("change"));  // update gateway availability for this team
-    }
-    term.add.choice.focus();
-  };
-  term.add = addCard(team, ui.topic ? null : choose);
+function addMemberIcon() {
+  if (typeof document === "undefined" || typeof document.createElementNS !== "function") {
+    return el("span", { class: "tbtn-ico", text: "+", "aria-hidden": "true" });
+  }
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  for (const [k, v] of [["class", "tbtn-ico"], ["width", "14"], ["height", "14"], ["viewBox", "0 0 16 16"], ["fill", "none"],
+    ["stroke", "currentColor"], ["stroke-width", "1.6"], ["stroke-linecap", "round"], ["stroke-linejoin", "round"],
+    ["aria-hidden", "true"], ["focusable", "false"]]) svg.setAttribute(k, v);
+  for (const [tag, attrs] of [["circle", { cx: "6.25", cy: "5", r: "2.5" }],
+    ["path", { d: "M1.5 13.5a4.75 4.75 0 0 1 9.5 0" }],
+    ["line", { x1: "12.75", y1: "2.75", x2: "12.75", y2: "7.25" }],
+    ["line", { x1: "10.5", y1: "5", x2: "15", y2: "5" }]]) {
+    const n = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    svg.appendChild(n);
+  }
+  return svg;
+}
+// Where the Add member popup of w×h goes for its trigger button rect in a viewport of vw×vh:
+// beside the button (right, else left), else below or above, always inside an 8px margin.
+function addCardPlace(anchorRect, w, h, vw, vh) {
+  const m = 8, gap = 6;
+  const rightSpace = vw - m - (anchorRect.right + gap);
+  const leftSpace = (anchorRect.left - gap) - m;
+  let left, top;
+  if (w <= rightSpace) {
+    left = anchorRect.right + gap;
+    top = Math.max(m, Math.min(anchorRect.top, vh - h - m));
+  } else if (w <= leftSpace) {
+    left = anchorRect.left - gap - w;
+    top = Math.max(m, Math.min(anchorRect.top, vh - h - m));
+  } else {
+    left = Math.max(m, Math.min(anchorRect.right - w, vw - w - m));
+    const below = anchorRect.bottom + gap;
+    const above = anchorRect.top - gap - h;
+    if (below + h <= vh - m) top = Math.max(m, below);
+    else if (above >= m) top = above;
+    else top = Math.max(m, Math.min(below, vh - h - m));
+  }
+  return [left, top];
+}
+function addCardPosition(anchor = term.addAnchor) {
+  const card = document.getElementById("addcard");
+  if (!card) return;
+  if ((typeof narrowLayout === "function" && narrowLayout()) || !anchor || typeof anchor.getBoundingClientRect !== "function") {
+    card.style.left = "";
+    card.style.top = "";
+    card.style.right = "";
+    return;
+  }
+  const r = anchor.getBoundingClientRect();
+  const [left, top] = addCardPlace(r, card.offsetWidth || 560, card.offsetHeight || 400, window.innerWidth, window.innerHeight);
+  card.style.left = left + "px";
+  card.style.top = top + "px";
+  card.style.right = "auto";
+}
+function addOpen(team, anchor = null) {
+  if (!team) return;
+  if (activePopup === "addmember" && term.add && term.add.team.topic === team.topic) {
+    setPopup(null);
+    return;
+  }
+  addShow(team, anchor);
+  setPopup("addmember");
+}
+// The popup's destination is fixed by the button that opened it.
+function addShow(team, anchor = null) {
+  term.add = addCard(team);
+  term.addAnchor = anchor || null;
   if (typeof addModels === "function") addModels(term.add);
   document.getElementById("addbody").replaceChildren(term.add.box);
   setText("addhost", `runs \`dasteam managed add --team ${team.topic}\` on ${team.host}`);
+}
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("resize", () => {
+    if (typeof activePopup !== "undefined" && activePopup === "addmember") addCardPosition();
+  });
 }
 // The managed teams shown (`term.teams`), when the page has the token: those the team filter shows,
 // every managed team in the all-teams view. This keeps one terminal card per member of each, by its
@@ -11759,13 +11823,14 @@ function termSync(s) {
   term.teams = teams;
   const destination = term.add && teams.find(t => t.topic === term.add.team.topic);
   // Close a stale form instead of silently redirecting an in-progress submission.
-  const stale = term.add && (!destination || !!term.add.choice !== !ui.topic);
+  const stale = term.add && !destination;
   if (stale) {
     term.add = null;
+    term.addAnchor = null;
     document.getElementById("addbody").replaceChildren();
   }
   const addButton = document.getElementById("termaddbtn");
-  addButton.hidden = !teams.length;
+  addButton.hidden = !ui.topic || !teams.length;
   setText("termhost", team ? `on ${team.host}${team.online ? "" : " (offline)"}` : "");
   const seen = new Set(), rec = layoutRec(), saved = layoutIds(rec), gone = [];
   for (const t of teams) {

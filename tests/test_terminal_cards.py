@@ -45,7 +45,8 @@ class Node {
   get classList() {
     const n = this, has = k => n.className.split(" ").includes(k);
     return { contains: has, add: k => { if (!has(k)) n.className = (n.className + " " + k).trim(); },
-             remove: k => { n.className = n.className.split(" ").filter(x => x && x !== k).join(" "); } };
+             remove: k => { n.className = n.className.split(" ").filter(x => x && x !== k).join(" "); },
+             toggle: (k, force) => { const on = force !== undefined ? Boolean(force) : !has(k); if (on) { if (!has(k)) n.className = (n.className + " " + k).trim(); } else { n.className = n.className.split(" ").filter(x => x && x !== k).join(" "); } return on; } };
   }
 }
 const ids = { roster: new Node("div"), addbody: new Node("div"), termaddbtn: new Node("button") };
@@ -70,13 +71,13 @@ const controls = [], termControl = (c, action, b) => controls.push([c.name, acti
 const attached = [], termAttach = c => { c.open = true; attached.push(c.name); };
 let renders = 0; const render = () => { renders++; };
 const speechMic = () => new Node("button"), speechCancel = () => {};  // the speech input is tested in test_speech_input.py
-const openDir = () => {}, addCard = (team, choice) => ({ team, choice, box: new Node("add") });  // as the page's: its team and its form
+const openDir = () => {}, addCard = (team) => ({ team, box: new Node("add") });  // as the page's: its team and its form
 const addSync = (a, team) => { a.team = team; };  // as the page's: the form follows each snapshot of its team
 eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "LAYOUT_PLACED", "CARD_PALETTE", "termId", "layoutCopy", "layoutKey", "layoutState",
        "MACHINE_HOMES_KEY"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
      + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberFree", "memberFreeChip", "memberStatusText", "memberStatus", "memberPhrase", "limitClass", "limitName", "limitText", "limitTop", "limitFigure", "limitMark", "tokenText", "contextText", "memberDotClass", "memberDot", "memberName", "memberSeen", "memberOpen", "memberAllow", "offersText", "offersSet", "memberUnder", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStateWords", "memberFreeText", "memberHover", "memberRowAttrs", "memberEntry", "managedEntry",
-        "renderRoster", "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatCaps", "termChatPrimaryMode", "termChatComposerSync", "speechShow", "termChatMount", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
+        "renderRoster", "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatCaps", "termChatPrimaryMode", "termChatComposerSync", "speechShow", "termChatMount", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addMemberIcon", "addCardPlace", "addCardPosition", "addOpen", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "stateDot", "shellTitle", "shellCard", "teamNeeds", "teamShells", "shellGone", "machineHome", "machineHomeKeep", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
      + "\n" + ["shellOpen", "shellClose"].map(name => pick(new RegExp("^async function " + name + "\\(.*?^}", "ms"))).join("\n")
@@ -250,7 +251,10 @@ assert.deepEqual([texts_(header(t)), texts_(header(u))].map(x => x.filter(w => [
   [["Ada", "developer", "claude", "t"], ["Ada", "developer", "claude", "u"]]);
 assert.ok(header(t).all().some(n => n.className.startsWith("state ") && n.title.includes("running")));
 assert.deepEqual(header(t).children.slice(0, 4).map(n => n.className.split(" ")[0]), ["tname", "tdot", "trole", "tcli"]);
-assert.deepEqual([ids.termaddbtn.hidden, texts.termhost], [false, ""]);
+assert.deepEqual([ids.termaddbtn.hidden, texts.termhost], [true, ""]);
+// All teams: each managed team's title carries its own Add member button.
+assert.deepEqual(teamNodes().map(n => n.children[0].children.filter(c => c.className === "taddbtn").map(b => b.label)),
+  [["Add member to t"], ["Add member to u"]]);
 // Ada of u never joined: her entry does not show the state of Ada of t, who did.
 assert.ok(texts_(entry(teamNodes()[1].children[1].children[0])).includes("not joined"));
 assert.ok(!texts_(entry(teamNodes()[0].children[1].children[0])).includes("not joined"));
@@ -272,11 +276,13 @@ entry(teamNodes()[0].children[1].children[0]).on.click();
 assert.deepEqual([t.open, T.layoutRec().open], [true, ["term:t/ada"]]);
 assert.deepEqual([teamNodes().length, teamOf(0)], [1, ["t", ["T:Ada", "Plain"]]]);
 assert.deepEqual([texts_(header(t)).slice(0, 2), texts_(header(t)).includes("t"), ids.termaddbtn.hidden, texts.termhost], [["Ada", "developer"], false, false, "on h"]);
+// Filtered to one team: no Add member button on the team title row (the header button is shown instead).
+assert.equal(teamNodes()[0].children[0].children.filter(c => c.className === "taddbtn").length, 0);
 // Back to all teams: t's card stays, u's comes back and opens again (this browser kept it open).
 ui.topic = null;
 show(two);
 const u2 = T.term.cards.get("term:u/ada");
-assert.deepEqual([T.term.cards.get("term:t/ada") === t, u2 !== u, u2.open, [ids.termaddbtn.hidden, texts.termhost]], [true, true, true, [false, ""]]);
+assert.deepEqual([T.term.cards.get("term:t/ada") === t, u2 !== u, u2.open, [ids.termaddbtn.hidden, texts.termhost]], [true, true, true, [true, ""]]);
 // The other team selected: t's card detaches, u's stays, closed in u's view, which has none open.
 ui.topic = "u";
 show(two);
@@ -359,14 +365,14 @@ const heads = i => head(i).children.map(n => n.className);
 show(s(5));
 // Open: the arrow and the name are one button; no sign, as the rows show who is down.
 assert.deepEqual([btn(0).tag, btn(0).children.map(n => n.textContent), btn(0).attrs["aria-expanded"], heads(0)],
-  ["button", ["▾", "t"], "true", ["tfold", "tcount"]]);
+  ["button", ["▾", "t"], "true", ["tfold", "tcount", "taddbtn"]]);
 assert.equal(team(0).children.length, 2);
 const ada = T.term.cards.get("term:t/ada"), kept = btn(0), rowsBefore = names();
 entry(item("T:Ada")).on.click();
 ada.chatInput = { value: "a draft" };
 // Folded: the heading alone, with its counts and what needs a look; the other team is as it was.
 kept.on.click(); show(s(6));
-assert.deepEqual([team(0).children.length, btn(0).children[0].textContent, btn(0).attrs["aria-expanded"], heads(0)], [1, "▸", "false", ["tfold", "tneeds", "tcount"]]);
+assert.deepEqual([team(0).children.length, btn(0).children[0].textContent, btn(0).attrs["aria-expanded"], heads(0)], [1, "▸", "false", ["tfold", "tneeds", "tcount", "taddbtn"]]);
 assert.equal(head(0).children[2].textContent, "3 members · 2 free");
 assert.deepEqual(head(0).children[1].children.map(n => [n.className, n.textContent, n.title]), [["state is-down", "2", "2 down"]]);
 assert.deepEqual([team(1).children.length, heads(1)], [2, ["tfold", "tcount"]]);
@@ -380,7 +386,7 @@ assert.ok(T.term.cards.get("term:t/ada") === ada && ada.open);
 assert.equal(ada.chatInput.value, "a draft");
 // Open again: every row is back, the shells too.
 ada.chatWaiting = false; kept.on.click(); show(s(8));
-assert.deepEqual([names(), heads(0), btn(0) === kept], [rowsBefore, ["tfold", "tcount"], true]);
+assert.deepEqual([names(), heads(0), btn(0) === kept], [rowsBefore, ["tfold", "tcount", "taddbtn"], true]);
 assert.equal(team(0).children[1].children.at(-1).children[0].className, "tshells");
 """, str(PAGE)], check=True)
 
@@ -1241,9 +1247,10 @@ assert.equal(ok.c.onWheel, null);
                        "padding: 2px 7px; min-width: 28px; min-height: 21px; }", ".tterm.hold { opacity: 0; }"):
             self.assertIn(needle, page)
             self.assertLess(page.index(needle), phone)
-        # A team's heading line has its name and its counts (a terminal opens from the palette): the name does not grow.
+        # A team's heading line has its name, its counts, and (in all-teams view) its Add member button.
         self.assertIn(".teamhead > .tfold { flex: 0 1 auto;", page)
-        for gone in (".teamhead > .taddbtn", "tshellbtn", "Add terminal"):
+        self.assertIn(".teamhead > .taddbtn { margin-left: 0;", page)
+        for gone in ("tshellbtn", "Add terminal"):
             self.assertNotIn(gone, page)
         self.assertRegex(page, r'id="termaddbtn" hidden data-open-popup="addmember" title="Add member" aria-label="Add member"><svg class="tbtn-ico"')
         for gone in ("+ Add member", "+ Terminal", 'text: "Terminal"', 'text: "Chat"'):
