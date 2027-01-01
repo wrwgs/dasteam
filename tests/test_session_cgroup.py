@@ -24,7 +24,7 @@ from unittest import mock
 from dasteam.config import load_config
 from dasteam.daemon.monitor import SESSION_MEMORY_KIND, TeamMonitor
 from dasteam.managed import sessions as published
-from dasteam.managed.sessions import Relief, publish_sessions, published_sessions, session_limits
+from dasteam.managed.sessions import Relief, hold_codex_server, publish_sessions, published_sessions, session_limits
 from dasteam.managed.team import Managed
 from dasteam.platform import session_cgroup
 from dasteam.platform.containment import GIB, CgroupV2Backend
@@ -128,13 +128,52 @@ class TestSessionCgroup(unittest.TestCase):
              "full": False, "high_events": 7}])
         largest.assert_called_once_with([4242])
 
+    def hold(self, **limits: Any) -> Path:
+        """The shared server (50) with a tool (51 -> 52), a service it started (53) and a client (60)."""
+        procs = [(50, 1, 50, "codex"), (51, 50, 51, "sh"), (52, 51, 51, "lean"), (53, 50, 53, "python3"), (60, 1, 60, "codex")]
+        where = {pid: cg for cg in self.mount.rglob("*") if (cg / "cgroup.procs").is_file() for pid in self.tree.pids(cg)}
+        with self.tree.kernel(), mock.patch.object(session_cgroup, "process_table", return_value=procs), \
+                mock.patch("dasteam.platform.containment._own_cgroup",
+                           lambda mount, proc=None: where[int(proc.parent.name)] if proc else self.tree.own):
+            session_cgroup.hold(lambda pid, name: pid == 50, mount=self.mount, **limits)
+        return self.mount / "dasteam" / "sessions" / session_cgroup.SERVER
+
+    def test_the_shared_server_is_moved_with_what_it_runs(self) -> None:
+        top = self.tree.set_up()
+        with self.tree.kernel():
+            (top / "ctl").mkdir()
+        for pid in (50, 51, 52, 60):
+            self.tree.enter(pid, self.mount / "init")
+        self.tree.enter(53, top / "ctl")
+        cg = self.hold(mem_high_gib=24, cpu_max_cores=8)
+        self.assertEqual(sorted(self.tree.pids(cg)), [50, 51, 52])
+        self.assertEqual((cg / "memory.high").read_text(), str(int(24 * GIB)))
+        self.assertEqual((cg / "cpu.max").read_text(), "800000 100000")
+        self.tree.written.clear()
+        self.hold(mem_high_gib=24, cpu_max_cores=8)
+        self.assertEqual(self.tree.written, [])  # nothing to change: only read
+        self.hold()
+        self.assertEqual((cg / "memory.high").read_text(), "max")  # a limit taken out of the config
+        (cg / "memory.stat").write_text(f"anon {int(GIB)}\n")
+        (cg / "memory.events").write_text("high 0\n")
+        with self.tree.kernel():
+            [row] = session_cgroup.sessions(self.mount)
+        self.assertEqual((row["topic"], row["member"], row["mem_gib"]), ("", session_cgroup.SERVER, 1.0))
+
+    def test_no_server_no_cgroup(self) -> None:
+        self.tree.set_up()
+        with self.tree.kernel(), mock.patch.object(session_cgroup, "process_table", return_value=[(60, 1, 60, "codex")]):
+            session_cgroup.hold(lambda pid, name: False, mount=self.mount)
+        self.assertFalse((self.mount / "dasteam" / "sessions").exists())
+
     def test_the_largest_process_by_name_and_directory(self) -> None:
         proc = self.mount / "proc"
         (proc / "7").mkdir(parents=True)
         (proc / "7" / "comm").write_text("lean\n")
         (proc / "7" / "cwd").symlink_to("/work/tree")
-        with mock.patch.object(session_cgroup, "proc_private_gib", side_effect=lambda p: {6: 1.0, 7: 9.126}[p]):
-            self.assertEqual(session_cgroup._largest([6, 7], proc), {"pid": 7, "command": "lean", "cwd": "/work/tree", "gib": 9.13})
+        with mock.patch.object(session_cgroup, "proc_private_gib", side_effect=lambda p: {6: 1.0, 7: 9.126}[p]), \
+                mock.patch.object(session_cgroup, "environ", return_value={"DASTEAM_MANAGED": "t/Ada"}):
+            self.assertEqual(session_cgroup._largest([6, 7], proc), {"pid": 7, "command": "lean", "cwd": "/work/tree", "gib": 9.13, "of": "t/Ada"})
         self.assertIsNone(session_cgroup._largest([], proc))
 
 
@@ -213,6 +252,15 @@ class TestRelief(unittest.TestCase):
         assert done is not None
         self.assertEqual(end.call_count, done["signal"] is not None)
         return done["pid"], done["signal"]
+
+    def test_codexs_own_processes_are_left_alone(self) -> None:
+        procs = self.table((50, 1, 50, 50, 0, "codex"), (51, 50, 51, 50, 0, "codex-code-mode"), (52, 51, 52, 52, 0, "lean"))
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(session_cgroup, "_top", return_value=Path(tmp)), \
+                mock.patch.object(session_cgroup, "_table", return_value=procs), \
+                mock.patch.object(session_cgroup, "_end", return_value="SIGTERM"):
+            for pid, want in ((50, None), (51, None), (52, "SIGTERM")):
+                with mock.patch.object(session_cgroup, "_largest", return_value={"pid": pid}):
+                    self.assertEqual(session_cgroup.relieve(session_cgroup.SERVER, cli_pid=None), {"pid": pid, "signal": want})
 
     def test_a_tools_process_is_ended_never_the_clis_own(self) -> None:
         self.assertEqual(self.relieve(agy=1, language_server=2, lake=9), (21, "SIGTERM"))
@@ -363,12 +411,46 @@ class TestPublished(unittest.TestCase):
         self.report("h2", self.row(2.0, ended=[ended, {**ended, "at": 620.0}]))
         self.assertEqual(len(self.check(mon)), 2)
 
+    def test_which_codex_process_is_the_shared_server(self) -> None:
+        for argv, want in ((["/x/codex", "app-server", "--listen", "unix://", "--managed-daemon"], True),
+                           (["/x/codex", "app-server", "daemon", "pid-update-loop"], True),
+                           (["codex", "app-server"], False), (["codex", "--remote", "unix:///s"], False)):
+            with mock.patch("dasteam.adapters.launch.cmdline", return_value=argv), \
+                    mock.patch.object(published, "cmdline", return_value=argv):
+                self.assertEqual(published.is_codex_server(1, "codex"), want, argv)
+
+    def test_the_server_gets_twice_the_limits(self) -> None:
+        with mock.patch.object(session_cgroup, "hold") as hold:
+            hold_codex_server({"session_mem_high_gib": 12, "session_cpu_max_cores": 4})
+            hold_codex_server({})
+        self.assertEqual([c.kwargs for c in hold.call_args_list], [{"mem_high_gib": 24.0, "cpu_max_cores": 8.0},
+                                                                   {"mem_high_gib": None, "cpu_max_cores": None}])
+
+    def test_the_servers_alert_goes_to_the_member_or_the_managers(self) -> None:
+        self.store.join_session(session_id="m", agent="Mars", topics=["t"], role="manager", status="x")
+        self.store.add_managed_member(topic="t", name="Cy", cli="codex", role="developer", cwd=str(self.cfg.home), host="h2")
+        self.store.join_session(session_id="c", agent="Cy", topics=["t"], role="developer", cli="codex", status="x")
+        ended = {"pid": 52, "command": "lean", "cwd": "/w", "gib": 20.0, "signal": "SIGTERM", "at": 500.0, "limit_gib": 24.0}
+        server = {"topic": "", "member": session_cgroup.SERVER, "mem_gib": 2.0, "high_gib": 24.0, "cpu_cores": 8.0,
+                  "ended": [{**ended, "of": "t/Cy"}, {**ended, "at": 560.0, "of": None}]}
+        with mock.patch.object(session_cgroup, "available", return_value=True), \
+                mock.patch.object(session_cgroup, "sessions", return_value=[server]):
+            publish_sessions(self.store, "h2")
+        self.assertEqual(published_sessions(self.store)[0], {})  # no member's row
+        mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9)
+        alerts = self.check(mon)
+        self.assertEqual({a["owner"] for a in alerts}, {"Cy", None})
+        self.assertIn("The shared Codex server on h2 hung at its 24 GiB memory limit", alerts[0]["detail"])
+        mails = [m["to"] for m in self.store.recent_messages(topics=["t"], limit=50) if SESSION_MEMORY_KIND in str(m["subject"])]
+        self.assertEqual(sorted(mails), [["Cy"], ["Mars"]])
+
     def test_the_cli_at_the_limit_is_told_to_the_managers_too(self) -> None:
         self.store.join_session(session_id="m", agent="Mars", topics=["t"], role="manager", status="x")
         mon = TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9)
         self.report("h2", self.row(11.9, stuck={"pid": 10, "command": "claude", "cwd": "/w", "gib": 11.0, "signal": None}))
         [alert] = self.check(mon)
         self.assertIn("claude in /w, 11.0 GiB), which is never ended", alert["detail"])
+        self.assertIn("managed restart Ada --team t", alert["detail"])
         [mail] = [m for m in self.store.recent_messages(topics=["t"], limit=50) if SESSION_MEMORY_KIND in str(m["subject"])]
         self.assertEqual(sorted(mail["to"]), ["Ada", "Mars"])
 

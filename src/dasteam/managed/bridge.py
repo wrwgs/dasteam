@@ -3779,7 +3779,7 @@ def serve_bridge(store: Any, config: DasteamConfig, listen: str, *, stop: thread
     publisher.start()
     # Also without a team here: members of other hosts' teams run here over SSH.
     threading.Thread(target=sessions.run_publisher, name="managed-sessions", daemon=True,
-                     args=(store, bridge.host if isinstance(bridge, HostBridge) else bridge.mg.host, bridge.stop)).start()
+                     args=(store, bridge.host if isinstance(bridge, HostBridge) else bridge.mg.host, config, bridge.stop)).start()
     if isinstance(bridge, HostBridge):
         # A daemon thread, not joined: a CLI it waits for ends by itself.
         mg = Managed(store, config)
