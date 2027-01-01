@@ -363,7 +363,10 @@ class TestCheckoutPool(_Case):
         other = self.commit(**{"src.txt": "v3"})
         second, _ = self.prepare("j2", other)
         (second / ".git").write_text(f"gitdir: {self.trees}/nowhere\n")  # the mirror's record is gone
-        self.assertRegex(checkouts.broken(second) or "", r"^git repository: git rev-parse: fatal: gitfile does not point to a valid repository")
+        self.assertRegex(
+            checkouts.broken(second) or "",
+            r"^git repository: git rev-parse: fatal: (?:gitfile does not point to a valid repository|not a git repository: )",
+        )
         self.assertRegex(checkouts.broken(self.trees / "missing") or "", r"^git repository: ")
 
     def test_a_quarantined_checkout_is_removed_with_its_outputs_and_not_leased_again(self) -> None:
