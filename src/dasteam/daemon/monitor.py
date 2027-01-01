@@ -1041,14 +1041,15 @@ class TeamMonitor:
             for e in r.get("ended") or []:
                 ended_key = f"{key}:ended:{int(e['at'])}"
                 told.add(ended_key)
-                head = f"{what} hung at its {e['limit_gib']:g} GiB memory limit, {hangs} included: its largest process was ended"
+                head = (f"{what} hung at its {e['limit_gib']:g} GiB memory limit, {hangs} included: "
+                        "the largest process of its tool commands was ended")
                 fired.append(self._emit_alert(
                     kind=SESSION_MEMORY_KIND, dedup_key=ended_key, mail_subject=head, **to(e),
                     detail=f"{head} ({process(e)}; {e['signal']}). Do not start it again in the session: "
                            "builds and tests go through the queue (`queue run`)."))
             if r.get("stuck"):
                 told.add(f"{key}:stuck")
-                head = f"{what} hangs at its memory limit, {hangs} included, and its largest process is its own"
+                head = f"{what} hangs at its memory limit, {hangs} included, and its largest process is not a tool command's"
                 fired.append(self._emit_alert(
                     kind=SESSION_MEMORY_KIND, dedup_key=f"{key}:stuck", mail_subject=head, **{**to(None), "managers": True},
                     detail=f"{head} ({process(r['stuck'])}), which is never ended. {restart}"))
@@ -1059,7 +1060,7 @@ class TeamMonitor:
             if ts - over[key] < SESSION_MEMORY_S:
                 return
             head = (f"{what} holds {r['mem_gib']:.1f} GiB of its {limit:g} GiB memory limit; "
-                    "at the limit it hangs, and its largest process is ended")
+                    "at the limit it hangs, and the largest process of its tool commands is ended")
             big = f" Largest process: {process(r['largest'])}." if r.get("largest") else ""
             fired.append(self._emit_alert(
                 kind=SESSION_MEMORY_KIND, dedup_key=key, mail_subject=head, **to(r.get("largest")),
