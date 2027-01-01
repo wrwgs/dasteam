@@ -36,11 +36,14 @@ PROC = Path("/proc")
 
 
 def _top(mount: Path) -> Path | None:
-    """`<mount>/dasteam` where it is set up, else None."""
+    """`<mount>/dasteam` where it is set up, else None. None also inside a queue shard: nothing leaves a
+    shard's cgroup, and a test's `serve` in one must not act on the host's live sessions."""
     if sys.platform != "linux" or os.environ.get("DASTEAM_CGROUP", "").lower() in ("off", "0", "false"):
         return None
     top = mount / containment.DELEGATED
-    return top if (mount / "cgroup.controllers").is_file() and top.is_dir() else None
+    if not (mount / "cgroup.controllers").is_file() or not top.is_dir():
+        return None
+    return None if containment._own_cgroup(mount).is_relative_to(top / "work") else top
 
 
 def available(mount: Path | None = None) -> bool:
@@ -52,11 +55,11 @@ def enter(topic: str, member: str, *, mem_high_gib: float | None = None, cpu_max
           mount: Path | None = None) -> Path | None:
     """Move this process, which becomes the member's CLI, into the member's cgroup with these limits
     (None: none), and return it. What an earlier session of the member left running there counts with
-    it. None where there are no cgroups, and inside a queue shard, whose cgroup nothing may leave.
+    it. None where there are no cgroups, and inside a queue shard.
     Raises OSError when the cgroup cannot be made, limited or entered."""
     mount = mount or containment.CGROUP_MOUNT
     top = _top(mount)
-    if top is None or containment._own_cgroup(mount).is_relative_to(top / "work"):
+    if top is None:
         return None
     sessions = top / SESSIONS
     sessions.mkdir(exist_ok=True)

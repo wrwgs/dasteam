@@ -76,6 +76,9 @@ class TestSessionCgroup(unittest.TestCase):
         self.tree.enter(os.getpid(), top / "work")
         self.assertIsNone(self.enter())
         self.assertEqual(self.tree.own, top / "work")
+        with self.tree.kernel():
+            self.assertFalse(session_cgroup.available(self.mount))
+            self.assertIsNone(session_cgroup.relieve("my.team.Ada", cli_pid=None, mount=self.mount))
         with mock.patch("dasteam.platform.session_cgroup.sys.platform", "darwin"):
             self.assertIsNone(session_cgroup.enter("t", "Ada", mount=self.mount))
             self.assertFalse(session_cgroup.available(self.mount))
@@ -355,7 +358,7 @@ class TestPublished(unittest.TestCase):
         [alert] = self.check(mon)
         self.assertIn("claude in /w, 11.0 GiB), which is never ended", alert["detail"])
         [mail] = [m for m in self.store.recent_messages(topics=["t"], limit=50) if SESSION_MEMORY_KIND in str(m["subject"])]
-        self.assertIn("Mars", str(mail))
+        self.assertEqual(sorted(mail["to"]), ["Ada", "Mars"])
 
     def test_it_resolves_below_the_share_but_not_on_a_monitors_restart(self) -> None:
         def monitor() -> TeamMonitor:
