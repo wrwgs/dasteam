@@ -3,20 +3,24 @@
 
 """A cgroup per managed session, `dasteam/sessions/<topic>.<member>` beside the queue's `dasteam/work`
 (docs/managed.md, "A session's cgroup"): the member's CLI and everything it starts stay in it, its
-memory is read from it, and `memory.high` and `cpu.max` hold it back. Never `memory.max`: a CLI that
-stalls is seen and recovered, one that is killed loses work.
+memory is read from it, and `memory.high` and `cpu.max` hold it back. Never `memory.max`: the kernel
+would choose what to kill, and could choose the CLI. At `memory.high` everything in the session hangs,
+the CLI too; `relieve` ends the largest process that is not the CLI's.
 
 Linux with cgroup v2 set up by `dasteam-cgroup-setup` only; elsewhere every function here does nothing."""
 
 from __future__ import annotations
 
 import os
+import select
+import signal
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from . import containment
 from .metrics import proc_private_gib
+from .process import SHELLS
 
 SESSIONS = "sessions"
 # `cpu.weight` of all the sessions together, beside 100 for the queue's shards: 4:1, as
@@ -24,6 +28,11 @@ SESSIONS = "sessions"
 SESSIONS_WEIGHT = 400
 # From this share of its `memory.high` on, a session's largest process is looked up, for the alert.
 ALERT_SHARE = 0.6
+# A session is at its limit from this share of it on (`held_gib`), while the kernel throttles it.
+FULL_SHARE = 0.9
+# How long a process has to exit after SIGTERM, before SIGKILL.
+TERM_GRACE_S = 10.0
+PROC = Path("/proc")
 
 
 def _top(mount: Path) -> Path | None:
@@ -80,9 +89,9 @@ def leave(mount: Path | None = None) -> None:
         print(f"dasteam: could not leave the session's cgroup: {e}", file=sys.stderr, flush=True)
 
 
-def _largest(pids: list[int], proc: Path = Path("/proc")) -> dict[str, Any] | None:
-    """The process with the most private memory: its command's name (never its arguments, which can
-    hold secrets), its working directory and its GiB."""
+def _largest(pids: list[int], proc: Path = PROC) -> dict[str, Any] | None:
+    """The process with the most private memory: its `pid`, its command's name (never its arguments,
+    which can hold secrets), its working directory and its GiB."""
     gib, pid = max(((proc_private_gib(p), p) for p in pids), default=(0.0, 0))
     if gib <= 0:
         return None
@@ -94,14 +103,116 @@ def _largest(pids: list[int], proc: Path = Path("/proc")) -> dict[str, Any] | No
         cwd = os.readlink(proc / str(pid) / "cwd")
     except OSError:
         cwd = None
-    return {"command": command, "cwd": cwd, "gib": round(gib, 2)}
+    return {"pid": pid, "command": command, "cwd": cwd, "gib": round(gib, 2)}
+
+
+class _Proc(NamedTuple):
+    parent: int
+    group: int
+    session: int
+    tty: int
+    name: str
+
+
+def _table(pids: list[int], proc: Path = PROC) -> dict[int, _Proc]:
+    out = {}
+    for pid in pids:
+        try:
+            head, _, rest = (proc / str(pid) / "stat").read_text(encoding="utf-8", errors="replace").rpartition(")")
+            f = rest.split()  # after `pid (comm)`: state ppid pgrp session tty_nr ...
+            out[pid] = _Proc(int(f[1]), int(f[2]), int(f[3]), int(f[4]), head.partition("(")[2])
+        except (OSError, ValueError, IndexError):
+            continue  # it ended
+    return out
+
+
+def _clis(procs: dict[int, _Proc], cli_pid: int | None, helpers: frozenset[str]) -> set[int]:
+    """Which of a session's processes are its CLI's, never to be ended: the pane's process (it leads a
+    session with a terminal, and its parent, tmux or sshd, is outside), the recorded CLI process
+    `cli_pid` with its ancestors, and the CLI's `helpers`, which run its tool commands. Where no
+    recorded process is there, a launcher may run the CLI as its child, so the pane's whole process
+    group counts. All of them when no CLI can be told."""
+    panes = {p for p, s in procs.items() if s.session == p and s.tty and s.parent not in procs}
+    known = cli_pid is not None and cli_pid in procs
+    if not panes and not known:
+        return set(procs)
+    keep = set(panes)
+    pid = cli_pid if known else None
+    while pid is not None and pid in procs:
+        keep.add(pid)
+        pid = procs[pid].parent
+    if not known:
+        keep |= {p for p, s in procs.items() if s.group in panes}
+    look = list(keep) if helpers else []
+    while look:
+        parent = look.pop()
+        for p, s in procs.items():
+            if s.parent == parent and p not in keep:
+                if s.name in helpers:
+                    keep.add(p)
+                elif s.name in SHELLS:
+                    look.append(p)
+    return keep
+
+
+def _end(pid: int, cg: Path, grace_s: float = TERM_GRACE_S) -> str | None:
+    """End process `pid` of `cg`: SIGTERM, and SIGKILL when it is still there after `grace_s`. The
+    signal it took, None when it had ended by itself. The pidfd holds on to the process, so that no
+    later one with its pid is signalled."""
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return None
+    try:
+        if pid not in _pids(cg):
+            return None
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)  # readable once the process has ended
+        signal.pidfd_send_signal(fd, signal.SIGTERM)
+        if poller.poll(grace_s * 1000):
+            return "SIGTERM"
+        signal.pidfd_send_signal(fd, signal.SIGKILL)
+        poller.poll(5000)
+        return "SIGKILL"
+    except ProcessLookupError:
+        return "SIGTERM"  # it ended between the two
+    finally:
+        os.close(fd)
+
+
+def relieve(name: str, *, cli_pid: int | None, helpers: frozenset[str] = frozenset(),
+            mount: Path | None = None) -> dict[str, Any] | None:
+    """End the largest process of the session cgroup `name` (`<topic>.<member>`) and return it as
+    `_largest` does, with the `signal` it took; `signal` None when it is the CLI's (`_clis`) and so was
+    left alone. None when nothing was found, or it ended by itself. Raises OSError when it cannot."""
+    top = _top(mount or containment.CGROUP_MOUNT)
+    if top is None:
+        return None
+    cg = top / SESSIONS / name
+    pids = _pids(cg)
+    big = _largest(pids)
+    if big is None:
+        return None
+    if big["pid"] in _clis(_table(pids), cli_pid, helpers):
+        return {**big, "signal": None}
+    took = _end(big["pid"], cg)
+    return {**big, "signal": took} if took else None
+
+
+def _pids(cg: Path) -> list[int]:
+    try:
+        return [int(p) for p in (cg / "cgroup.procs").read_text(encoding="utf-8").split()]
+    except OSError:
+        return []
 
 
 def sessions(mount: Path | None = None) -> list[dict[str, Any]]:
     """The sessions' cgroups on this host that hold a process: `topic`, `member`, private memory
     `mem_gib` (anonymous, shared and swapped: page cache is not counted, since the kernel drops it
     first), the limits in force `high_gib` and `cpu_cores` (None: none), and, from `ALERT_SHARE` of
-    `high_gib` on, the `largest` process."""
+    `high_gib` on, the `largest` process. `full`: it holds `FULL_SHARE` of its memory limit in what the
+    kernel cannot just drop (with the mapped files: programs, libraries, data), and `high_events`: how
+    often the kernel has throttled it at the limit."""
     top = _top(mount or containment.CGROUP_MOUNT)
     try:
         dirs = sorted(d for d in (top / SESSIONS).iterdir() if d.is_dir()) if top is not None else []
@@ -111,23 +222,26 @@ def sessions(mount: Path | None = None) -> list[dict[str, Any]]:
     for cg in dirs:
         topic, _, member = cg.name.rpartition(".")  # a member's name has no dot; a topic may
         try:
-            pids = [int(p) for p in (cg / "cgroup.procs").read_text(encoding="utf-8").split()]
+            pids = _pids(cg)
             if not topic or not pids:
                 continue
             mem = containment._private_gib(cg)
             high = (cg / "memory.high").read_text(encoding="utf-8").strip()
             quota, period = (cg / "cpu.max").read_text(encoding="utf-8").split()
+            held = containment._working_set_gib(cg)
+            events = dict(ln.split() for ln in (cg / "memory.events").read_text(encoding="utf-8").splitlines())
         except (OSError, ValueError):
             continue
         high_gib = None if high == "max" else int(high) / containment.GIB
         row: dict[str, Any] = {
             "topic": topic, "member": member, "mem_gib": round(mem, 2),
             "high_gib": None if high_gib is None else round(high_gib, 2),
-            "cpu_cores": None if quota == "max" else round(int(quota) / int(period), 2)}
+            "cpu_cores": None if quota == "max" else round(int(quota) / int(period), 2),
+            "full": high_gib is not None and held >= FULL_SHARE * high_gib, "high_events": int(events.get("high", 0))}
         if high_gib and mem > ALERT_SHARE * high_gib:
             row["largest"] = _largest(pids)
         out.append(row)
     return out
 
 
-__all__ = ["ALERT_SHARE", "available", "enter", "leave", "sessions"]
+__all__ = ["ALERT_SHARE", "available", "enter", "leave", "relieve", "sessions"]

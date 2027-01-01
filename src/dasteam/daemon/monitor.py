@@ -1017,34 +1017,56 @@ class TeamMonitor:
 
     def _session_memory(self, fired: list[dict[str, Any]], ts: float) -> tuple[set[str], set[str]]:
         """Alert a managed member whose session has held more than `ALERT_SHARE` of its memory limit for
-        `SESSION_MEMORY_S`, then (on escalation) its managers, naming the largest process. Returns the
-        keys of the sessions above it now, however long, so that a monitor's restart resolves no open
-        alert, and the hosts that report: the alerts of the others stay."""
+        `SESSION_MEMORY_S`, then (on escalation) its managers, naming the largest process; the member
+        whose process the host ended at the limit (`managed.sessions.Relief`); and the member and its
+        managers when the CLI itself holds the session at the limit, since it then hangs. Returns the
+        keys of what holds now, sessions above the share however long, so that a monitor's restart
+        resolves no open alert, and the hosts that report: the alerts of the others stay."""
         rows, hosts = published_sessions(self.store)
         members = {(str(t["topic"]), str(m["name"]).lower()) for t in (self.store.list_managed_teams() if rows else [])
                    for m in self.store.list_managed_members(topic=t["topic"])}
         over: dict[str, float] = {}
+        told: set[str] = set()
         for (topic, member), r in rows.items():
             if (topic, member) not in members:
                 continue  # another store's, or removed since
-            limit = r.get("high_gib")
+            limit, name = r.get("high_gib"), r["member"]
+            key = f"{SESSION_MEMORY_KIND}:{r['host']}:{topic}:{member}"
+
+            def process(p: dict[str, Any]) -> str:
+                return (f"{sanitize_line(str(p['command']))} in {sanitize_line(str(p.get('cwd') or '?'))}, "
+                        f"{p['gib']:.1f} GiB")
+
+            for e in r.get("ended") or []:
+                ended_key = f"{key}:ended:{int(e['at'])}"
+                told.add(ended_key)
+                head = (f"{name}'s session on {r['host']} hung at its {e['limit_gib']:g} GiB memory limit, CLI included: "
+                        "its largest process was ended")
+                fired.append(self._emit_alert(
+                    kind=SESSION_MEMORY_KIND, dedup_key=ended_key, teams=[topic], agent=member, owner=name, mail_subject=head,
+                    detail=f"{head} ({process(e)}; {e['signal']}). Do not start it again in the session: "
+                           "builds and tests go through the queue (`queue run`)."))
+            if r.get("stuck"):
+                told.add(f"{key}:stuck")
+                head = f"{name}'s session on {r['host']} hangs at its memory limit, and its largest process is the CLI's own"
+                fired.append(self._emit_alert(
+                    kind=SESSION_MEMORY_KIND, dedup_key=f"{key}:stuck", teams=[topic], agent=member, owner=name,
+                    managers=True, mail_subject=head,
+                    detail=f"{head} ({process(r['stuck'])}), which is never ended. "
+                           f"`dasteam managed restart {name} --team {topic}` resumes it."))
             if not limit or r["mem_gib"] <= ALERT_SHARE * limit:
                 continue
-            key = f"{SESSION_MEMORY_KIND}:{r['host']}:{topic}:{member}"
             over[key] = self._session_over.get(key, ts)
             if ts - over[key] < SESSION_MEMORY_S:
                 continue
-            name = r["member"]
             head = (f"{name}'s session on {r['host']} holds {r['mem_gib']:.1f} GiB of its {limit:g} GiB memory limit; "
-                    "above the limit the kernel slows it down")
-            big = r.get("largest") or {}
-            what = (f" Largest process: {sanitize_line(str(big['command']))} in {sanitize_line(str(big.get('cwd') or '?'))}, "
-                    f"{big['gib']:.1f} GiB." if big else "")
+                    "at the limit it hangs, and its largest process is ended")
+            what = f" Largest process: {process(r['largest'])}." if r.get("largest") else ""
             fired.append(self._emit_alert(
                 kind=SESSION_MEMORY_KIND, dedup_key=key, teams=[topic], agent=member, owner=name, mail_subject=head,
                 detail=f"{head}.{what} Builds and tests go through the queue (`queue run`): end the ones that run in the session."))
         self._session_over = over
-        return set(over), set(hosts)
+        return set(over) | told, set(hosts)
 
     def _managed_exits(self, fired: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
         """Managed teams: alert a team's managers when a member's CLI has exited (its pane shows
