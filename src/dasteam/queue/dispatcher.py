@@ -1504,13 +1504,15 @@ class Dispatcher:
                 self._tick_again = True  # the next plan starts them
 
     def _fail_unbuildable(self, jobs_by_id: dict[str, dict[str, Any]], keys: list[tuple[str, str]],
-                          now: float) -> None:
-        """A ready shard a build of which failed on every host that may run it can never start
+                          now: float, reasons: Mapping[tuple[str, str], str] | None = None) -> None:
+        """A ready shard a build of which failed or cannot run on any host that may run it
         (the plan's `build_failed`): it fails, so that nothing waits for outputs that will not come."""
         for job_id, sid in keys:
             job = jobs_by_id[job_id]
-            self.events.event("host_build_failed", now, job=job_id, who=job["who"], shard=sid)
-            self._fail_ready(job, sid, "host-build-failed", now)
+            why = (reasons or {}).get((job_id, sid), "host-build-failed")
+            self.events.event("host_build_failed", now, job=job_id, who=job["who"], shard=sid,
+                              **({"why": why} if why != "host-build-failed" else {}))
+            self._fail_ready(job, sid, why, now)
 
     def _fail_too_large(self, jobs_by_id: dict[str, dict[str, Any]], res: PlanResult, now: float) -> None:
         """A ready shard an attempt of which, or each of the last runs of its command, outgrew every
@@ -3681,7 +3683,8 @@ class Dispatcher:
                    st.plan_res.wanted_since, st.plan_res.asked_by)
             _timed(fn_ms, "withdrawals", self._withdraw_builds, jobs_by_id, st.plan_res.wanted,
                    {(c.job_id, c.shard_id) for c in st.plan_res.starts}, st.now, st.plan_res.wanted_since)
-        _timed(fn_ms, "failures", self._fail_unbuildable, jobs_by_id, st.plan_res.build_failed, st.now)
+        _timed(fn_ms, "failures", self._fail_unbuildable, jobs_by_id, st.plan_res.build_failed, st.now,
+               st.plan_res.blocked_reasons)
         _timed(fn_ms, "failures", self._fail_too_large, jobs_by_id, st.plan_res, st.now)
         self._note_pin_waits(jobs_by_id, st.plan_res.pin_waits, st.now)
 
