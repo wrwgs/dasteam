@@ -60,6 +60,28 @@ def _interpolate(val: Any, env_map: dict[str, str], *, strict: bool = True) -> A
     return val
 
 
+def parse_queue_only(raw: Any, source: str) -> list[str]:
+    """Validate `[hooks]` in a `queue.toml` and return its `queue_only` command prefixes."""
+    if raw is None:
+        return []
+    if not isinstance(raw, dict):
+        raise UsageError(f"{source}: [hooks] must be a table")
+    unknown = sorted(set(raw) - {"queue_only"})
+    if unknown:
+        raise UsageError(f"{source}: [hooks] unknown key(s) {', '.join(unknown)} (allowed: queue_only)")
+    items = raw.get("queue_only")
+    if items is None:
+        return []
+    if not isinstance(items, list):
+        raise UsageError(f"{source}: [hooks] queue_only must be a list of non-empty strings")
+    out: list[str] = []
+    for i, entry in enumerate(items):
+        if not isinstance(entry, str) or not entry.strip():
+            raise UsageError(f"{source}: [hooks] queue_only[{i}] must be a non-empty string")
+        out.append(entry.strip())
+    return out
+
+
 class QueueGraph:
     """Loaded `queue.toml` capable of compiling recipes/nodes into a Job Manifest."""
 
@@ -77,6 +99,7 @@ class QueueGraph:
         self.recipes: dict[str, dict[str, Any]] = dict(raw.get("recipes") or {})
         # Checked for every shard submitted under this file (`queue submit`, `queue run`).
         self.submit_rules: list[SubmitRule] = parse_submit_rules(raw.get("submit"), str(self.path))
+        self.queue_only: list[str] = parse_queue_only(raw.get("hooks"), str(self.path))
         self.repositories: dict[str, str] = self._parse_repositories(raw.get("repositories"))
         # The file of the workspace's tree that names the commit a second repository must be at.
         self.repository_pins: dict[str, str] = {

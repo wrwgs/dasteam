@@ -18,6 +18,7 @@ from .adapters.compaction_hook import COMPACTION_HOOK_CLIS, run_compaction_hook_
 from .adapters.install import install_cli_integrations
 from .adapters.limits import reply_line
 from .adapters.md_files_hook import MD_HOOK_CLIS, run_md_files_hook_cli
+from .adapters.queue_guard import QUEUE_GUARD_CLIS, run_queue_guard_cli
 from .adapters.rm_guard import run_rm_guard_cli
 from .adapters.stop_hook import run_stop_hook_cli
 from .adapters.subagent_guard import LAUNCH_TOOLS, run_guard_cli
@@ -137,6 +138,8 @@ def build_parser() -> StrictMetaParser:
     phr.add_argument("cli", choices=("claude",))
     phg = ph_sub.add_parser("subagent-guard", help="PreToolUse hook handler (a sub-agent has a brief and registers first)")
     phg.add_argument("cli", choices=tuple(LAUNCH_TOOLS))
+    phq = ph_sub.add_parser("queue-guard", help="PreToolUse hook handler (refuses queue-only commands outside a queue shard)")
+    phq.add_argument("cli", choices=QUEUE_GUARD_CLIS)
     phm = ph_sub.add_parser("md-files", help="PostToolUse hook handler (record .md files written or read)")
     phm.add_argument("cli", choices=MD_HOOK_CLIS)
     phc = ph_sub.add_parser("compact", help="SessionStart(compact) hook handler (restore member state)")
@@ -239,6 +242,8 @@ def run_cli(argv: list[str] | None = None) -> int:
         # Grok can import Claude's hook files. Let Grok's own dasteam hook handle its turns.
         if args.cli != "grok" and os.environ.get("GROK_HOOK_EVENT"):
             return 0
+        if args.hook_cmd == "queue-guard":
+            return run_queue_guard_cli(args.cli)
         try:
             config = load_config(home=args.home, url=args.url)
         except Exception:

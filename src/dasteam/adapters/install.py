@@ -30,6 +30,7 @@ from ..util import UsageError, atomic_write_text
 from .base import SUPPORTED_CLIS
 from .compaction_hook import COMPACTION_HOOK_CLIS
 from .md_files_hook import MD_HOOK_CLIS, md_files_command
+from .queue_guard import QUEUE_GUARD_CLIS, queue_guard_command
 from .subagent_guard import LAUNCH_TOOLS, guard_command
 
 LAUNCHERS: dict[str, tuple[str, str]] = {
@@ -346,6 +347,12 @@ def _install_hooks_json(
                                   hook_cmd=guard_command(bin_cmd, cli), matcher="*")
         statuses.append(guard)
         actions.append(f"{cli} sub-agent guard {guard} in {hooks_p}")
+    if cli in QUEUE_GUARD_CLIS:
+        qmatcher = "Bash" if cli == "claude" else "*"
+        qguard = _upsert_stop_hook(_child(hooks, "PreToolUse", list, hooks_p), cli=cli, event="queue-guard",
+                                   hook_cmd=queue_guard_command(bin_cmd, cli), matcher=qmatcher)
+        statuses.append(qguard)
+        actions.append(f"{cli} queue-only guard {qguard} in {hooks_p}")
     if cli in MD_HOOK_CLIS:
         md_matcher = "Write|Edit|Read" if cli == "claude" else "*"
         md_status = _upsert_stop_hook(_child(hooks, "PostToolUse", list, hooks_p), cli=cli, event="md-files",
@@ -459,6 +466,13 @@ def _upsert_agy_hook(hooks_p: Path, bin_cmd: str, *, dry_run: bool = False) -> l
         hook_cmd=guard_command(bin_cmd, "agy"),
         matcher="*",
     )
+    qguard_status = _upsert_stop_hook(
+        _child(_child(cfg, "dasteam-queue", dict, hooks_p), "PreToolUse", list, hooks_p),
+        cli="agy",
+        event="queue-guard",
+        hook_cmd=queue_guard_command(bin_cmd, "agy"),
+        matcher="run_command",
+    )
     post_status = _upsert_stop_hook(
         _child(sub_group, "PostToolUse", list, hooks_p),
         cli="agy",
@@ -473,13 +487,14 @@ def _upsert_agy_hook(hooks_p: Path, bin_cmd: str, *, dry_run: bool = False) -> l
     )
 
     actions = []
-    if any(st != "unchanged" for st in (stop_status, start_status, guard_status, post_status, compact_status)) and not dry_run:
+    if any(st != "unchanged" for st in (stop_status, start_status, guard_status, qguard_status, post_status, compact_status)) and not dry_run:
         actions = _write_json_preserving_symlink(hooks_p, cfg)
     return [
         *actions,
         f"agy Stop hook {stop_status} in {hooks_p}",
         f"agy SessionStart hook {start_status} in {hooks_p}",
         f"agy sub-agent guard {guard_status} in {hooks_p}",
+        f"agy queue-only guard {qguard_status} in {hooks_p}",
         f"agy PostToolUse subagent-stop hook {post_status} in {hooks_p}",
         f"agy PreInvocation compact hook {compact_status} in {hooks_p}",
     ]
