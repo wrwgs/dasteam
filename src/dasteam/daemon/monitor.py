@@ -1041,7 +1041,7 @@ class TeamMonitor:
                 ended_key = f"{key}:ended:{int(e['at'])}"
                 told.add(ended_key)
                 head = (f"{name}'s session on {r['host']} hung at its {e['limit_gib']:g} GiB memory limit, CLI included: "
-                        "its largest process was ended")
+                        "the largest process of its tool commands was ended")
                 fired.append(self._emit_alert(
                     kind=SESSION_MEMORY_KIND, dedup_key=ended_key, teams=[topic], agent=member, owner=name, mail_subject=head,
                     detail=f"{head} ({process(e)}; {e['signal']}). Do not start it again in the session: "
@@ -1060,7 +1060,7 @@ class TeamMonitor:
             if ts - over[key] < SESSION_MEMORY_S:
                 continue
             head = (f"{name}'s session on {r['host']} holds {r['mem_gib']:.1f} GiB of its {limit:g} GiB memory limit; "
-                    "at the limit it hangs, and its largest process is ended")
+                    "at the limit it hangs, and the largest process of its tool commands is ended")
             what = f" Largest process: {process(r['largest'])}." if r.get("largest") else ""
             fired.append(self._emit_alert(
                 kind=SESSION_MEMORY_KIND, dedup_key=key, teams=[topic], agent=member, owner=name, mail_subject=head,

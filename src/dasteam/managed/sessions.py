@@ -42,12 +42,13 @@ def session_limits(managed: Mapping[str, Any]) -> tuple[float | None, float | No
 
 class Relief:
     """Ends the largest process of each session that has sat at its memory limit for `FULL_S`: full at
-    every look, and throttled again since the look before. Never the CLI's own: when that is the
-    largest, the session is only reported. One process each time, then the clock starts again.
+    every look, and throttled again since the look before. Never the CLI or its own children (see
+    `session_cgroup.relieve`): when they hold the memory, the session is only reported. One process each
+    time, then the clock starts again.
 
     `look` adds to a session's row what it did, for the alert: `ended`, the processes ended in the last
-    `ENDED_SHOWN_S` (`session_cgroup.relieve`, with `at` and `limit_gib`), and `stuck`, the CLI's process
-    it left alone, while the session stays at the limit."""
+    `ENDED_SHOWN_S` (`session_cgroup.relieve`, with `at` and `limit_gib`), and `stuck`, the process
+    of the CLI it left alone, while the session stays at the limit."""
 
     def __init__(self, store: Any) -> None:
         self.store = store

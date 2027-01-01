@@ -30,6 +30,8 @@ SESSIONS_WEIGHT = 400
 ALERT_SHARE = 0.6
 # A session is at its limit from this share of it on (`held_gib`), while the kernel throttles it.
 FULL_SHARE = 0.9
+# What must be ended to make a difference, as a share of the limit, where the CLI's own children hold more.
+WORTH_SHARE = 0.05
 # How long a process has to exit after SIGTERM, before SIGKILL.
 TERM_GRACE_S = 10.0
 PROC = Path("/proc")
@@ -129,33 +131,46 @@ def _table(pids: list[int], proc: Path = PROC) -> dict[int, _Proc]:
     return out
 
 
-def _clis(procs: dict[int, _Proc], cli_pid: int | None, helpers: frozenset[str]) -> set[int]:
-    """Which of a session's processes are its CLI's, never to be ended: the pane's process (it leads a
-    session with a terminal, and its parent, tmux or sshd, is outside), the recorded CLI process
-    `cli_pid` with its ancestors, and the CLI's `helpers`, which run its tool commands. Where no
-    recorded process is there, a launcher may run the CLI as its child, so the pane's whole process
-    group counts. All of them when no CLI can be told."""
+def _clis(procs: dict[int, _Proc], cli_pid: int | None, helpers: frozenset[str]) -> tuple[set[int], set[int]]:
+    """Which of a session's processes are its CLI, and which may be ended.
+
+    The CLI: the pane's process (it leads a session with a terminal, and its parent, tmux or sshd, is
+    outside), the recorded CLI process `cli_pid` with its ancestors, and the CLI's `helpers`, which run
+    its tool commands. Where no recorded process is there, a launcher may run the CLI as its child, so
+    the pane's whole process group counts.
+
+    What a tool command started may be ended: the CLI's child it descends from is a shell or a helper,
+    or the process it descends from has lost its parent. Any other child of the CLI, such as a language
+    or MCP server, and what that started is the CLI's own. Nothing may be ended when no CLI can be told."""
     panes = {p for p, s in procs.items() if s.session == p and s.tty and s.parent not in procs}
     known = cli_pid is not None and cli_pid in procs
     if not panes and not known:
-        return set(procs)
-    keep = set(panes)
+        return set(procs), set()
+    cli = set(panes)
     pid = cli_pid if known else None
     while pid is not None and pid in procs:
-        keep.add(pid)
+        cli.add(pid)
         pid = procs[pid].parent
     if not known:
-        keep |= {p for p, s in procs.items() if s.group in panes}
-    look = list(keep) if helpers else []
+        cli |= {p for p, s in procs.items() if s.group in panes}
+    helping: set[int] = set()
+    look = list(cli) if helpers else []
     while look:
         parent = look.pop()
         for p, s in procs.items():
-            if s.parent == parent and p not in keep:
+            if s.parent == parent and p not in cli:
                 if s.name in helpers:
-                    keep.add(p)
+                    helping.add(p)
                 elif s.name in SHELLS:
                     look.append(p)
-    return keep
+    endable = set()
+    for p in procs.keys() - cli - helping:
+        first = p  # the process it descends from that the CLI started, or that has lost its parent
+        while procs[first].parent in procs and procs[first].parent not in cli:
+            first = procs[first].parent
+        if procs[first].parent not in procs or (first != p and (first in helping or procs[first].name in SHELLS)):
+            endable.add(p)
+    return cli | helping, endable
 
 
 def _end(pid: int, cg: Path, grace_s: float = TERM_GRACE_S) -> str | None:
@@ -185,9 +200,11 @@ def _end(pid: int, cg: Path, grace_s: float = TERM_GRACE_S) -> str | None:
 
 def relieve(name: str, *, cli_pid: int | None, helpers: frozenset[str] = frozenset(),
             mount: Path | None = None) -> dict[str, Any] | None:
-    """End the largest process of the session cgroup `name` (`<topic>.<member>`) and return it as
-    `_largest` does, with the `signal` it took; `signal` None when it is the CLI's (`_clis`) and so was
-    left alone. None when nothing was found, or it ended by itself. Raises OSError when it cannot."""
+    """End the largest process of the session cgroup `name` (`<topic>.<member>`) that may be ended
+    (`_clis`) and return it as `_largest` does, with the `signal` it took. Nothing is ended, and the
+    largest process is returned with `signal` None, when that is the CLI, or when it is the CLI's own
+    child and no other process holds `WORTH_SHARE` of the limit. None when nothing was found, or it
+    ended by itself. Raises OSError when it cannot be ended."""
     top = _top(mount or containment.CGROUP_MOUNT)
     if top is None:
         return None
@@ -196,10 +213,19 @@ def relieve(name: str, *, cli_pid: int | None, helpers: frozenset[str] = frozens
     big = _largest(pids)
     if big is None:
         return None
-    if big["pid"] in _clis(_table(pids), cli_pid, helpers):
-        return {**big, "signal": None}
+    cli, endable = _clis(_table(pids), cli_pid, helpers)
+    if big["pid"] not in endable:
+        next_big = _largest(sorted(endable))
+        if big["pid"] in cli or next_big is None or next_big["gib"] < WORTH_SHARE * _high_gib(cg):
+            return {**big, "signal": None}
+        big = next_big
     took = _end(big["pid"], cg)
     return {**big, "signal": took} if took else None
+
+
+def _high_gib(cg: Path) -> float:
+    high = (cg / "memory.high").read_text(encoding="utf-8").strip()
+    return 0.0 if high == "max" else int(high) / containment.GIB
 
 
 def _pids(cg: Path) -> list[int]:

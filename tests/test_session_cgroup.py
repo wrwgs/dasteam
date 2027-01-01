@@ -146,23 +146,26 @@ class TestRelief(unittest.TestCase):
 
     def test_the_clis_own_processes(self) -> None:
         none: frozenset[str] = frozenset()
-        # tmux or sshd (1) -> the CLI (10) -> a tool's shell (20, a session of its own) -> lean (21); an orphan (30).
+        # tmux or sshd (1) -> the CLI (10) -> a tool's shell (20, a session of its own) -> lean (21); an
+        # orphan (30) and its child (31); an MCP server (40) and what it started (41).
         claude = self.table((10, 1, 10, 10, 5, "claude"), (20, 10, 20, 20, 0, "zsh"), (21, 20, 20, 20, 0, "lean"),
-                            (30, 1, 30, 30, 0, "server"))
-        self.assertEqual(session_cgroup._clis(claude, 10, none), {10})
-        self.assertEqual(session_cgroup._clis(claude, None, none), {10})
-        self.assertEqual(session_cgroup._clis(claude, 999, none), {10})  # the recorded one is gone
-        # A launcher (10) that runs the CLI (11) as its child; a tool (12) is in the same process group.
-        agy = self.table((10, 1, 10, 10, 5, "agent-dispatch"), (11, 10, 10, 10, 5, "agy"), (12, 11, 10, 10, 5, "lean"))
-        self.assertEqual(session_cgroup._clis(agy, 11, none), {10, 11})
-        self.assertEqual(session_cgroup._clis(agy, None, none), {10, 11, 12})  # which one is the CLI is not known
-        # The CLI's helper (12), which runs its tool commands, but not a tool that has its name (14).
+                            (30, 1, 30, 30, 0, "server"), (31, 30, 30, 30, 0, "worker"),
+                            (40, 10, 40, 40, 0, "mcp"), (41, 40, 40, 40, 0, "sh"), (42, 41, 40, 40, 0, "node"))
+        for recorded in (10, None, 999):  # 999: the recorded one is gone
+            self.assertEqual(session_cgroup._clis(claude, recorded, none), ({10}, {21, 30, 31}), recorded)
+        # A launcher (10) that runs the CLI (11) as its child; a tool (13) is in the same process group.
+        agy = self.table((10, 1, 10, 10, 5, "agent-dispatch"), (11, 10, 10, 10, 5, "agy"), (12, 11, 10, 10, 5, "bash"),
+                         (13, 12, 10, 10, 5, "lake"))
+        self.assertEqual(session_cgroup._clis(agy, 11, none), ({10, 11}, {13}))
+        self.assertEqual(session_cgroup._clis(agy, None, none), ({10, 11, 12, 13}, set()))  # which is the CLI is not known
+        # The CLI's helper (12) runs its tool commands, with a shell (13 -> 14) or without (15).
         grok = self.table((10, 1, 10, 10, 5, "grok"), (11, 10, 11, 11, 0, "sh"), (12, 11, 11, 11, 0, "node"),
-                          (13, 12, 13, 13, 0, "sh"), (14, 13, 13, 13, 0, "node"))
-        self.assertEqual(session_cgroup._clis(grok, 10, frozenset({"node"})), {10, 12})
+                          (13, 12, 13, 13, 0, "sh"), (14, 13, 13, 13, 0, "node"), (15, 12, 15, 15, 0, "lean"))
+        cli, endable = session_cgroup._clis(grok, 10, frozenset({"node"}))
+        self.assertEqual((cli, endable), ({10, 12}, {13, 14, 15}))
         # No pane and no recorded process: nothing may be ended.
         left = self.table((30, 1, 30, 30, 0, "server"))
-        self.assertEqual(session_cgroup._clis(left, None, none), {30})
+        self.assertEqual(session_cgroup._clis(left, None, none), ({30}, set()))
 
     def test_reading_the_process_table(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -185,28 +188,37 @@ class TestRelief(unittest.TestCase):
                     self.assertEqual(session_cgroup._end(p.pid, cg, 0.5), want)
                     self.assertEqual(p.wait(10), -getattr(signal, want))
 
-    def relieve(self, largest: int) -> tuple[dict[str, Any] | None, mock.Mock]:
+    def relieve(self, **gib: float) -> tuple[int, str | None]:
+        """What is ended in an agy session at 12 GiB, its processes this large, by pid."""
+        names = {"agy": 10, "language_server": 11, "bash": 20, "lake": 21}
+        procs = self.table((10, 1, 10, 10, 5, "agy"), (11, 10, 11, 11, 0, "language_server"), (20, 10, 20, 20, 0, "bash"),
+                           (21, 20, 20, 20, 0, "lake"))
+        sizes = {names[n]: g for n, g in gib.items()}
+
+        def largest(pids: list[int]) -> dict[str, Any] | None:
+            return max(({"pid": p, "gib": sizes.get(p, 0.01)} for p in pids), key=lambda b: b["gib"], default=None)
+
         with tempfile.TemporaryDirectory() as tmp:
             tree = FakeCgroups(Path(tmp), "init")
             tree.set_up()
             with tree.kernel():
-                session_cgroup.enter("t", "Ada", mount=Path(tmp))
-            big = {"pid": largest, "command": "x", "cwd": "/w", "gib": 9.0}
-            procs = self.table((10, 1, 10, 10, 5, "claude"), (20, 10, 20, 20, 0, "lean"))
-            with tree.kernel(), mock.patch.object(session_cgroup, "_largest", return_value=big), \
+                cg = session_cgroup.enter("t", "Ada", mem_high_gib=12, mount=Path(tmp))
+            assert cg is not None
+            tree._write(cg / "cgroup.procs", "10\n11\n20\n21\n")
+            tree.own = Path(tmp) / "init"
+            with tree.kernel(), mock.patch.object(session_cgroup, "_largest", side_effect=largest), \
                     mock.patch.object(session_cgroup, "_table", return_value=procs), \
                     mock.patch.object(session_cgroup, "_end", return_value="SIGTERM") as end:
-                return session_cgroup.relieve("t.Ada", cli_pid=10, mount=Path(tmp)), end
+                done = session_cgroup.relieve("t.Ada", cli_pid=10, mount=Path(tmp))
+        assert done is not None
+        self.assertEqual(end.call_count, done["signal"] is not None)
+        return done["pid"], done["signal"]
 
-    def test_the_cli_is_left_alone(self) -> None:
-        done, end = self.relieve(20)
-        assert done is not None
-        self.assertEqual((done["pid"], done["signal"]), (20, "SIGTERM"))
-        end.assert_called_once()
-        done, end = self.relieve(10)
-        assert done is not None
-        self.assertEqual((done["pid"], done["signal"]), (10, None))
-        end.assert_not_called()
+    def test_a_tools_process_is_ended_never_the_clis_own(self) -> None:
+        self.assertEqual(self.relieve(agy=1, language_server=2, lake=9), (21, "SIGTERM"))
+        self.assertEqual(self.relieve(agy=1, language_server=8, lake=6), (21, "SIGTERM"))  # not the larger server
+        self.assertEqual(self.relieve(agy=1, language_server=11), (11, None))  # no tool worth ending
+        self.assertEqual(self.relieve(agy=7, lake=5), (10, None))  # the CLI itself is the largest
 
 
 class TestPublished(unittest.TestCase):
