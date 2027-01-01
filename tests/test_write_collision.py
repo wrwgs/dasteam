@@ -14,9 +14,10 @@ from typing import Any
 
 from dasteam.config import QueueConfig
 from dasteam.queue.dispatcher import COLLISION_REQUEUES
+from dasteam.queue.manifest import validate_manifest
 from dasteam.queue.scheduler import collided_paths
-from test_job_placement import commit_of
-from test_plan_estimates import FakeWorker, Harness, X_RECEIPT, x_shard
+from test_job_placement import commit_of, with_commit
+from test_plan_estimates import FakeWorker, Harness, QUEUE, X_RECEIPT, x_shard
 
 SHARED = "ir/.lake"
 
@@ -102,6 +103,60 @@ class TestCollision(unittest.TestCase):
                 self.setUp()
                 job = self.run_job(shards, lambda sid, n, r=receipt: (2, r if sid == "move" else X_RECEIPT))
                 self.assertEqual((job["state"], self.collisions()), ("failed", []))
+
+    def test_paths_propagate_to_every_beside_shard_regardless_of_kind_or_writes(self) -> None:
+        # Two idempotent task shards with no declared writes (like source & overwrites in 1231-164107-3a47):
+        # after source collides, overwrites also gets the collided path and they no longer overlap.
+        shards = [x_shard("source", idempotent=True), x_shard("overwrites", idempotent=True)]
+        job = self.run_job(
+            shards,
+            lambda sid, n: (6, X_RECEIPT) if sid == "overwrites" else (1, self.refused if n == 0 else X_RECEIPT),
+        )
+        rows = {s["shard_id"]: s for s in job["shards"]}
+        self.assertEqual((job["state"], rows["source"]["attempts"], rows["overwrites"]["attempts"]), ("done", 2, 1))
+        self.assertEqual([(e["paths"], e["beside"], e["requeued"]) for e in self.collisions()],
+                         [([f"self/{SHARED}"], ["overwrites"], True)])
+        order = [(e["ev"], e["shard"]) for e in self.h.events()
+                 if e["ev"] in ("start", "end") and e["shard"] in ("source", "overwrites")]
+        self.assertEqual(order[-3:], [("end", "overwrites"), ("start", "source"), ("end", "source")])
+
+    def test_cross_job_collision_on_shared_checkout(self) -> None:
+        # Two jobs sharing the same checkout on w1, plus an unrelated job with a different commit/checkout.
+        self.h.workers["w1"] = FakeWorker(
+            self.h.store, "w1",
+            lambda sid, n: (6, X_RECEIPT) if sid == "other" else (1, self.refused if (sid, n) == ("build-support", 0) else X_RECEIPT),
+        )
+        self.h.workers["w1"].tick()
+        qcfg = self.h.cfg.queue_config(QUEUE)
+        base_commit = commit_of(self.h.ws)
+        for jid, tree, shard in (
+            ("j-a", "tree-shared", x_shard("other", idempotent=True)),
+            ("j-c", "tree-different", x_shard("unrelated", idempotent=True)),
+            ("j-b", "tree-shared", x_shard("build-support", idempotent=True)),
+        ):
+            manifest, _ = validate_manifest({"workspace": str(self.h.ws), "shards": [shard]},
+                                            base_dir=self.h.ws, queue_cfg=qcfg)
+            manifest = with_commit(manifest, self.h.ws)
+            manifest["source"] = {**base_commit, "tree": tree}
+            self.h.store.submit_job(job_id=jid, queue_name=QUEUE, who="alice", team="default",
+                                    prio="medium", label=jid, manifest=manifest)
+        for _ in range(30):
+            self.h.tick()
+        ja = self.h.store.get_job("j-a")
+        jb = self.h.store.get_job("j-b")
+        jc = self.h.store.get_job("j-c")
+        assert ja is not None and jb is not None and jc is not None
+        self.assertEqual((ja["state"], jb["state"], jc["state"]), ("done", "done", "done"))
+        colls = self.collisions()
+        self.assertEqual(len(colls), 1)
+        self.assertEqual(colls[0]["job"], "j-b")
+        self.assertEqual(colls[0]["shard"], "build-support")
+        self.assertEqual(colls[0]["beside"], ["j-a/other"])
+        self.assertEqual(colls[0]["requeued"], True)
+        # j-b's retry waited for j-a/other to finish.
+        order = [(e["ev"], e["job"], e["shard"]) for e in self.h.events()
+                 if e["ev"] in ("start", "end") and (e["job"], e["shard"]) in (("j-a", "other"), ("j-b", "build-support"))]
+        self.assertEqual(order[-3:], [("end", "j-a", "other"), ("start", "j-b", "build-support"), ("end", "j-b", "build-support")])
 
 
 class TestCollidedPaths(unittest.TestCase):

@@ -11,6 +11,7 @@ import math
 import os
 import re
 import resource
+import shutil
 import signal
 import stat
 import subprocess
@@ -327,6 +328,12 @@ def run_gate(argv: list[str]) -> int:
         env["QUEUE_WHO"] = str(spec["who"])
     for k, v in (spec.get("env") or {}).items():
         env[str(k)] = str(v)
+    if not env.get("TMPDIR") and spec.get("log_path"):
+        # Set TMPDIR to an attempt-local scratch dir (beside .log and .out, not inside QUEUE_OUT)
+        # when unset or empty, so commands expanding "$TMPDIR/..." do not target "/...".
+        tmp_dir = Path(str(spec["log_path"])).with_suffix(".tmp")
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        env["TMPDIR"] = str(tmp_dir)
     env.pop(rewrite.SOURCE_TREE_ENV, None)
     if source_tree is not None:
         env[rewrite.SOURCE_TREE_ENV] = source_tree
@@ -881,6 +888,7 @@ def run_attempt(token_path: str | Path) -> int:
         unit_oom, oom_killed = backend.unit_oom_events(unit)
         cgroup_peak_gib = backend.unit_memory_peak_gib(unit)
         backend.cleanup_unit(unit)
+        shutil.rmtree(log_path.with_suffix(".tmp"), ignore_errors=True)
         reap_end_at = now_ts()
         if oom_killed and exit_code != 0 and not timed_out:
             cap_gib = float(spec["cap_gib"]) if spec.get("cap_gib") is not None else None

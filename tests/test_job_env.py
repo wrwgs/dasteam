@@ -94,6 +94,28 @@ class TestRunnerJobEnv(unittest.TestCase):
             self.assertNotIn(var, job_env)
         self.assertEqual(job_env["QUEUE_WHO"], "Alice")
 
+    def test_tmpdir_defaults_to_attempt_scratch_dir_when_unset_or_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            base_env = {k: v for k, v in os.environ.items() if k != "TMPDIR"}
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                job_env = self.run_job(root, who="Alice")
+            expected = root / "log.tmp"
+            self.assertEqual(job_env["TMPDIR"], str(expected))
+            self.assertFalse(expected.exists())
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with mock.patch.dict(os.environ, {"TMPDIR": ""}):
+                job_env = self.run_job(root, who="Alice")
+            self.assertEqual(job_env["TMPDIR"], str(root / "log.tmp"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            custom = root / "custom-tmp"
+            custom.mkdir()
+            with mock.patch.dict(os.environ, {"TMPDIR": str(custom)}):
+                job_env = self.run_job(root, who="Alice")
+            self.assertEqual(job_env["TMPDIR"], str(custom))
+
     def test_explicit_job_env_is_applied_last(self) -> None:
         explicit = {"CODEX_THREAD_ID": "mine", "QUEUE_WHO": "Bob"}
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, AGENT_ENV):
