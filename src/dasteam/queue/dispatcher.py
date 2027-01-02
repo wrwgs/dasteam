@@ -35,13 +35,13 @@ from . import source
 from .bell import Bell, dispatcher_bell, ring, worker_bell
 from .runstore import RunStoreError, RunStoreWriter, rebuild_owed, runs_path
 from ..platform import singleton
-from ..platform.containment import CPU_CONTENTION_KEYS, CPU_MAX_PERIOD_US, MEM_STALL_KEYS
+from ..platform.containment import CPU_CONTENTION_KEYS, CPU_MAX_PERIOD_US, MEM_STALL_KEYS, CgroupV2Backend
 from ..platform.metrics import boot_id, memory_sum_words
 from ..store.client import RemoteStore
 from ..store.common import SHARD_HISTORY_WINDOW_S
 from ..store.db import LocalStore
 from ..util import StoreBusy, atomic_write_text, day_start, fmt_ts, host_name, now_ts
-from . import archive, attempt_files, results
+from . import archive, attempt_files, blocked, results
 from .build_estimates import TIMEOUT_FACTOR, inputs_of, is_build
 from .estimator import Estimator
 from .scheduler import (
@@ -91,6 +91,7 @@ from .scheduler import (
     mem_model_summary,
     running_charge,
     run_host,
+    runs_again,
     planning_spec,
     shard_mem_cap_gib,
     shard_specs,
@@ -364,6 +365,9 @@ class TickState:
     # preempted (their wait is `preempted`, not the plan's).
     worker_preempted: set[str] = field(default_factory=set)
     preempted_keys: set[tuple[str, str]] = field(default_factory=set)
+    # Of the shards to run again, the doubt runs killed past their reservation (`_note_doubt_kill`): this
+    # tick's history does not hold the kill yet, so they are planned from the next tick on.
+    doubt_killed: set[tuple[str, str]] = field(default_factory=set)
     # By shard, the worker of each that ran when the tick began (`Dispatcher._was_alone`).
     ran_on: dict[tuple[str, str], str] = field(default_factory=dict)
     # Delivered work credited this tick, by worker: [rated_s, unrated_s] (see delivered.py).
@@ -557,6 +561,9 @@ class Dispatcher:
         self._published_at: dict[str, float] = {}
         self._lost_since: dict[tuple[str, str], float] = {}
         self._preemptions: dict[tuple[str, str], int] = {}
+        # How often each shard's doubt run was killed past its reservation and run again, at most
+        # `max_attempts` times. In memory, while the job is active: a restart starts the count again.
+        self._doubt_kills: dict[tuple[str, str], int] = {}
         # By job, the checkouts found broken while its shards brought their writes back, as
         # `(shard, worker, checkout)`: what bounds the runs again (`BROKEN_CHECKOUT_REQUEUES`,
         # `BROKEN_CHECKOUTS_PER_HOST`). In memory: a dispatcher restart starts the count again.
@@ -1185,6 +1192,8 @@ class Dispatcher:
         attempt_n = int(sh_row["attempts"]) + 1
         token = f"{job['id']}-{cand.shard_id}-{attempt_n}-{uuid.uuid4().hex[:6]}"
         cap_gib = shard_mem_cap_gib(cand.peak_gib, cand.spec.get("mem_cap_gib"), self.qcfg)
+        if cand.est is not None and cand.est.doubt_cap_gib is not None:
+            cap_gib = min(cap_gib, cand.est.doubt_cap_gib)
         shard_env = self._build_shard_env(job, cand, attempt_n, token)
         # Its timeout there, fixed now and recorded on the attempt (`speed.py`).
         timeout = self._attempt_timeout(cand.spec, worker_name, 1.0 if cand.est is None else cand.est.cpu_stretch,
@@ -2652,6 +2661,11 @@ class Dispatcher:
             **self._standards(st.history, sr.spec),
         ))
 
+        if ((cap_killed or (unit_oom and oom_killed and rc != 0 and not rec.get("timed_out")))
+                and not (jr.cancel_all or sr.sid in jr.cancel_shards)
+                and self._doubt_again(st, jr, sr, rec, wall_s, peak_gib, mean_cores, times)):
+            return
+
         if cap_killed:
             self.events.event(
                 "kill", st.now, reason="cap", worker=sr.wname, job=jr.job["id"], shard=sr.sid, attempt=sr.att_n,
@@ -2755,9 +2769,15 @@ class Dispatcher:
         )
         is_queue_oom = host_oom and not timed_out
         alone = host_oom and self._was_alone(st, sr.key)
-        own = alone and self._own_size(sr.wname, peak_gib, st.now)
-        if is_queue_oom and bool(sr.spec.get("idempotent")) and self._preemptions.get(sr.key, 0) < self.qcfg.max_preemptions:
-            self._preemptions[sr.key] = self._preemptions.get(sr.key, 0) + 1
+        outgrew = host_oom and sr.est.outgrew_doubt(peak_gib)
+        own = outgrew or (alone and self._own_size(sr.wname, peak_gib, st.now))
+        doubt_again = is_queue_oom and outgrew and self._may_doubt_again(sr.key, sr.spec)
+        if doubt_again or (is_queue_oom and bool(sr.spec.get("idempotent"))
+                           and self._preemptions.get(sr.key, 0) < self.qcfg.max_preemptions):
+            if doubt_again:
+                self._note_doubt_kill(st, sr.key, sr.att_n, sr.wname, sr.est, peak_gib)
+            else:
+                self._preemptions[sr.key] = self._preemptions.get(sr.key, 0) + 1
             st.worker_preempted.add(sr.wname)
             st.preempted_keys.add(sr.key)
             self._note_reached(sr.key, sr.spec, peak_gib)
@@ -2887,6 +2907,9 @@ class Dispatcher:
             # A timeout's kill: the timeout it had there (`speed.AttemptTimeout`), both numbers.
             **({"timeout": sr.sh.get("attempt_timeout")} if timed_out else {}),
         )
+        if self._doubt_kills.pop(sr.key, None) and final_sh_state == "done":
+            self.estimator.outcomes.doubt("passed", sr.key, sr.att_n, sr.wname, st.now, mem_gib=peak_gib,
+                                          bound_gib=sr.est.reserved_gib)
         self.estimator.on_end((jr.job["id"], sr.sid), sr.att_n, state=final_sh_state, wall_s=wall_s,
                           mem_mean_gib=rec.get("mean_gib"), mem_peak_gib=peak_gib, cores=mean_cores, now=st.now)
         self._log_series(st.now, jr.job, sr.sh, sr.spec, sr.att_n, rec, worker=sr.wname, rc=reported_rc,
@@ -2966,6 +2989,12 @@ class Dispatcher:
             sid = str(spec.get("instance_of") or spec["id"])
             noted[sid] = sorted({*noted.get(sid, []), *paths})
             target_job["collided_writes"] = noted
+        self._run_again(st, jr, sr)
+        return True
+
+    def _run_again(self, st: TickState, jr: _JobRec, sr: _ShardRec) -> None:
+        """Queue the shard of an ended attempt again, without a failure. An instance row ends instead,
+        and its build's row on that host goes: the plan asks for it again where it needs it."""
         row = self._build_row(jr.job, sr.sid, None, sr.wname, st.now)
         if row is not None:
             jr.build_updates.append(row)
@@ -2981,6 +3010,49 @@ class Dispatcher:
         })
         self._live_units.pop(sr.key, None)
         self._lost_since.pop(sr.key, None)
+
+    def _may_doubt_again(self, key: tuple[str, str], spec: dict[str, Any]) -> bool:
+        return runs_again(spec) and self._doubt_kills.get(key, 0) < self.qcfg.max_attempts
+
+    def _note_doubt_kill(self, st: TickState, key: tuple[str, str], attempt: int, worker: str, est: PlanEstimate,
+                         gib: float) -> None:
+        """A doubt run was killed past its reservation, having reached `gib`, and runs again."""
+        self._doubt_kills[key] = self._doubt_kills.get(key, 0) + 1
+        st.doubt_killed.add(key)
+        self._tick_again = True  # the next tick plans it
+        self.estimator.outcomes.doubt("kill", key, attempt, worker, st.now, mem_gib=gib, bound_gib=est.reserved_gib,
+                                      cap_gib=float(est.doubt_cap_gib or 0.0))
+
+    def _doubt_again(self, st: TickState, jr: _JobRec, sr: _ShardRec, rec: dict[str, Any], wall_s: float,
+                     peak_gib: float, mean_cores: float, times: dict[str, Any]) -> bool:
+        """Whether the attempt killed at its memory cap is run again because that cap was a doubt run's
+        (`PlanEstimate.doubted`), below the one the shard has otherwise: the low reservation was the
+        queue's guess, so the kill is no failure of the shard. Its run is recorded as killed at its
+        own limit, so its command is not young any more and reserves as ever from the next tick on."""
+        cap = st.history.mem_cap_gib(sr.spec["key_exact"], sr.spec["key_family"], sr.spec.get("mem_cap_gib"))
+        if sr.est.doubt_cap_gib is None or sr.cap_gib >= cap or not self._may_doubt_again(sr.key, sr.spec):
+            return False
+        again_gib = max(peak_gib, sr.est.cautious_gib or 0.0)
+        why = f"doubt:{sr.cap_gib:.1f}:{again_gib:.1f}"
+        self.events.event(
+            "kill", st.now, reason="doubt_cap", requeued=True, detail=blocked.describe(why)[1], worker=sr.wname,
+            job=jr.job["id"], shard=sr.sid, attempt=sr.att_n, who=jr.job["who"], mem_gib=round(peak_gib, 2),
+            cap_gib=round(sr.cap_gib, 2), bound_gib=round(sr.bound_gib, 2), cautious_gib=round(again_gib, 2),
+            ran_s=round(wall_s, 1), times=times, **self._memory_fields(rec), **self._workload_fields(sr.spec),
+        )
+        self._record_shard_history(sr.spec, sr.wname, sr.est,
+            anon_gib=peak_gib, memory_v1=rec.get("memory_v1"),
+            mean_cores=max(mean_cores, float(sr.spec["cores"])),
+            wall_s=wall_s,
+            exit_code=MEMORY_KILL_EXIT,
+            typ_gib=sr.typical_gib,
+            censored=True,
+        )
+        self._note_doubt_kill(st, sr.key, sr.att_n, sr.wname, sr.est, peak_gib)
+        self._run_again(st, jr, sr)
+        if sr.sh["state"] == "ready":
+            sr.sh["blocked_why"] = why
+            jr.shard_updates[-1]["blocked_why"] = why
         return True
 
     def _note_collided_writes(self, jobs: list[dict[str, Any]]) -> None:
@@ -3450,9 +3522,10 @@ class Dispatcher:
                         st.next_runs[wname].pop(vtok, None)
             ran_s = max(1.0, st.now - float(victim["started_at"]))
             alone = self._was_alone(st, vkey)
+            vest = self._start_est.get(vkey)
+            outgrew = vest is not None and vest[1].outgrew_doubt(float(victim["mem_gib"]))
             if vspec:
                 self._note_reached(vkey, vspec, float(victim["mem_gib"]))
-                vest = self._start_est.get(vkey)
                 self._record_shard_history(vspec, wname, None if vest is None else vest[1],
                     anon_gib=float(victim["mem_gib"]),
                     mean_cores=float(vspec.get("cores", 1.0)),
@@ -3460,9 +3533,10 @@ class Dispatcher:
                     exit_code=MEMORY_KILL_EXIT,
                     typ_gib=victim["typical_gib"],
                     censored=True,
-                    host_pressure=not (alone and self._own_size(wname, float(victim["mem_gib"]), st.now)),
+                    host_pressure=not (outgrew or (alone and self._own_size(wname, float(victim["mem_gib"]), st.now))),
                 )
-            can_requeue = (
+            doubt_again = outgrew and self._may_doubt_again(vkey, vspec)
+            can_requeue = doubt_again or (
                 bool(vspec.get("idempotent"))
                 and self._preemptions.get(vkey, 0) < self.qcfg.max_preemptions
             )
@@ -3474,7 +3548,11 @@ class Dispatcher:
                     **self._build_completion_fields(vspec, {}, success=False),
                 }
             if can_requeue:
-                self._preemptions[vkey] = self._preemptions.get(vkey, 0) + 1
+                if doubt_again:
+                    assert vest is not None
+                    self._note_doubt_kill(st, vkey, vest[0], wname, vest[1], float(victim["mem_gib"]))
+                else:
+                    self._preemptions[vkey] = self._preemptions.get(vkey, 0) + 1
                 st.preempted_keys.add(vkey)
                 if vtok:
                     self._pending_remote_kills[vkey] = (wname, vtok)
@@ -3569,6 +3647,9 @@ class Dispatcher:
             if cand.tree == "host" and machine in st.tree_jobs:
                 st.tree_jobs[machine].add(j["id"])
             self.estimator.started(key, attempt_n, machine, predicted)
+            if cand.est is not None and cand.est.doubt_cap_gib is not None:
+                self.estimator.outcomes.doubt("start", key, attempt_n, machine, st.now, bound_gib=cand.est.reserved_gib,
+                                              cap_gib=spec_run["cap_gib"], cautious_gib=float(cand.est.cautious_gib or 0.0))
             st.accounts.aged_dispatches += 1
             st.started_n += 1
         self._refused_starts = refused
@@ -3624,6 +3705,7 @@ class Dispatcher:
                     max_starts=int(w_ms) if w_ms is not None else self.qcfg.start_limit(),
                     capabilities=st.worker_caps[wname],
                     only=frozenset(wstate.get("only") or ()),
+                    mem_capped=wstate.get("containment") == CgroupV2Backend.name,
                 )
             )
         return worker_views
@@ -3644,9 +3726,10 @@ class Dispatcher:
         self._note_held(st.active_jobs, st.worker_states)
         active = {j["id"] for j in st.active_jobs}
         self._reached = {k: gib for k, gib in self._reached.items() if k[0] in active}
+        self._doubt_kills = {k: n for k, n in self._doubt_kills.items() if k[0] in active}
         same_key_held = _timed(fn_ms, "shared_builds", self._shared_builds, st.active_jobs, st.online_workers, st.now)
         st.plan_jobs = st.active_jobs
-        withheld = set(self._pending_remote_kills) | same_key_held
+        withheld = set(self._pending_remote_kills) | st.doubt_killed | same_key_held
         if withheld:
             st.plan_jobs = []
             for j in st.active_jobs:
@@ -3656,7 +3739,7 @@ class Dispatcher:
                     st.plan_jobs.append(j_copy)
                 else:
                     st.plan_jobs.append(j)
-            st.preempted_keys.update(self._pending_remote_kills.keys())
+            st.preempted_keys.update(self._pending_remote_kills.keys(), st.doubt_killed)
         # The tick plans on one source per predictor (`Estimator.prepare`).
         st.est_stats = {}
         plan_attempts = {(j["id"], s["shard_id"]): int(s["attempts"]) + 1 for j in st.plan_jobs for s in j["shards"]}

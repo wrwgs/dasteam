@@ -74,6 +74,17 @@ So a kill at its own limit widens its key's reservation (and ends its order-stat
 
 A declared `mem_gib` caps a measured estimate and replaces a guessed one; it never raises a measured one.
 
+### A command with few runs
+
+The bound of a command without runs comes from the spread of all commands, and is then often most of a machine. Where the machine's kernel holds each shard to a memory cap of its own (`containment` `cgroupv2`), such a shard gets the benefit of the doubt: it starts as a **doubt run** on a low reservation, and is killed when it goes out of range (`PlanEstimate.doubted`, `History.doubt_size_gib`).
+
+- **Which.** Its memory key is young: fewer than 5 scored runs, none killed at its own limit in the last 50, and no bound of its command or family caps it. It has no declared `mem_gib`, and may be run again: a build, or `idempotent`.
+- **Reservation.** Without a run, the 90th percentile of the last 200 runs of its kind (builds, or other shards; of all when fewer than 20 are of that kind); with runs, 1.5 times the largest. At least its typical peak; where that is no less than the bound above, the bound stands.
+- **Cap.** Twice the reservation, at least 4 GiB above it, at most the shard's usual cap.
+- **Killed.** At that cap it runs again, at most `max_attempts` times, without a failure of the job. The kill is recorded as one at its own limit, so the command is not young any more and reserves the bound above, at least the size it had reached. So does a kill for the pressure of its host once it is above its reservation.
+
+On a machine without such caps nothing changes: the estimate is per machine, so one shard may be a doubt run on one and cautious on another. The `start` event's `est` has `src` `doubt`, `doubt_cap` and `cautious`; the `kill` event has `reason` `doubt_cap`; `queue predictor` counts the doubt runs started, killed, and passed when run again. `mem_doubt = false` turns it off.
+
 
 ## Admission
 
@@ -326,6 +337,7 @@ Per queue (`[queues.<name>]` in `config.toml`):
 | Key | Default | Meaning |
 |---|---|---|
 | `mem_exceed_target` | 0.02 | Share of runs allowed past their reservation, in (0, 0.5) |
+| `mem_doubt` | true | Start a command with few runs on a low reservation where its machine caps each shard's memory ([above](#a-command-with-few-runs)) |
 | `mem_pending_factor` | 1.0 | Weight of the running shards' growth to their typical peak |
 | `predictor` | `default` | `default` or `model` |
 | `predictor_max_age_s` | 86400 | Weights older than this are stale |

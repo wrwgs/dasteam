@@ -52,6 +52,9 @@ def describe(reason: str) -> tuple[str, str]:
         return POOL[0], f"{POOL[1]} {reason[5:]}"
     if reason.startswith("too-large:"):  # the runs of its command that say so (`Dispatcher._fail_too_large`)
         return BLOCKED["too-large"][0], reason[len("too-large:"):]
+    if reason.startswith("doubt:"):  # killed at its cap and run again (`Dispatcher._doubt_again`)
+        cap, _, again = reason[len("doubt:"):].partition(":")
+        return BLOCKED["preempted"][0], f"killed at doubt cap {cap}G, retried at {again}G"
     if reason.startswith("lost:"):  # of a failed shard: `dispatcher.LOST_UNSEEN_MAX`
         return "·", f"lost {reason[5:]} times on online workers"
     if reason.startswith("needs:"):
@@ -88,6 +91,8 @@ def label(reason: str) -> str:
     if reason.startswith("only:"):
         host, _, names = reason[len("only:"):].partition(":")
         return f"skipped:{host}(only:{names})" if names else f"skipped:{host}(only)"
+    if reason.startswith("doubt:"):
+        return "doubt-cap"
     return reason
 
 

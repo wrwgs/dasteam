@@ -211,6 +211,10 @@ class QueueConfig:
     # tails above the typical peaks with factor 1: linearly within a key family, in quadrature
     # across families. Replaces `mem_tail_k`.
     mem_exceed_target: float = 0.02
+    # A command with few runs of its own starts on a low reservation where its machine caps each
+    # shard's memory (cgroup v2), with a cap near it; killed there, it runs again at the cautious one
+    # (`scheduler.PlanEstimate.doubted`). Off: the cautious reservation from the first run.
+    mem_doubt: bool = True
     # Live memory bound on running shards (default off): once a shard has run
     # max(60 s, 0.5 * expected_s), its effective bound is min(start_bound, max(typical, 1.5 * mem_gib)),
     # recomputed every tick so it rises again at once when the shard grows.
@@ -879,6 +883,8 @@ def _merge_queue_cfg(name: str, raw: dict[str, Any]) -> QueueConfig:
         qc.predictor = str(raw["predictor"]).strip()
         if qc.predictor not in PREDICTORS:
             raise ValueError(f"queues.{name}.predictor must be one of {', '.join(PREDICTORS)}, not {raw['predictor']!r}")
+    if "mem_doubt" in raw:
+        qc.mem_doubt = _bool(name, "mem_doubt", raw["mem_doubt"])
     if "private_memory_admission" in raw:
         qc.private_memory_admission = _bool(name, "private_memory_admission", raw["private_memory_admission"])
     if "memory_predictor" in raw:
