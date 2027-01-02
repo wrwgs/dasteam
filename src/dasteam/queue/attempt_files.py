@@ -17,6 +17,8 @@ it; each file not kept as it is is named in the receipt's `delivered` notes."""
 from __future__ import annotations
 
 import os
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -57,16 +59,24 @@ def read_log(path: Path, cap: int) -> tuple[bytes, str | None]:
     return first + mark + last, note
 
 
+BEAT_S = 5.0  # seconds of delivering between two heartbeats
+
+
 def deliver(store: Any, job_id: str, shard_id: str, attempt: int, log_path: Path, out_dir: Path | None,
-            *, file_cap: int) -> dict[str, Any]:
+            *, file_cap: int, beat: Callable[[], None] | None = None) -> dict[str, Any]:
     """Put an attempt's log and out files into the coordinator's store (module docstring): the
     count of files kept and a note for each one not kept as it is (never raises: a store that
-    cannot be reached is a note too)."""
+    cannot be reached is a note too). `beat` is called between files once `BEAT_S` have passed since
+    the start or the last call, so a long delivery does not read as a dead worker."""
+    beaten = time.monotonic()
     kept = 0
     notes: list[str] = []
 
     def put(name: str, data: bytes, note: str | None) -> None:
-        nonlocal kept
+        nonlocal kept, beaten
+        if beat is not None and time.monotonic() - beaten >= BEAT_S:
+            beat()
+            beaten = time.monotonic()
         try:
             got = store.put_attempt_file(job_id, shard_id, int(attempt), name, data, note=note)
         except Exception as e:  # noqa: BLE001 - the receipt names what was not delivered
