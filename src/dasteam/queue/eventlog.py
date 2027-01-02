@@ -33,7 +33,9 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   (`shard_cpu_cap_factor`) is below the cores it would use, the limited cores, the longer expected
   seconds and `cpu_stretch`, the quotient of the two cores. Of a build, `outputs_there`: whether its
   machine had built the same inputs before, and `build_runs`: the runs its seconds and cores are of,
-  `no-op` or `work` (absent: too few of them, the predictor's stand; `build_estimates.py`). `timeout`
+  `no-op` or `work` (absent: too few of them, the predictor's stand; `build_estimates.py`). Of a doubt
+  run `src` is `doubt`, `doubt_cap` its memory cap and `cautious` what it would have reserved
+  otherwise (`PlanEstimate.doubted`). `timeout`
   has `p90_s` and `p90_runs` where a build's was raised above the declared one.
 - `est_clamped`: an estimate longer than a run may last (`max_shard_s` on the slowest machine) was cut
   to that (`limit_s`): `job`, `shard`, `worker`, `src` (the predictor) and `expected_s` as it was (null:
@@ -89,8 +91,9 @@ how the queue runs (`jq`, pandas). Each line has `t` (epoch seconds) and `ev`:
   `old`, `new`, and `approval` (`pending` while a raise to high awaits an architect). Written by
   the store as it records the change, on the host that owns the database, as the dispatcher is.
 - `cancel`, `lost` (its processes are gone without a receipt), `kill` (`reason`: `cap`, the
-  shard's memory cap; `host_floor`/`cgroup_floor`/`cgroup_psi` when non-idempotent or out of
-  preemptions).
+  shard's memory cap; `doubt_cap`, the lower one of a doubt run, which is queued again (`requeued: true`,
+  `cautious_gib`: what it then reserves at least, `detail`: both in words); `host_floor`/`cgroup_floor`/
+  `cgroup_psi` when non-idempotent or out of preemptions).
 - `late`: a run given up as lost reported after all (`worker`, `job`, `shard`, `attempt` of the
   given-up run, `after_s` since it was given up, `kind`: `receipt` or `unit`, `outcome`: `taken`
   (the receipt is the shard's result), `dropped` (the copy ended first, or the run did not succeed: `reason` `copy_ended` or `exit:<rc>`, with `exit`), `adopted` (the unit runs

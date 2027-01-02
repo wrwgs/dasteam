@@ -60,7 +60,7 @@ from .calibration import Calibrator
 from .eventlog import QueueEventLog, outcome_log_path
 from .predictor import Predictor, PredictorSwitch, ShardQuery, weights_path
 from .model_status import panel, text_lines
-from .outcomes import OutcomeScore, accuracy_lines, memory_line
+from .outcomes import OutcomeScore, accuracy_lines, doubt_counts, memory_line
 from .train_status import read_status, status_path
 from .rundata import log_files, rebuild
 from .runstore import RunStoreError, RunStoreReader, rebuild_owed, runs_path
@@ -916,7 +916,7 @@ def _format_job_brief(job: dict[str, Any], *, long_step_s: float, names: Machine
         lines.append(f"  {sid} {words}")
     for sh in job["shards"]:  # waiting for a host with the capabilities it requires, its pinned host, or only-skipped
         why = str(sh.get("blocked_why") or "")
-        if sh["state"] == "ready" and why.startswith(("needs:", "needs-all:", "pinned:", "only:")):
+        if sh["state"] == "ready" and why.startswith(("needs:", "needs-all:", "pinned:", "only:", "doubt:")):
             lines.append(f"  {sh['shard_id']} {blocked.describe(why)[1]}")
     for sh in job["shards"]:
         st = sh["state"]
@@ -2008,10 +2008,13 @@ def cmd_history(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     truncated = total > len(selected)
     items = []
     for ek, fk in selected:
-        _, bound, src = hist.mem_profile_gib(ek, fk)
+        typical, bound, src = hist.mem_profile_gib(ek, fk)
+        size = hist.doubt_size_gib({"key_exact": ek, "key_family": fk})
+        doubt = None if size is None or max(typical, size) >= bound else round(max(typical, size), 3)
         exp = hist.expected_s(ek, fk, 60.0)
         mc = hist.mean_cores(ek, fk, 1.0)
-        items.append({"key": ek, "mem_gib": bound, "source": src, "wall_s": round(exp, 1), "cores": round(mc, 2)})
+        items.append({"key": ek, "mem_gib": bound, "source": src, "wall_s": round(exp, 1), "cores": round(mc, 2),
+                      **({} if doubt is None else {"doubt_gib": doubt})})
     if args.json:
         print(json.dumps({
             "queue": queue_name,
@@ -2022,7 +2025,8 @@ def cmd_history(*, args, bg, config, qcfg, queue_name, store) -> int | None:
         }, indent=2))
     else:
         for it in items:
-            print(f"{it['mem_gib']:5.2f}G ({it['source']:<10}) {it['wall_s']:5.0f}s {it['cores']:4.1f}c  {it['key']}")
+            print(f"{it['mem_gib']:5.2f}G ({it['source']:<10}) {it['wall_s']:5.0f}s {it['cores']:4.1f}c  {it['key']}"
+                  + (f"  (doubt {it['doubt_gib']:.2f}G where a cgroup caps it)" if "doubt_gib" in it else ""))
         if truncated:
             print(f"(showing {len(items)} of {total} entries; pass --limit 0 for all or a pattern to filter)")
     return 0
@@ -2123,13 +2127,14 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
     score = OutcomeScore(outcome_log_path(config.logs_dir, queue_name), names)
     accuracy = score.summary(now, born=(training or {}).get("born"))
     status_panel = panel(info, accuracy, score.hourly(), training, score.live_since(), now, config.timezone)
+    doubt = doubt_counts(outcome_log_path(config.logs_dir, queue_name))
     mode = "per machine" if qcfg.predictor_per_machine else "machine-generic"
     weights = (f"{info['steps']} steps, written {fmt_age(max(0.0, now - info['written_at']))} ago"
                if "steps" in info else info.get("reason", ""))
     if args.json:
         print(json.dumps({"queue": queue_name, "local": True, "predictor": status, "model": info,
                           "accuracy": accuracy, "training": training, "panel": status_panel,
-                          "running": rows}, indent=2))
+                          "doubt": doubt, "running": rows}, indent=2))
     else:
         print(f"queue {queue_name}: predictor {status}")
         if any(accuracy.values()) or "steps" in info or training:
@@ -2141,6 +2146,9 @@ def cmd_predictor(*, args, bg, config, qcfg, queue_name, store) -> int | None:
             for line in accuracy_lines(accuracy):
                 print(f"    {line}")
             print(f"    {memory_line(accuracy, qcfg.memory_predictor)}")
+        if any(doubt.values()) or not qcfg.mem_doubt:
+            print(f"  doubt runs{'' if qcfg.mem_doubt else ' (mem_doubt off)'}: {doubt['start']} started, "
+                  f"{doubt['kill']} killed past their reservation, {doubt['passed']} of those passed when run again")
         for r in rows:
             print(f"  {r['job']}/{r['shard']} on {r['machine']} at {r['elapsed_s']:.0f}s: "
                   f"mem {r['mem_gib']:.2f}-{r['mem_hi_gib']:.2f}G cpu {r['cores']:.1f}-{r['cores_hi']:.1f}c "

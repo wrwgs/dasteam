@@ -70,13 +70,13 @@ from types import MappingProxyType
 from typing import Any, Callable, ClassVar, Collection, Iterable, Mapping, NamedTuple, Sequence
 
 from ..config import QueueConfig, shard_cpu_cap
-from .build_estimates import BuildRuns, Figures, build_runs, figures, inputs_of, work_p90_s
+from .build_estimates import BuildRuns, Figures, build_runs, figures, inputs_of, is_build, work_p90_s
 from .archive import build_key, first_estimate_s, names_tree, rooted, whole_root
 from .capabilities import needs_reason
 from .gittree import joined_identity
 from .checkout import charge_key
 from .manifest import derive, write_sets_overlap
-from .mem_spread import FEW_MIN, W_ALL, W_FAM, Fit, MemSpread, kill_widens, rows_version, run_id
+from .mem_spread import FEW_MIN, KILL_OWN, W_ALL, W_CMD, W_FAM, Fit, MemSpread, kill_widens, rows_version, run_id
 from .private_typicals import PrivateTypicals
 from .workload_model import model_profile
 
@@ -165,6 +165,14 @@ THRASH_SCAN_MIB_S = 100.0
 THROTTLE_EMA_WEIGHT = 0.25
 THROTTLE_ENTER_CORES = 0.5
 THROTTLE_LEAVE_CORES = 0.25
+
+# A doubt run (`PlanEstimate.doubted`) of a command with runs reserves this many times its largest.
+DOUBT_OWN_FACTOR = 1.5
+# Its memory cap: this many times its reservation, and at least this much above it.
+DOUBT_CAP_FACTOR = 2.0
+DOUBT_CAP_ROOM_GIB = 4.0
+# How many of the last runs are looked through for those of builds, or of other shards (`_kind_p90`).
+KIND_SCAN = 10_000
 
 # The shards waiting for memory that `PlanResult.mem_waits` names, at most.
 MEM_WAITS_MAX = 50
@@ -302,6 +310,7 @@ class History:
         self._checkout_cache: dict[str, str | None] = {}
         self._has_adjusted: bool | None = None
         self._global_sample_cache: dict[bool, list[dict[str, Any]]] = {}
+        self._kind_p90s: dict[bool, float | None] = {}  # `_kind_p90`
         self._peaks: dict[str, tuple[tuple[Any, ...], float]] = {}  # key_exact -> (version, `mem_peak_gib`)
         # (family?, key) -> what -> (version of its runs, what was derived from them) (`_of_runs`)
         self._derived: dict[tuple[bool, str], dict[str, tuple[tuple[Any, ...], Any]]] = {}
@@ -464,6 +473,7 @@ class History:
         if dropped_rows or appended:
             self._globals = None
             self._global_sample_cache.clear()
+            self._kind_p90s.clear()
             self._private.advance(dropped_rows, appended)
         return True
 
@@ -729,6 +739,46 @@ class History:
         if reserved is not None:
             upper = round(reserved, 3)
         return typical, max(typical, upper), source
+
+    def _own_runs(self, rows: list[dict[str, Any]]) -> tuple[int, bool, float]:
+        """Of a key's last `W_CMD` valid memory samples: how many are scored (`mem_spread.scored`),
+        whether one was killed at its own limit (or for a cause its row does not tell), and the
+        largest size. A kill for the pressure of its host says nothing of the key."""
+        last = _last(rows, self._valid_memory_sample, W_CMD)
+        return (sum(r.get("typ_gib") is not None for r in last), any(r.get("censored") == KILL_OWN for r in last),
+                max((float(r["anon_gib"]) for r in last), default=0.0))
+
+    def _kind_p90(self, build: bool) -> float | None:
+        """The 90th percentile of the peaks of the last 200 typical runs of builds (`build`), or of
+        other shards, among the last `KIND_SCAN` runs: a build's row tells whether its outputs were
+        there (`outputs_there`). Of all shards with fewer than 20 of the kind; None with fewer than
+        20 of all. Once per change of the history."""
+        if build not in self._kind_p90s:
+            kind = _last(self.rows[-KIND_SCAN:],
+                         lambda r: (r.get("outputs_there") is not None) == build and self._typical_row(r), 200)
+            runs = kind if len(kind) >= 20 else self._global_samples(typical=True)
+            vals = sorted(float(r["anon_gib"]) for r in runs)
+            self._kind_p90s[build] = (
+                round(vals[min(len(vals) - 1, math.ceil(0.90 * len(vals)) - 1)], 3) if len(vals) >= 20 else None)
+        return self._kind_p90s[build]
+
+    def doubt_size_gib(self, spec: dict[str, Any]) -> float | None:
+        """The size a doubt run of `spec` reserves, if its typical peak is not above it
+        (`PlanEstimate.doubted`): `DOUBT_OWN_FACTOR` times the largest of its own runs, without one
+        the p90 of its kind (`_kind_p90`). None when its memory key is not young: it has `FEW_MIN`
+        scored runs, or a kill at its own limit, or the bound of its command or family caps it; and
+        for a declared `mem_gib`, with `mem_doubt` off, and while there is no spread. O(1) while no
+        run was recorded."""
+        if not self.cfg.mem_doubt or spec.get("mem_gib") is not None:
+            return None
+        key = self.memory_key(spec)
+        scored, killed, largest = self._of_runs(False, key, "own_runs", self._own_runs)
+        if killed or scored >= FEW_MIN:
+            return None
+        fit = self.mem_spread(key, spec["key_family"], spec["key_exact"])
+        if fit is None or fit.cap_gib is not None:
+            return None
+        return DOUBT_OWN_FACTOR * largest if largest > 0.0 else self._kind_p90(is_build(spec))
 
     def mem_mean_gib(self, key_exact: str, key_family: str) -> float | None:
         """The memory a run of this command holds averaged over its time (median of the recent
@@ -1841,6 +1891,11 @@ def job_terminal_state(job: dict[str, Any]) -> str | None:
     return "done"
 
 
+def runs_again(spec: Mapping[str, Any]) -> bool:
+    """Whether the queue may run shard `spec` a second time: a build, or a shard declared idempotent."""
+    return is_build(spec) or bool(spec.get("idempotent"))
+
+
 def shard_mem_cap_gib(peak_gib: float, override_gib: float | None, cfg: QueueConfig) -> float:
     """The absolute size at which one running shard is killed however much memory is free.
     Growing past its reservation or declaration is allowed; when the host runs short, the
@@ -2201,6 +2256,32 @@ class PlanEstimate:
     # The profile level that produced a private admission reservation (`exact(n)`, `workload(n)`,
     # `family(n)`, or `global(n)`); None when combined admission stands.
     level: str | None = None
+    # Of a doubt run (`doubted`, `src` `doubt`): the memory cap of this attempt, and the combined
+    # reservation it would have had, which it runs again at when killed there. None: not one.
+    doubt_cap_gib: float | None = None
+    cautious_gib: float | None = None
+
+    @property
+    def reserved_gib(self) -> float:
+        """The combined reservation: what a run's whole size is compared with."""
+        return self.bound_gib if self.combined_bound_gib is None else self.combined_bound_gib
+
+    def doubted(self, size_gib: float, cap_gib: float) -> PlanEstimate:
+        """This estimate as a doubt run, where the worker caps each shard's memory: it reserves
+        `size_gib` (`History.doubt_size_gib`), at least its typical peak, and may grow to a cap above
+        that, at most `cap_gib`, the shard's own. Itself when that reserves no less."""
+        typical = self.typical_gib if self.combined_typical_gib is None else self.combined_typical_gib
+        reserve = round(max(typical, size_gib), 3)
+        if reserve >= self.reserved_gib:
+            return self
+        return replace(self, src="doubt", bound_gib=min(self.bound_gib, max(self.typical_gib, reserve)),
+                       combined_bound_gib=None if self.combined_bound_gib is None else reserve,
+                       doubt_cap_gib=min(cap_gib, max(DOUBT_CAP_FACTOR * reserve, reserve + DOUBT_CAP_ROOM_GIB)),
+                       cautious_gib=self.reserved_gib)
+
+    def outgrew_doubt(self, gib: float) -> bool:
+        """Whether it is a doubt run and `gib` is more than it reserved."""
+        return self.doubt_cap_gib is not None and gib > self.reserved_gib
 
     def of_build(self, history: History, spec: Mapping[str, Any], worker: str | None) -> PlanEstimate:
         """This estimate of build `spec` on `worker`, its seconds and cores those of the runs that found
@@ -2250,6 +2331,9 @@ class PlanEstimate:
             ev["build_runs"] = self.build_runs
         if self.level is not None:
             ev["level"] = self.level
+        if self.doubt_cap_gib is not None:
+            ev["doubt_cap"] = self.doubt_cap_gib
+            ev["cautious"] = self.cautious_gib
         return ev
 
     @classmethod
@@ -2259,6 +2343,7 @@ class PlanEstimate:
             mean, raw, mapped = est.get("mean"), est.get("raw"), est.get("mapped")
             combined_bound, combined_mean = est.get("combined_bound"), est.get("combined_mean")
             combined_typical = est.get("combined_typical")
+            doubt_cap, cautious = est.get("doubt_cap"), est.get("cautious")
             return cls(typical_gib=float(est["typical"]), bound_gib=float(est["bound"]),
                        mean_gib=None if mean is None else float(mean), cores=float(est["cores"]),
                        expected_s=float(est["expected_s"]), src=str(est.get("src") or "default"),
@@ -2272,7 +2357,9 @@ class PlanEstimate:
                        over_cores=bool(est.get("over_cores")),
                        outputs_there=None if est.get("outputs_there") is None else bool(est["outputs_there"]),
                        build_runs=None if est.get("build_runs") is None else str(est["build_runs"]),
-                       level=None if est.get("level") is None else str(est["level"]))
+                       level=None if est.get("level") is None else str(est["level"]),
+                       doubt_cap_gib=None if doubt_cap is None else float(doubt_cap),
+                       cautious_gib=None if cautious is None else float(cautious))
         except (AttributeError, KeyError, TypeError, ValueError):
             return None
 
@@ -2671,7 +2758,9 @@ class CandidateShard:
                             over_cores=est is not None and est.over_cores,
                             outputs_there=None if est is None else est.outputs_there,
                             build_runs=None if est is None else est.build_runs,
-                            level=None if est is None else est.level)
+                            level=None if est is None else est.level,
+                            doubt_cap_gib=None if est is None else est.doubt_cap_gib,
+                            cautious_gib=None if est is None else est.cautious_gib)
 
 
 @dataclass
@@ -2698,6 +2787,7 @@ class WorkerView:
     # publishes none.
     shard_cpu_cap_factor: float = 0.0
     pressure_reserve_gib: float = 0.0  # subtracted from avail_room_gib only for admission
+    mem_capped: bool = False  # the kernel holds each of its shards to a memory cap of its own (cgroup v2)
 
 
 @dataclass(frozen=True)
@@ -3298,6 +3388,7 @@ class _WorkerState:
     max_room_gib: float | None = None  # `WorkerView.max_room_gib`
     shard_cpu_cap_factor: float = 0.0  # `WorkerView.shard_cpu_cap_factor`
     pressure_reserve_gib: float = 0.0
+    mem_capped: bool = False  # `WorkerView.mem_capped`
     pressure_waits: set[tuple[str, str]] = field(default_factory=set)
 
     def waits_for_pressure(self, c: CandidateShard) -> bool:
@@ -3683,6 +3774,7 @@ class _Plan:
                 only=frozenset(w.only),
                 max_room_gib=w.max_room_gib,
                 shard_cpu_cap_factor=float(w.shard_cpu_cap_factor),
+                mem_capped=w.mem_capped,
             )
             for w in workers
         ]
@@ -3697,23 +3789,45 @@ class _Plan:
         return len(self.running) + len(self.res.starts)
 
     def _estimator(self, c: CandidateShard) -> Callable[[str | None], PlanEstimate] | None:
-        """The estimate of `c` by worker, reserving at least what an attempt of it had reached, and
-        under the CPU limit the worker sets it. None: its one `est`, which no worker limits."""
+        """The estimate of `c` by worker, reserving at least what an attempt of it had reached, as a
+        doubt run where the worker caps its memory (`_doubted`), and under the CPU limit the worker
+        sets it. None: its one `est`, which no worker changes."""
         as_is = not self._cpu_cap_factors and not c.spec.get("apply")
+        # A kill at its cap is not its failure, so only a shard that may run again is a doubt run.
+        doubts = bool(self._doubt_hosts) and c.spec.get("mem_gib") is None and runs_again(c.spec)
+        reached = self.reached.of(c.job_id, c.shard_id, c.spec)
+        whole: Callable[[str | None], PlanEstimate]
         if self.estimate is None:
             est = c.est
-            if est is None or as_is:
+            if est is None or (as_is and not doubts):
                 return None
-            return lambda worker: self._cpu_capped(c, worker, est)
-        got = functools.partial(self.estimate, c)
-        reached = self.reached.of(c.job_id, c.shard_id, c.spec)
-        whole = got if reached <= 0.0 else lambda worker: got(worker).at_least(reached)
+            whole = lambda worker: est
+        else:
+            got = functools.partial(self.estimate, c)
+            whole = got if reached <= 0.0 else lambda worker: got(worker).at_least(reached)
+        if doubts:
+            cautious = whole
+            whole = lambda worker: self._doubted(c, worker, cautious(worker), reached)
         return whole if as_is else lambda worker: self._cpu_capped(c, worker, whole(worker))
 
     @functools.cached_property
     def _cpu_cap_factors(self) -> dict[str | None, float]:
         """The workers that limit each shard's CPU, with their factors."""
         return {w.name: w.shard_cpu_cap_factor for w in self.worker_states if w.shard_cpu_cap_factor > 0}
+
+    @functools.cached_property
+    def _doubt_hosts(self) -> frozenset[str]:
+        """The workers that stop a shard at a memory cap of its own: a doubt run may start there."""
+        return frozenset(w.name for w in self.worker_states if w.mem_capped) if self.cfg.mem_doubt else frozenset()
+
+    def _doubted(self, c: CandidateShard, worker: str | None, est: PlanEstimate, reached: float) -> PlanEstimate:
+        """`est`, an estimate of `c`, on `worker`: a doubt run when its key is young and `worker` caps
+        its memory, reserving at least what an attempt of it had `reached`."""
+        size = self.history.doubt_size_gib(c.spec) if worker in self._doubt_hosts else None
+        if size is None:
+            return est
+        return est.doubted(max(size, reached), self.history.mem_cap_gib(
+            c.spec["key_exact"], c.spec["key_family"], c.spec.get("mem_cap_gib")))
 
     def _cpu_capped(self, c: CandidateShard, worker: str | None, est: PlanEstimate) -> PlanEstimate:
         """`est`, an estimate of `c`, under the CPU limit `worker` sets it; an apply's with the cores

@@ -342,6 +342,7 @@ dasteam: perm_denied <path> mode=0444 nlink=2 ino=123 uid=1000 mtime=1766700000 
 | `private_memory_admission` | false | Reserve a qualifying shard by the spread of its private peaks and charge mapped files once per checkout ([above](prediction.md#versioned-memory-measurements)) |
 | `workload_identity` | false | Key the memory history of tagged shards by their workload, once it has 5 measured runs or from the first for `workload_identity_profiles` ([prediction.md](prediction.md#tagged-workload-identity)) |
 | `mem_exceed_target` | 0.02 | Share of runs allowed past their reservation ([prediction.md](prediction.md#memory-reservation)) |
+| `mem_doubt` | true | A command with few runs starts on a low reservation, and runs again on the cautious one when killed above it ([prediction.md](prediction.md#a-command-with-few-runs)) |
 | `max_shard_mem_cap_gib`, `shard_cap_margin` | 30, 1.25 | Per-shard memory cap |
 | `long_step_s`, `max_shard_s` | 300, 1800 | `long` threshold; hard per-shard ceiling |
 | `tree_prepare_timeout_s` | 600 | Separate ceiling in seconds of a run's checkout preparation on a worker |

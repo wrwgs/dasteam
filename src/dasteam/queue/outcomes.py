@@ -50,6 +50,9 @@ kept).
 The predictions made at a shard's start are recorded in its `start` event (`predicted`: `steps`,
 `model`, `raw`, `default`, `model_version`), so a restarted dispatcher reads them back (`Dispatcher._open_run_store`)
 and still writes the line of a shard that ends after the restart.
+Beside these, a doubt run (docs/prediction.md, "A command with few runs") writes a line at each of its
+steps, with or without weights: `{"t", "job", "shard", "attempt", "machine", "state": "doubt", "doubt":
+"start" | "kill" | "passed", ...}` (`OutcomeRecorder.doubt`), counted by `doubt_counts`.
 The predictions wait in a map of at most PENDING_MAX shards (a shard that never ends with a
 receipt is dropped oldest first). The log is bounded: OUTCOME_ROTATE_BYTES and one previous file.
 """
@@ -63,7 +66,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from ..machine_names import MachineNames
-from .calibration import SCORED_STATES
+from .calibration import SCORED_STATES, read_lines
 from .eventlog import QueueOutcomeLog
 from .model_weights import FORMAT_VERSION, PEAK, input_size
 from .predictor import DefaultPredictor, PredictorSwitch, ShardQuery, default_estimate
@@ -71,6 +74,7 @@ from .scheduler import History
 from .workload_model import model_profile
 
 PENDING_MAX = 4096
+DOUBT_STATE = "doubt"  # the `state` of a line of `OutcomeRecorder.doubt`
 
 
 def _r(v: float | None) -> float | None:
@@ -147,8 +151,24 @@ class OutcomeRecorder:
                       actual=[_r(mem_mean_gib), _r(mem_peak_gib), _r(cores), _r(wall_s)], model=model, raw=raw,
                       default=default, model_version=version)
 
+    def doubt(self, what: str, key: tuple[str, str], attempt: int, machine: str, now: float, **fields: float) -> None:
+        """Log one step of a doubt run (`scheduler.PlanEstimate.doubted`): `start`, `kill` (it outgrew
+        its reservation and was killed for it) or `passed` (a shard killed so has run again and
+        succeeded). Their counts are `doubt_counts`; no score reads these lines."""
+        self.log.line(now, job=key[0], shard=key[1], attempt=attempt, machine=machine, state=DOUBT_STATE, doubt=what,
+                      **{k: _r(v) for k, v in fields.items()})
+
     def pending(self) -> int:
         return len(self._pending)
+
+
+def doubt_counts(path: Path) -> dict[str, int]:
+    """How many doubt runs the outcome log `path` holds (`OutcomeRecorder.doubt`), by step."""
+    counts = {"start": 0, "kill": 0, "passed": 0}
+    for x in read_lines(path):
+        if x.get("state") == DOUBT_STATE and x.get("doubt") in counts:
+            counts[x["doubt"]] += 1
+    return counts
 
 
 # --- the model's accuracy, scored from the outcome log ----------------------------------------
