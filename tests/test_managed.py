@@ -433,6 +433,15 @@ class TestPromptAndLaunch(unittest.TestCase):
         self.assertEqual(fill_prompt(DEFAULT_RESUME_TEMPLATE, {"listener": "L"}),
                          "Your session was restarted: re-arm your listener (L) and continue.")
 
+    def test_agy_skips_permissions_only_in_a_container(self) -> None:
+        agy, flag = adapter("agy"), "--dangerously-skip-permissions"
+        with mock.patch("dasteam.adapters.launch.is_container", return_value=True):
+            self.assertEqual(agy.launch_argv("hi", None), ["agy", flag, "--prompt-interactive", "hi"])
+            self.assertEqual(agy.launch_argv("hi", None, args=[flag]).count(flag), 1)
+        with mock.patch("dasteam.adapters.launch.is_container", return_value=False):
+            self.assertNotIn(flag, agy.launch_argv("hi", None))
+
+    @mock.patch("dasteam.adapters.launch.is_container", new=lambda: False)
     def test_launch_argv(self) -> None:
         claude, codex = adapter("claude"), adapter("codex")
         self.assertEqual(claude.launch_argv("hi", None, model="opus", args=["--x"]), ["claude", "--model", "opus", "--x", "hi"])
