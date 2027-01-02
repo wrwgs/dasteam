@@ -1970,7 +1970,7 @@ class Bridge:
 
     def control(self, name: str, action: str, fresh: bool) -> dict[str, Any]:
         """Start, stop, restart, reset or remove a member, one control at a time per member (`fresh`:
-        of start and restart). Removal uses the managed command's own retirement check, never force."""
+        of start and restart). Remove retires a member that has not retired: its open tasks go to the backlog."""
         if action not in CONTROLS:
             raise UsageError(f"unknown control {action!r} ({', '.join(CONTROLS)})")
         lock = self.control_lock(name)
@@ -1978,7 +1978,9 @@ class Bridge:
             raise Conflict(f"a control of {name} is running")
         try:
             if action == "remove":
-                return self.mg.remove(name)  # deliberately no force: remove keeps its active-session refusal
+                member = self.mg.member(name)["name"]
+                self.mg.store.hand_on_tasks(agent=member, to="backlog", actor=member, reason="removed by the owner")
+                return self.mg.remove(name, force=True)
             if action == "stop":
                 return self.mg.stop(name)
             if action == "reset":
