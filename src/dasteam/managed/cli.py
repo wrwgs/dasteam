@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from ..accounts import NO_ACCOUNT
 from ..adapters.base import SUPPORTED_CLIS
 from ..adapters.launch import MANAGED_CLIS, PROXIES
 from ..adapters.limits import LIMIT_CLIS
@@ -70,6 +71,8 @@ def add_parser(sub: Any) -> None:
     pa.add_argument("--proxy", nargs="?", const="prod", choices=PROXIES,
                     help="run its CLI through the LLM gateway (default: prod), as its launcher's first argument "
                          "`--proxy=GATEWAY` (claude, codex, agy)")
+    pa.add_argument("--account", metavar="LABEL", help="run its CLI on this provider account of its host (claude, codex; "
+                                                       "`dasteam accounts list`)")
     pa.add_argument("--move", action="store_true",
                     help="move a member from another managed team of this host (or resume its retired/stopped "
                          "local conversation here) without starting fresh")
@@ -89,6 +92,10 @@ def add_parser(sub: Any) -> None:
                             help="run it on this configured SSH host, or back on the team's own host (its name in "
                                  "`managed list`), from now on, resuming its conversation; refused, "
                                  "with nothing stopped, when its transcript is not readable there")
+            px.add_argument("--account", metavar="LABEL",
+                            help="run it on this provider account of its host from now on, resuming its conversation "
+                                 f"(`dasteam accounts list`; {NO_ACCOUNT}: the host's own login); refused, with nothing "
+                                 "stopped, when the account is not ready there")
     prs = ms.add_parser("restore", help="after a host restart: recreate the server and every session, resume each CLI")
     _team_option(which := prs.add_mutually_exclusive_group())
     which.add_argument("--all", dest="all_teams", action="store_true", help="every managed team of the host")
@@ -255,7 +262,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
         elif cmd == "add":
             offers = parse_offers(args.offers) if args.offers is not None else None
             m = mg.add(args.name, cli=args.cli, role=args.role, cwd=args.cwd, model=args.model, prompt=args.prompt,
-                       args=args.cli_args, proxy=args.proxy, host=args.host, wait_s=max(0.0, args.wait) * 60.0,
+                       args=args.cli_args, proxy=args.proxy, host=args.host, account=args.account, wait_s=max(0.0, args.wait) * 60.0,
                        move=args.move, offers=offers, say=lambda line: print(line, file=sys.stderr, flush=True))
             how = (f"moved from {m['from_team']}" if m.get("from_team")
                    else "moved" if m["moved"]
@@ -269,10 +276,11 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
             out = res
             text = f"{res['name']}: sub-agent allowance set to {offers_str} (mailed #{res['notified_message_id']})"
         elif cmd in ("start", "restart"):
-            on = {"host": args.host} if cmd == "restart" and args.host is not None else {}
+            on = {k: v for k in ("host", "account") if cmd == "restart" and (v := getattr(args, k)) is not None}
             res = getattr(mg, cmd)(args.name, fresh=args.fresh, **on)
             out, text = res, (f"{res['name']}: started ({'fresh' if args.fresh else 'resuming'})"
-                              + (f" on {res['host']}" if on else "")
+                              + (f" on {res['host']}" if "host" in on else "")
+                              + (f" with account {res['account'] or NO_ACCOUNT}" if "account" in on else "")
                               + (f"\nnot verified that its old CLI ended on {res['old_cli_unchecked']}"
                                  if res.get("old_cli_unchecked") else ""))
         elif cmd == "reset":
@@ -318,6 +326,7 @@ def run_managed(args: argparse.Namespace, store: Any, config: DasteamConfig) -> 
                     s = m.get("session")
                     act = f", active {fmt_age(now_ts() - s['activity'])} ago" if s and s.get("activity") else ""
                     model = (f" {m['model']}" if m.get("model") else "") + (f" via {m['proxy']}" if m.get("proxy") else "")
+                    model += f" as {m['account']}" if m.get("account") else ""
                     execution = f" on {m['host']}" if m.get("host") else ""
                     print(f"  {m['name']} ({m['cli']}{model}, {m['role']}{execution}): "
                           f"{_session_text(s, m['state_known'])}{act}"

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from ..accounts import account_for
 from ..offers import load_offers, normalize_offers, offers_by, offers_json
 from ..util import (
     Conflict,
@@ -159,14 +160,15 @@ class ManagedMixin:
         self, *, topic: str, name: str, cli: str, role: str, cwd: str, model: str | None = None,
         args: list[str] | None = None, prompt: str | None = None, proxy: str | None = None, unused: bool = False,
         host: str | None = None, start_token: str | None = None, offers: dict[str, int] | None = None,
-        offers_by: str | None = None,
+        offers_by: str | None = None, account: str | None = None,
     ) -> dict[str, Any]:
         """Register a root member of a managed team. Its name is a session name, so it is a root
         member's (no `.`), unique in the team without case. `proxy`: the LLM gateway its CLI's
         launcher takes (`managed.team` checks it, as its CLI). `host`: its configured SSH host,
         None when it runs on the team's host; `start_token`: the credential of this first pane start;
         `offers`: optional sub-agent model->count map (None = not recorded); `offers_by`: who set it,
-        None for whoever adds the member.
+        None for whoever adds the member; `account`: the provider account (`<provider>/<label>`) it runs
+        on, None for the login its CLI finds on its host.
         With `unused` (a name a model proposed for a blank add) the name must also be no
         existing member's of any team (`team_member_names`); what is left of a retired member who
         had it is cut off from the new one (`_recycle_name`): checked, cut off and registered in one
@@ -180,6 +182,7 @@ class ManagedMixin:
             raise UsageError(f"invalid role {role!r} (expected {'|'.join(VALID_ROLES)})")
         if not isinstance(args, (list, type(None))) or not all(isinstance(a, str) for a in args or []):
             raise UsageError("args is a list of strings")
+        account = account_for(cli, account) if account is not None else None
         norm_offers = normalize_offers(offers)
         ts = now_ts()
         offers_str = offers_json(norm_offers)
@@ -199,10 +202,10 @@ class ManagedMixin:
                 self._recycle_name(conn, disp.lower(), slug, ts)
             conn.execute(
                 "INSERT INTO managed_members(topic, name, cli, role, cwd, model, args, prompt, proxy, host, "
-                "start_token, offers, offers_updated_at, offers_history, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "start_token, offers, offers_updated_at, offers_history, created_at, account) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (slug, disp, cli, role, cwd, model, json.dumps(list(args or [])), prompt, proxy, host,
-                 start_token, offers_str, offers_ts, offers_hist, ts),
+                 start_token, offers_str, offers_ts, offers_hist, ts, account),
             )
             return self._managed_member_dict(conn.execute(
                 "SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, disp)).fetchone())
@@ -328,6 +331,20 @@ class ManagedMixin:
                 raise NotFound(f"{name} is not a member of managed team {slug}")
             return self._managed_member_dict(conn.execute(
                 "SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, name)).fetchone())
+
+    def set_managed_member_account(self, *, topic: str, name: str, account: str | None) -> dict[str, Any]:
+        """Set the provider account (`<provider>/<label>`, one that serves its CLI) a managed member runs on,
+        None for the login its CLI finds on its host, and return its registration."""
+        with self._tx(write=True) as conn:
+            slug, _ = validate_topic(topic)
+            row = conn.execute("SELECT name, cli FROM managed_members WHERE topic = ? AND name = ?",
+                               (slug, (name or "").strip())).fetchone()
+            if row is None:
+                raise NotFound(f"{name} is not a member of managed team {slug}")
+            conn.execute("UPDATE managed_members SET account = ? WHERE topic = ? AND name = ?",
+                         (account_for(row["cli"], account) if account is not None else None, slug, row["name"]))
+            return self._managed_member_dict(conn.execute(
+                "SELECT * FROM managed_members WHERE topic = ? AND name = ?", (slug, row["name"])).fetchone())
 
     def managed_member(self, *, topic: str, name: str) -> dict[str, Any] | None:
         """The member `name` (any case) of managed team `topic`; None when it has none."""

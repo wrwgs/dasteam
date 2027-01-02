@@ -27,6 +27,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ..accounts import HOME_ENV, NO_ACCOUNT, Accounts, account_for
 from ..adapters import codex
 from ..adapters.base import AGENT_IDENTITY_ENV, SUPPORTED_CLIS, without_agent_identity
 from ..adapters.chat import get_chat_adapter
@@ -93,6 +94,7 @@ SSH_DIRS_OPTIONS = ("BatchMode=yes", "NumberOfPasswordPrompts=0", "ConnectTimeou
 SSH_CHAT_OPTIONS = (*SSH_DIRS_OPTIONS, "ServerAliveInterval=30")
 SSH_DIRS_TIMEOUT_S = 10.0
 SSH_DIRS_MAX_BYTES = 1 << 20  # what a host may answer: it is another machine's output
+SSH_ACCOUNT_TIMEOUT_S = 30.0  # `dasteam accounts check` there asks Codex about its hooks
 SSH_READ_MAX_BYTES = 16 << 20  # a 10 MiB image in base64, or a 1 MiB file with every byte escaped
 DIR_LIST_MAX = 200  # directory names one listing returns
 # `dasteam managed limits` on an execution host: its CLI has `LIMITS_TIMEOUT_S` (120 s) there.
@@ -358,6 +360,7 @@ class Managed:
         self.poll_s = poll_s
         self.config = config
         self.env = dict(env if env is not None else os.environ)
+        self.accounts = Accounts(config)
         self.host = host or managed_host(self.env)
         # A server started from a member's session is no member's, nor of that member's team.
         self.tmux = tmux or Tmux(env={k: v for k, v in without_agent_identity(self.env).items()
@@ -794,6 +797,26 @@ class Managed:
             raise UsageError(f"{host} answered `managed resumable` with something else")
         return res["resume"]
 
+    def _check_account(self, topic: str, host: str | None, account: str, cwd: str) -> None:
+        """Refuse unless a session in `cwd` can run on provider account `account` on the execution host
+        `host` (None: here): one bounded `ssh HOST dasteam accounts check`, which looks there."""
+        if host is None:
+            self.accounts.check(account, cwd)
+            return
+        host = self.remote_host(topic, host)
+        command = shlex.join(["dasteam", "accounts", "check", account, "--cwd", cwd])
+        options = [opt for value in SSH_DIRS_OPTIONS for opt in ("-o", value)]
+        try:
+            rc, _, reason = self.run_bounded(["ssh", *options, host, command], SSH_ACCOUNT_TIMEOUT_S, SSH_DIRS_MAX_BYTES)
+        except OSError as e:
+            raise UsageError(f"{host} does not answer: cannot run ssh: {e}") from None
+        if rc is None:
+            raise UsageError(f"{host} does not answer: no complete reply within {SSH_ACCOUNT_TIMEOUT_S:g} s")
+        if rc in (2, 64):
+            raise UsageError(f"{host} runs older dasteam code: it has no `accounts` (update it there)")
+        if rc != 0:
+            raise UsageError(f"{host}: {reason.removeprefix('dasteam accounts:').strip() or f'exit {rc}'}")
+
     def _check_ended_on(self, topic: str, host: str, m: dict[str, Any], last: Mapping[str, Any] | None) -> str | None:
         """After the SSH connection of member `m`'s CLI on `host` ended: refuse while the process
         recorded in its session `last` still runs there after the grace period, since two CLIs would
@@ -839,7 +862,7 @@ class Managed:
     def add(self, name: str | None, *, cli: str, role: str, cwd: str, model: str | None = None,
             prompt: str | None = None, args: list[str] | None = None, proxy: str | None = None,
             host: str | None = None, start_server: bool = True, wait_s: float = MOVE_WAIT_S,
-            move: bool = False, offers: dict[str, int] | None = None,
+            move: bool = False, offers: dict[str, int] | None = None, account: str | None = None,
             say: Any = lambda text: None) -> dict[str, Any]:
         """Register a member and create its session, which starts its CLI with its first prompt.
         A member running outside a session on this host is moved into it with its conversation
@@ -848,7 +871,8 @@ class Managed:
         without starting fresh. `say` reports each step of a move. A blank `name` (None or empty):
         the model of `cli` names the new member in the theme of the team's names (`_register_proposed`).
         A short `model` is resolved against the live list first (`resolve_model`): the member has the full
-        name, and the answer the given one as `model_asked` (None: `model` was taken as given)."""
+        name, and the answer the given one as `model_asked` (None: `model` was taken as given).
+        `account`: the provider account of its host it runs on (its label), None for the login there."""
         name = root_name(name) if (name or "").strip() else None
         role = normalize_role(role)
         norm_offers = normalize_offers(offers)
@@ -862,6 +886,9 @@ class Managed:
             adapter(cli).proxy_argv(proxy)
         except ValueError as e:
             raise UsageError(f"--proxy: {e}") from None
+        account = account_for(cli, account) if account and account != NO_ACCOUNT else None
+        if account and proxy:
+            raise UsageError("--account and --proxy: a session runs on an account or through the LLM gateway")
         team = self.team()
         host = self.remote_host(team["topic"], host) if host is not None else None
         if host is None:
@@ -878,6 +905,8 @@ class Managed:
                 self.remote_dirs(team["topic"], host, cwd)
             except NotFound as e:
                 raise UsageError(f"--cwd {e}") from None
+        if account:
+            self._check_account(team["topic"], host, account, str(path))
         from_team: dict[str, Any] | None = None
         from_member: dict[str, Any] | None = None
         if name is not None:
@@ -904,7 +933,8 @@ class Managed:
         self._need_server(team, start_server)
         fields: dict[str, Any] = {"cli": cli, "role": role, "cwd": str(path), "model": model or None,
                                   "args": list(args or []), "prompt": prompt or None, "proxy": proxy or None,
-                                  "host": host, "start_token": secrets.token_urlsafe(24), "offers": norm_offers, **kept}
+                                  "host": host, "start_token": secrets.token_urlsafe(24), "offers": norm_offers, **kept,
+                                  **({"account": account} if account else {})}  # a store without accounts knows no such field
         running = None
         last = None
         if name is None:
@@ -920,6 +950,9 @@ class Managed:
                                  f"end it there (`msg retire`, then exit its CLI), then `add` starts it fresh on {host}")
             if running is not None:
                 self._check_movable(running, cli)
+                if account and adapter(cli).shared_server:
+                    raise UsageError(f"{name} runs in the server of its present login: add it without --account, then "
+                                     f"`dasteam managed restart {name} --account {account}`")
             elif move:
                 if host is not None:
                     raise UsageError(f"{name} is being moved: a conversation does not move to another execution host")
@@ -1234,15 +1267,23 @@ class Managed:
             return pid
         return pane_pid
 
-    def restart(self, name: str, *, fresh: bool = False, host: str | None = None,
+    def restart(self, name: str, *, fresh: bool = False, host: str | None = None, account: str | None = None,
                 start_server: bool = True) -> dict[str, Any]:
         """Stop, then start. With `host`, a configured SSH host or this host's own name, the member
         runs there from now on: refused, before anything ends, unless its working directory is there
         and (without `fresh`) its recorded conversation can resume there. A CLI that leaves an SSH
-        host is looked for there before the new one starts; `old_cli_unchecked` says why it could not be."""
+        host is looked for there before the new one starts; `old_cli_unchecked` says why it could not be.
+        With `account`, the label of a provider account or `none`, it runs on that account of its host from
+        now on: refused, before anything ends, unless the account is ready there."""
+        if account is not None:
+            return self._restart_on_account(name, account, fresh=fresh, host=host, start_server=start_server)
         if host is None:
             self.stop(name)
             return self.start(name, fresh=fresh, start_server=start_server)
+        return self._restart_on_host(name, host, fresh=fresh, start_server=start_server)
+
+    def _restart_on_host(self, name: str, host: str, *, fresh: bool, start_server: bool) -> dict[str, Any]:
+        """`restart` with `host`."""
         topic = self.team()["topic"]
         m = self.member(name)
         to = None if host == self.host else self.remote_host(topic, host)  # None: registered as local
@@ -1254,6 +1295,8 @@ class Managed:
                 self.remote_dirs(topic, to, m["cwd"])
             except NotFound as e:
                 raise UsageError(f"{m['name']}'s working directory: {e}") from None
+        if m.get("account"):  # each machine has accounts of its own
+            self._check_account(topic, to, m["account"], m["cwd"])
         if not fresh:
             self._check_resumable_on(topic, to, m)
         old = m.get("host")
@@ -1270,6 +1313,28 @@ class Managed:
             raise
         return {**self.start(m["name"], fresh=fresh, start_server=start_server), "host": host,
                 **({"old_cli_unchecked": f"{old}: {unchecked}"} if unchecked else {})}
+
+    def _restart_on_account(self, name: str, account: str, *, fresh: bool, host: str | None,
+                            start_server: bool) -> dict[str, Any]:
+        """`restart` with `account`: registered before the CLI ends, as its host is, and taken back when
+        the member could not be stopped or moved."""
+        topic, m = self.team()["topic"], self.member(name)
+        to = account_for(m["cli"], account) if account != NO_ACCOUNT else None
+        if to and m.get("proxy"):
+            raise UsageError(f"{m['name']} runs through the LLM gateway ({m['proxy']}), not on an account")
+        if to and host is None:  # with a host, `_restart_on_host` checks it there
+            self._check_account(topic, m.get("host"), to, m["cwd"])
+        old = m.get("account")
+        self.store.set_managed_member_account(topic=topic, name=m["name"], account=to)
+        try:
+            if host is None:
+                self._stop(m)
+            else:
+                return {**self._restart_on_host(name, host, fresh=fresh, start_server=start_server), "account": to}
+        except BaseException:
+            self.store.set_managed_member_account(topic=topic, name=m["name"], account=old)
+            raise
+        return {**self.start(m["name"], fresh=fresh, start_server=start_server), "account": to}
 
     def reset(self, name: str, *, start_server: bool = True) -> dict[str, Any]:
         """Stop the member's CLI when it runs (as `stop`: a hung CLI ends on SIGTERM), then start a
@@ -1476,6 +1541,16 @@ class Managed:
             env["DASTEAM_URL"] = self.config.url
         else:
             env.pop("DASTEAM_URL", None)
+        # A variable of an account whose session or server started this one names another login.
+        for var in HOME_ENV.values():
+            if var in env and self.accounts.is_ours(env[var]):
+                del env[var]
+        account = None if m.get("proxy") else m.get("account") or self.accounts.default(m["cli"])
+        try:
+            self._enter_account(m, account, env, resume, last)
+        except (UsageError, OSError) as e:
+            print(f"dasteam managed: {m['name']}: {e}", file=sys.stderr, flush=True)
+            return 1
         # The member's tool commands (its `msg join` first) are in its session as its CLI is. The start
         # token only for a member with an execution host, the one `join_refusal` checks it for: an
         # option is on the CLI's command line, which every user of the host can read.
@@ -1483,10 +1558,12 @@ class Managed:
         # Without a URL here the server's own DASTEAM_URL would reach them: an empty one is unset to
         # `load_config`, so they resolve the store as the CLI's own processes do.
         tool_env.setdefault("DASTEAM_URL", "")
+        if account and m["cli"] == "codex":  # its `dasteam watch` finds the account's server by it
+            tool_env[HOME_ENV["codex"]] = env[HOME_ENV["codex"]]
         argv = ad.launch_argv(prompt, resume, model=m.get("model"), args=m.get("args") or [], proxy=m.get("proxy"),
-                              tool_env=tool_env)
+                              tool_env=tool_env, env=env)
         how = f"resuming {resume}" if resume else "reset" if reset else "fresh"
-        print(f"dasteam managed: {m['name']} ({m['cli']}, {how}) in {m['cwd']} at "
+        print(f"dasteam managed: {m['name']} ({m['cli']}{f' as {account}' if account else ''}, {how}) in {m['cwd']} at "
               f"{time.strftime('%Y-%m-%d %H:%M:%S %Z')}", flush=True)
         self._enter_cgroup(team["topic"], m["name"])
         try:
@@ -1496,6 +1573,24 @@ class Managed:
             print(f"dasteam managed: cannot start {argv[0]}: {e}", file=sys.stderr, flush=True)
             return 127
         return 0  # not reached
+
+    def _enter_account(self, m: dict[str, Any], account: str | None, env: dict[str, str], resume: str | None,
+                       last: dict[str, Any] | None) -> None:
+        """Point `env`, the environment of member `m`'s CLI, at provider account `account` (None: the
+        host's own login). For Codex: the account's shared server runs, and no other server of this
+        host has the conversation `resume` open any more."""
+        if account:
+            env.update(self.accounts.prepare(account, m["cwd"]))
+        if m["cli"] != "codex" or not self.accounts.enabled or m.get("proxy"):
+            return
+        if account:
+            # The server is every session's on the account, no member's; its hooks find the store by its environment.
+            own = (MANAGED_ENV, MANAGED_START_ENV, "TMUX", "TMUX_PANE")
+            self.accounts.start_server(account, {k: v for k, v in env.items() if k not in own})
+        if resume:
+            self.accounts.build_for((last or {}).get("transcript_path"))
+            self.accounts.wait_released(resume, account, say=lambda text: print(f"dasteam managed: {m['name']}: {text}",
+                                                                                flush=True))
 
     def _enter_cgroup(self, topic: str, name: str) -> None:
         """Put this process, the member's CLI from here on, in the member's cgroup (docs/managed.md,

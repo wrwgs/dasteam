@@ -679,6 +679,9 @@ class DasteamConfig:
     # `enabled = false` opts out and `listen = "HOST:PORT"` overrides the default;
     # `[managed.hosts.<host>] listen` overrides both for one host (docs/managed.md).
     managed: dict[str, Any] = field(default_factory=dict)
+    # `[accounts]`: `root = "/dir"` holds the logins of this machine's provider accounts, for all its
+    # containers (docs/accounts.md); without it there are none.
+    accounts: dict[str, Any] = field(default_factory=dict)
     # `[levels]`: the level of each model (and effort), authoritative (see `dasteam.levels`).
     levels: LevelTable = field(default_factory=lambda: LevelTable.from_config(None))
     # `[prices."<model>"]`: list prices that replace or add to the built-in ones (see `dasteam.prices`).
@@ -1238,6 +1241,7 @@ def load_config(
         files=_files_cfg(merged.get("files")),
         daemon=dict(merged["daemon"]) if isinstance(merged.get("daemon"), dict) else {},
         managed=dict(merged["managed"]) if isinstance(merged.get("managed"), dict) else {},
+        accounts=dict(merged["accounts"]) if isinstance(merged.get("accounts"), dict) else {},
         levels=LevelTable.from_config(merged.get("levels")),
         prices=PriceTable.from_config(merged.get("prices")),
         capabilities=parse_capabilities(merged.get("capabilities")),

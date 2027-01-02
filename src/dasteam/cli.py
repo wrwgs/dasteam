@@ -12,6 +12,7 @@ import sys
 import time
 from pathlib import Path
 
+from . import accounts
 from .adapters.base import SUPPORTED_CLIS, detect_cli_session
 from .adapters.codex import hook_trust, wake_codex_thread
 from .adapters.compaction_hook import COMPACTION_HOOK_CLIS, run_compaction_hook_cli
@@ -199,6 +200,7 @@ def build_parser() -> StrictMetaParser:
 
     # managed teams
     add_managed_parser(sub)
+    accounts.add_parser(sub)
 
     # this machine's fans (docs/fans.md)
     fans_cli.add_parser(sub)
@@ -319,6 +321,10 @@ def _run(args: argparse.Namespace) -> int:
 
     config = load_config(home=args.home, url=args.url)
 
+    if args.cmd == "serve" or args.cmd == "managed" and args.managed_cmd in ("limits", "serve"):
+        # The login of sessions without an account here (`Accounts.default`), for what asks the CLI.
+        os.environ.update(accounts.Accounts(config).default_env())
+
     if args.cmd in roles.ACTIONS:
         return roles.run(config, args.cmd, args.roles, args.queue)
 
@@ -400,6 +406,9 @@ def _run(args: argparse.Namespace) -> int:
             return serve(config)
         finally:
             singleton.release(lock)
+
+    if args.cmd == "accounts":  # this machine's directories: no store
+        return accounts.run(args, config)
 
     if args.cmd == "managed" and args.managed_cmd == "limits":  # no store: another host's bridge asks over ssh
         print(reply_line(args.cli, config.home))

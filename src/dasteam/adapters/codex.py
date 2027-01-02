@@ -20,7 +20,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -32,8 +32,9 @@ MAX_WAKE_PROMPT_BYTES = 1000
 WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
-def default_codex_socket() -> Path:
-    codex_home = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser()
+def default_codex_socket(env: Mapping[str, str] | None = None) -> Path:
+    """The control socket of the shared server of the `$CODEX_HOME` of `env` (None: this process's)."""
+    codex_home = Path((os.environ if env is None else env).get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser()
     return codex_home / "app-server-control" / "app-server-control.sock"
 
 
@@ -189,6 +190,25 @@ def thread_status(thread_id: str, *, socket_path: Path | None = None, timeout_s:
     return res.get("status")
 
 
+def thread_loaded(thread_id: str, socket_path: Path, *, timeout_s: float = 10.0) -> bool:
+    """Whether the shared server at `socket_path` has `thread_id` open, and so alone writes it. False
+    when no server answers there."""
+    try:
+        with _shared_server("dasteam-accounts", socket_path, timeout_s) as call:
+            cursor: str | None = None
+            for page in range(THREAD_LIST_MAX_PAGES):
+                res = call(2 + page, "thread/loaded/list", {"cursor": cursor} if cursor else {})
+                if thread_id in (res.get("data") or []):
+                    return True
+                cursor = res.get("nextCursor")
+                if not isinstance(cursor, str) or not cursor:
+                    break
+    except (OSError, EOFError, RuntimeError, ValueError):
+        pass
+    return False
+
+
+THREAD_LIST_MAX_PAGES = 50
 # What one `model/list` answer may hold: pages asked for, and model names kept.
 MODEL_LIST_MAX_PAGES = 10
 MODEL_LIST_MAX = 200
@@ -316,13 +336,13 @@ def limits(cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> list[dict[str, 
     return limits_detail(cwd, timeout_s=timeout_s)[0]
 
 
-def hook_trust(cwd: Path, *, timeout_s: float = 10.0) -> list[dict[str, str]]:
+def hook_trust(cwd: Path, *, timeout_s: float = 10.0, env: dict[str, str] | None = None) -> list[dict[str, str]]:
     """Dasteam's hooks as Codex finds them for a session in `cwd` (`$CODEX_HOME` and the project), each
     with its `event`, its `source` file and its `state`. Codex runs only those `trusted` or `managed` and
     skips the others: `untrusted` (new), `modified` since the user trusted it, or `disabled`. The answer
     comes from a short-lived `codex app-server`; it changes no trust."""
     try:
-        reply = _app_server_call("hooks/list", {"cwds": [str(cwd)]}, cwd=cwd, timeout_s=timeout_s)
+        reply = _app_server_call("hooks/list", {"cwds": [str(cwd)]}, cwd=cwd, timeout_s=timeout_s, env=env)
     except (OSError, ValueError) as e:
         raise ServiceUnavailable(f"cannot ask Codex for its hooks: {e}") from e
     if "result" not in reply:
