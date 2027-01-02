@@ -258,13 +258,14 @@ def _linux_cgroup_cpu_quota(cores_total: int) -> float:
     return float(cores_total)
 
 
-def _linux_cgroup_mem() -> dict[str, float] | None:
+def _linux_cgroup_mem(root: Path = Path("/sys/fs/cgroup")) -> dict[str, float] | None:
     """Return the container's cgroup v2 memory view if it has a finite memory.max, else None.
 
-    Keys: `limit`, `avail` (memory.max - memory.current, which charges the cgroup's own page
-    cache and slab as used), and, from memory.stat, `cache` (file) and `slab` (slab_reclaimable).
+    Keys: `limit`, `free` (memory.max - memory.current), `avail` (`free` plus the inactive file
+    cache that is neither dirty nor under writeback, which the kernel drops on demand; active
+    cache and slab stay counted as used), and, from memory.stat, `cache` (file) and `slab`
+    (slab_reclaimable).
     """
-    root = Path("/sys/fs/cgroup")
     try:
         max_s = (root / "memory.max").read_text(encoding="utf-8").strip()
         if max_s == "max":
@@ -273,16 +274,21 @@ def _linux_cgroup_mem() -> dict[str, float] | None:
         cur = int((root / "memory.current").read_text(encoding="utf-8").strip()) / GIB
     except (OSError, ValueError):
         return None
-    out = {"limit": lim, "avail": max(0.0, lim - cur)}
+    out = {"limit": lim, "free": max(0.0, lim - cur)}
+    stat: dict[str, int] = {}
     try:
         for line in (root / "memory.stat").read_text(encoding="utf-8").splitlines():
             k, _, v = line.partition(" ")
-            if k == "file":
+            if k in ("inactive_file", "file_dirty", "file_writeback"):
+                stat[k] = int(v)
+            elif k == "file":
                 out["cache"] = int(v) / GIB
             elif k == "slab_reclaimable":
                 out["slab"] = int(v) / GIB
     except (OSError, ValueError):
         pass
+    back = max(0, stat.get("inactive_file", 0) - stat.get("file_dirty", 0) - stat.get("file_writeback", 0))
+    out["avail"] = min(lim, out["free"] + back / GIB)
     return out
 
 
@@ -291,8 +297,8 @@ def linux_memory(mi: dict[str, float], cg: dict[str, float] | None) -> dict[str,
 
     `headroom` is MemAvailable without SReclaimable: the kernel counts reclaimable slab as
     available, but under pressure it gives slab back far slower than page cache, so admitting
-    work against it lets free memory reach zero. A cgroup's `avail` already charges its own
-    cache and slab as used, so it caps both `avail` and `headroom` unchanged.
+    work against it lets free memory reach zero. A cgroup's `avail` counts only its inactive clean
+    file cache as available, never its slab, so it caps both `avail` and `headroom` unchanged.
     """
     tot = mi.get("MemTotal", 0.0)
     avail = mi.get("MemAvailable", mi.get("MemFree", 0.0))
@@ -307,7 +313,8 @@ def linux_memory(mi: dict[str, float], cg: dict[str, float] | None) -> dict[str,
         tot = min(tot, cg["limit"]) if tot else cg["limit"]
         avail = min(avail, cg["avail"])
         headroom = min(headroom, cg["avail"])
-        free = min(free, cg["avail"]) if free is not None else cg["avail"]
+        cg_free = cg.get("free", cg["avail"])
+        free = min(free, cg_free) if free is not None else cg_free
         cache = cg.get("cache")
         slab = cg.get("slab")
     return {

@@ -42,6 +42,7 @@ from dasteam.platform.metrics import (
     boot_id,
     darwin_memory,
     is_container,
+    _linux_cgroup_mem,
     linux_memory,
     recommend_concurrency,
     ru_maxrss_gib,
@@ -231,6 +232,22 @@ class TestPlatformAndAdapters(unittest.TestCase):
         self.assertEqual(linux_memory(mi, {**cg, "slab": 0.0})["kernel_slab"], 32.0)
         # Without SReclaimable (older kernels) headroom is MemAvailable.
         self.assertEqual(linux_memory({"MemTotal": 8.0, "MemAvailable": 5.0}, None)["headroom"], 5.0)
+
+    def test_container_counts_inactive_clean_file_cache_as_available(self) -> None:
+        gib = 1 << 30
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "memory.max").write_text(f"{30 * gib}\n")
+            (root / "memory.current").write_text(f"{25 * gib}\n")
+            self.assertEqual(_linux_cgroup_mem(root)["avail"], 5.0)  # no memory.stat
+            (root / "memory.stat").write_text(f"file {24 * gib}\ninactive_file {23 * gib}\n"
+                                              f"file_dirty {gib}\nfile_writeback {gib}\n")
+            cg = _linux_cgroup_mem(root)
+            self.assertEqual((cg["avail"], cg["free"]), (26.0, 5.0))
+            mem = linux_memory({"MemTotal": 60.0, "MemAvailable": 58.0, "MemFree": 22.0}, cg)
+            self.assertEqual((mem["headroom"], mem["free"]), (26.0, 5.0))
+            (root / "memory.stat").write_text(f"inactive_file {gib}\nfile_dirty {2 * gib}\n")
+            self.assertEqual(_linux_cgroup_mem(root)["avail"], 5.0)
 
         m = HostMetrics(16, 16.0, 0.0, 100.0, 0, 78.0, 48.0, 30.0, 0.0, 0.0, 0.0, "normal", "b1", False,
                         mem_free_gib=0.4, mem_cache_gib=9.0, mem_slab_gib=32.0, mem_headroom_gib=16.0)
