@@ -3941,7 +3941,7 @@ function memberCliText(r) {
   return (r.cli || "") + (r.model ? "/" + shortModel(r.model) : "");
 }
 // A member's free slots by level, highest first, as its row's accessible name and its chip's title say
-// them: `free L6=1, L4=2` (the chip shows a ring, an open slot, for the word), "" without any.
+// them: `free L6=1, L4=2` (the chip shows an idle sign, two z's, for the word), "" without any.
 function memberFreeChip(r) {
   const levels = Object.entries(r.free_levels || {}).filter(x => x[1] > 0).sort((a, b) => b[0] - a[0]);
   return levels.length ? "free " + levels.map(([l, n]) => `L${l}=${n}`).join(", ") : "";
@@ -4005,7 +4005,7 @@ function memberMemText(m) {
 function memberParts(r, needsYou, c, parent, more) {
   const free = parent || more ? "" : memberFreeChip(r), mem = r.session_mem;
   return [el("span", { class: "mname" }, memberName(r, parent), memberDot(r, needsYou)), memberPhrase(r, parent), c ? limitMark(c.limits, c.limitsStale) : null,
-    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null, parent ? null : memberAllow(c),
+    el("span", { class: "mend" }, more, free ? el("span", { class: "mfree", title: free }, cardGlyph("idle"), free.slice("free ".length)) : null, parent ? null : memberAllow(c),
       mem ? el("span", { class: "num faint age", title: memberMemText(mem), text: mem.mem_gib.toFixed(1) + "G" }) : null, memberSeen(r), parent ? null : memberOpen(c))];
 }
 // The lines under a member's first.
@@ -4200,7 +4200,7 @@ function renderRoster(s) {
     for (const n of awake) for (const [l, k] of Object.entries(n.r.free_levels || {})) if (k > 0) levels[l] = (levels[l] || 0) + k;
     const free = memberFreeChip({ free_levels: levels });
     tn.count.textContent = `${list.length} member${list.length === 1 ? "" : "s"}`;
-    const freeChip = free ? el("span", { class: "mfree", title: free }, cardGlyph("slot"), free.slice("free ".length)) : null;
+    const freeChip = free ? el("span", { class: "mfree", title: free }, cardGlyph("idle"), free.slice("free ".length)) : null;
     const showTeamAdd = !ui.topic && term.teams.some(x => x.topic === t);
     if (tn.addBtn.classList) tn.addBtn.classList.toggle("on", typeof activePopup !== "undefined" && activePopup === "addmember" && !!term.add && term.add.team.topic === t);
     setChildren(tn.head, [tn.btn, folded ? teamNeeds(awake, card) : null, tn.count, freeChip, showTeamAdd ? tn.addBtn : null]);
@@ -5682,8 +5682,9 @@ function cardGlyph(name) {
     return el("span", { class: "tbtn-ico", "aria-hidden": "true" });
   }
   const shapes = {
-    slot: [  // an open slot: a hollow ring
-      ["circle", { cx: "8", cy: "8", r: "5" }],
+    idle: [  // two sleeper's z's: capacity nobody is using
+      ["path", { d: "M2.25 7.5h5.5l-5.5 6h5.5" }],
+      ["path", { d: "M9.5 2.5h4.25L9.5 7.25h4.25" }],
     ],
     subagents: [  // one node over two
       ["circle", { cx: "8", cy: "4", r: "2" }],
