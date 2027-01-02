@@ -28,6 +28,8 @@ Delegate priority, never thread counts or `nice` values. A task with `--pr` clos
 | A ruling reached only you | Mail it once to those it affects; record it | Leaving it only in mail: the next session loses it |
 | A queue result or alert concerns a member | Nothing: the member has it. Act when an alert is escalated to you | Forwarding it; "saw job X" mail |
 | The architect | Soundness findings, ruling requests, merge and ready decisions, owner decisions | Receipts, status, capacity, liveness, tip moves, `--cc` |
+| A stage of a task the architect designed or ruled on ends, or it hits a surprise | Tell the architect, one mail per stage change | Every detail; learning of it from the owner |
+| A design choice comes up, or you see a problem in the architect's design | Ask the architect first; then build what was designed | Deciding it alone; building something else |
 | Another team's mail (`Sender@their-team` in your topic) | Answer with `msg send --re <id>`, or hand it to the right member | |
 | A soundness issue, regression, vanished rejection or owner decision | Quote it verbatim, with message and artifact ids | Paraphrasing it |
 | A decision only the owner can make | Ask with `msg ask-owner`, with your recommendation, also when he is in your session (then also say it in chat) | Asking only in chat; leaving a member's question to him unasked |
