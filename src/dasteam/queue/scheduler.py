@@ -76,7 +76,7 @@ from .capabilities import needs_reason
 from .gittree import joined_identity
 from .checkout import charge_key
 from .manifest import derive, write_sets_overlap
-from .mem_spread import FEW_MIN, W_ALL, Fit, MemSpread, kill_widens, rows_version, run_id
+from .mem_spread import FEW_MIN, W_ALL, W_FAM, Fit, MemSpread, kill_widens, rows_version, run_id
 from .private_typicals import PrivateTypicals
 from .workload_model import model_profile
 
@@ -831,6 +831,24 @@ class History:
             return None
         return tuple(float(self._private_peak(r)) for r in peaks), mapped  # type: ignore[arg-type]
 
+    def _family_private_p99(self, rows: list[dict[str, Any]]) -> float | None:
+        """Nearest-rank p99 of the raw valid uncensored private peaks in the latest `W_FAM`
+        such samples of a family, or None when none exist."""
+        peaks = [
+            float(peak)
+            for r in _last(rows, lambda r: self._private_peak(r) is not None and self._typical_row(r), W_FAM)
+            if (peak := self._private_peak(r)) is not None
+        ]
+        if not peaks:
+            return None
+        peaks.sort()
+        return round(peaks[min(len(peaks) - 1, math.ceil(0.99 * len(peaks)) - 1)], 3)
+
+    def family_private_p99_gib(self, spec: Mapping[str, Any]) -> float | None:
+        """Cached nearest-rank p99 of raw valid uncensored private peaks in the latest `W_FAM`
+        such samples of `spec`'s family, or None when none exist."""
+        return self._of_runs(True, spec["key_family"], "family_private_p99", self._family_private_p99)
+
     def _own_private_level(self, spec: dict[str, Any]) -> tuple[tuple[float, ...], float] | None:
         """`_level_private` of the workload of `spec` while it has too few runs to be the memory key
         (`_memory_levels`); None for a shard whose memory key is not decided by that."""
@@ -899,6 +917,9 @@ class History:
         (`_global_private_level`). For exact and family, the upper bound is that typical under
         the private spread (`_private_spread`): the same exceedance target as the combined
         reservation, with the order statistic only once the command's own window defines one.
+        For family-only admission, that bound is also floored at the nearest-rank p99 of the
+        latest `W_FAM` raw valid uncensored private peaks of the family (at most the shard's cap),
+        cached by the family history version (`family_private_p99_gib`).
         Each past run is scored against the private typical that the exact or
         family rule would have planned from earlier peaks, not against the stored combined
         `typ_gib`. For global, the upper bound is `max(p99, 2.0)` over the `W_ALL`
@@ -936,6 +957,10 @@ class History:
             return None
         cap = self.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
         reserved = max(typical, min(self.private_spread.reservation_gib(typical, fit), cap))
+        if exact is None:
+            family_p99 = self.family_private_p99_gib(spec)
+            if family_p99 is not None:
+                reserved = max(reserved, min(family_p99, cap))
         return typical, max(typical, round(reserved, 3), self.censored_private_floor_gib(spec)), source, mapped
 
     def typical_s(self, key_exact: str, key_family: str) -> float | None:
@@ -2360,10 +2385,19 @@ def _private_plan_memory_with_level(
     if charge is None:
         return None
     typical, bound, _ = declared_mem_gib(typical, upper, source, spec.get("mem_gib"))
-    bound = max(bound, history.censored_private_floor_gib(spec))
+    censored_floor = history.censored_private_floor_gib(spec)
+    bound = max(bound, censored_floor)
     own = source.startswith(WORKLOAD_LEVEL)
     if not (own or source.startswith("global(")):
         bound = min(bound, float(combined_bound_gib))
+        if source.startswith("family("):
+            family_p99 = history.family_private_p99_gib(spec)
+            if family_p99 is not None:
+                cap = history.mem_cap_gib(spec["key_exact"], spec["key_family"], spec.get("mem_cap_gib"))
+                floor = min(family_p99, cap)
+                if spec.get("mem_gib") is not None:
+                    floor = min(floor, float(spec["mem_gib"]))
+                bound = max(bound, floor, censored_floor)
     mean = history.mem_mean_gib(spec["key_workload"] if own else history.memory_key(spec), spec["key_family"])
     return typical, bound, mean, mapped, charge, source
 
@@ -2379,9 +2413,12 @@ def private_plan_memory(
     the private spread after the shard's declaration, then the minimum of that and
     `combined_bound_gib` (the combined reservation of this same start), which does not
     cut a workload's own runs or the global level (`global(n)`): it comes from the
-    command's family then. The caller reserves that bound and charges `mapped` once on
-    `charge_key`. None keeps the combined reservation and adds no tree charge: the flag
-    is off, the level does not qualify, or there is neither a checkout nor a workspace."""
+    command's family then. For family-only admission (`family(n)`), the `W_FAM` p99 floor
+    (bounded by shard cap and declaration, with censored floors preserved) also survives
+    a smaller `combined_bound_gib`. The caller reserves that bound and charges `mapped`
+    once on `charge_key`. None keeps the combined reservation and adds no tree charge:
+    the flag is off, the level does not qualify, or there is neither a checkout nor a
+    workspace."""
     got = _private_plan_memory_with_level(history, spec, combined_bound_gib)
     return None if got is None else got[:5]
 
