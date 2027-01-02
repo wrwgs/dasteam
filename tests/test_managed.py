@@ -43,6 +43,7 @@ from dasteam.managed.cli import run_managed
 from dasteam.managed.tmux import SOCKET, Tmux, TmuxError, team_socket
 from dasteam.msg.cli import run_cli as msg_cli
 from dasteam.platform import process
+from dasteam.platform.metrics import is_container
 from dasteam.tui.web import LOCAL_HOSTS, Dashboard, make_handler
 from http.server import ThreadingHTTPServer
 from dasteam.store.db import LocalStore
@@ -92,6 +93,10 @@ echo ready > "$out.ready.tmp" && mv "$out.ready.tmp" "$out.ready"
 while :; do sleep 60 & wait "$!"; done
 """
 
+
+# What agy gets besides the asked arguments where the tests run: in a container, no permission prompts. The launch
+# happens in another process, so patching the detection here would not reach it.
+AGY_BOXED = ["--dangerously-skip-permissions"] if is_container() else []
 
 class Home:
     """A temporary dasteam home with a private tmux socket directory and fake CLIs."""
@@ -624,7 +629,7 @@ class TestManagedTmux(unittest.TestCase):
         self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Iris"))
         self.assertEqual(self.add("Iris", cli="agy", proxy="staging", prompt="P")["proxy"], "staging")
         self.assertEqual(self.h.wait_file(self.h.out / "agy-Iris.argv").splitlines(),
-                         ["--proxy=staging", "--prompt-interactive", "P"])
+                         ["--proxy=staging", *AGY_BOXED, "--prompt-interactive", "P"])
         self.add("Grace", cli="grok", model="g", prompt="P")
         self.assertEqual(self.h.wait_file(self.h.out / "grok-Grace.argv").splitlines(), ["--model", "g", "P"])
         self.mg.remove("Iris")
@@ -1067,7 +1072,7 @@ class TestLifecycle(unittest.TestCase):
         (self.h.bin / "agy-cli").write_text(FAKE_CLI)
         (self.h.bin / "agy-cli").chmod(0o755)
         self.mg.add("Iris", cli="agy", role="developer", cwd=str(self.h.work), prompt="P")
-        self.assertEqual(self.h.wait_file(self.h.out / "agy-cli-Iris.argv").splitlines(), ["--prompt-interactive", "P"])
+        self.assertEqual(self.h.wait_file(self.h.out / "agy-cli-Iris.argv").splitlines(), [*AGY_BOXED, "--prompt-interactive", "P"])
         child = int(self.h.wait_file(self.h.out / "agy-cli-Iris.pid"))
         # Its Stop hook records the CLI, not the launcher (the pane's process).
         self.h.store.join_session(session_id="C-1", agent="Iris", topics=["alpha"], cli="agy", host=socket.gethostname())
@@ -1591,7 +1596,7 @@ class TestBridge(unittest.TestCase):
                               token=self.token)
         self.assertEqual((code, res["proxy"]), (200, "prod"), res)
         self.assertEqual(self.h.wait_file(self.h.out / "agy-Iris.argv").splitlines(),
-                         ["--proxy=prod", "--prompt-interactive", "Hi"])
+                         ["--proxy=prod", *AGY_BOXED, "--prompt-interactive", "Hi"])
         code, res = http_json(self.url, "POST", "/add", {"name": "Grace", "cli": "grok", "role": "developer",
                                                          "cwd": str(self.h.work), "proxy": "prod"}, token=self.token)
         self.assertEqual(code, 400)
