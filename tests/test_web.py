@@ -221,7 +221,7 @@ const term = { teams: [], cards: new Map() };  // no managed team shown
 const fn = name => page.match(new RegExp("^function " + name + "\\(.*?^}", "ms"))[0];
 const line = name => page.match(new RegExp("^function " + name + "\\(.*$", "m"))[0];  // a function on one line
 eval([fn("el"), fn("valueToken"), fn("nameToken"), fn("age"), line("replace"), line("setText"), fn("section"), fn("layoutOrder"), fn("setChildren"),
-      fn("cardGlyph"), fn("memberCliText"), fn("memberFree"), fn("memberFreeChip"), fn("memberStatusText"), fn("memberStatus"), fn("memberPhrase"), fn("limitClass"), fn("limitName"), fn("limitText"), fn("limitTop"), fn("limitFigure"), fn("limitMark"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberSeen"), fn("memberOpen"), fn("memberAllow"), fn("offersText"), fn("offersSet"), fn("memberUnder"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("addMemberIcon"), fn("renderRoster"), fn("toggleKids"), fn("toggleTeam"), fn("teamNeeds"), fn("teamShells"),
+      fn("cardGlyph"), fn("memberCliText"), fn("memberFreeChip"), fn("memberStatusText"), fn("memberStatus"), fn("memberPhrase"), fn("limitClass"), fn("limitName"), fn("limitText"), fn("limitTop"), fn("limitFigure"), fn("limitMark"), fn("memberDotClass"), fn("memberDot"), fn("memberName"), fn("memberSeen"), fn("memberOpen"), fn("memberAllow"), fn("offersText"), fn("offersSet"), fn("memberUnder"), fn("memberLineText"), fn("memberParts"), fn("memberStateWords"), fn("memberFreeText"), fn("memberHover"), fn("memberRowAttrs"), fn("memberEntry"), fn("managedEntry"), fn("addMemberIcon"), fn("renderRoster"), fn("toggleKids"), fn("toggleTeam"), fn("teamNeeds"), fn("teamShells"),
       page.match(/^const kv = .*$/m)[0],
       page.match(/^const rosterInTopic = .*$/m)[0], page.match(/^const shortModel = .*$/m)[0], page.match(/^const termId = .*$/m)[0], page.match(/^const rosterView = .*$/m)[0],
       "const narrowLayout = () => false;",
@@ -302,7 +302,7 @@ assert.deepEqual(lines.map(l => [...l.children.slice(0, 2).map(c => c.textConten
   [["Hector", "manager · fable", ["mfree", "L7=1, L6=2"], ["num faint age", "5s"], ["mopen", ""]],
    [".a", "sonnet · running step 3", ["num faint age", "5s"]],
    ["Zed", "", ["num faint age", "5s"], ["mopen", ""]], ["Yan", "", ["num faint age", "5s"], ["mopen", ""]]]);
-assert.ok(!/claude|L\d|standby/i.test(byId.roster.textContent.replace("L7=1, L6=2", "")));
+assert.ok(!/claude|L\d|standby/i.test(byId.roster.textContent.replaceAll("L7=1, L6=2", "")));
 // No native tooltip in a row's line, but the name's own (the whole name) and the free chip's, whose
 // ring stands for the word.
 assert.deepEqual(lines.map(l => l.all().filter(n => n.attrs.title != null).map(n => n.attrs.title)), [["Hector", "free L7=1, L6=2"], ["Hector.a"], ["Zed"], ["Yan"]]);
@@ -319,7 +319,9 @@ for (const said of ["waiting on #7", "standby until 9", "listening; 3 free"]) as
 assert.ok(/\.member \.mstatus \{ white-space: nowrap; overflow: hidden; text-overflow: ellipsis; \}/.test(page));
 // The team's heading counts its members and the free slots shown.
 const counts = () => byId.roster.all().filter(n => n.className === "tcount").map(n => n.textContent);
-assert.deepEqual(counts(), ["3 members · 3 free"]);
+assert.deepEqual(counts(), ["3 members"]);
+const heads = byId.roster.all().filter(n => n.className === "teamhead");
+assert.deepEqual(heads.map(h => h.all().filter(n => n.className === "mfree").map(n => n.attrs.title)), [["free L7=1, L6=2"]]);
 for (const gone of ["openStatus", "-webkit-line-clamp: 2", "function memberCard("]) assert.ok(!page.includes(gone), gone);
 // The phrase is cut first, then the name, and never the right end.
 assert.ok(page.includes(".member .mphrase { flex: 0 9999 auto; min-width: 0;") && page.includes(".member .mname { flex: 0 1 auto;") && page.includes(".member .mend { flex: none; margin-left: auto;"));

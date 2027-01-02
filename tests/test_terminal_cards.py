@@ -76,7 +76,7 @@ const addSync = (a, team) => { a.team = team; };  // as the page's: the form fol
 eval(["inTopic", "rosterInTopic", "term", "rosterView", "TERM_CONTROLS", "CARD_MIN", "cardMin", "cardOwn", "LAYOUT_COL_W", "LAYOUT_DEFAULT", "LAYOUT_PLACED", "CARD_PALETTE", "termId", "layoutCopy", "layoutKey", "layoutState",
        "MACHINE_HOMES_KEY"]
        .map(name => pick(new RegExp("^const " + name + " = .*$", "m"))).join("\n") + "\n"
-     + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberFree", "memberFreeChip", "memberStatusText", "memberStatus", "memberPhrase", "limitClass", "limitName", "limitText", "limitTop", "limitFigure", "limitMark", "tokenText", "contextText", "memberDotClass", "memberDot", "memberName", "memberSeen", "memberOpen", "memberAllow", "offersText", "offersSet", "memberUnder", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStateWords", "memberFreeText", "memberHover", "memberRowAttrs", "memberEntry", "managedEntry",
+     + ["valueToken", "nameToken", "layoutOrder", "setChildren", "memberAsleep", "sessionText", "memberState", "memberCliText", "memberFreeChip", "memberStatusText", "memberStatus", "memberPhrase", "limitClass", "limitName", "limitText", "limitTop", "limitFigure", "limitMark", "tokenText", "contextText", "memberDotClass", "memberDot", "memberName", "memberSeen", "memberOpen", "memberAllow", "offersText", "offersSet", "memberUnder", "memberLineText", "termHeaderLine", "termDot", "memberParts", "memberStateWords", "memberFreeText", "memberHover", "memberRowAttrs", "memberEntry", "managedEntry",
         "renderRoster", "cardGlyph", "termChatIcon", "termChatSetIcon", "termChatCaps", "termChatPrimaryMode", "termChatComposerSync", "speechShow", "termChatMount", "termCard", "termShow", "termClose", "termClearHeldCopy", "termWheelDetach", "termWheelSync", "termDetach", "termDrop", "addMemberIcon", "addCardPlace", "addCardPosition", "addOpen", "addShow", "termSync", "layoutTidy", "layoutIds", "layoutDefault", "layoutOpen", "layoutForget",
         "layoutRec", "layoutStore", "layoutApply", "layoutView", "layoutRead", "stateDot", "shellTitle", "shellCard", "teamNeeds", "teamShells", "shellGone", "machineHome", "machineHomeKeep", "layoutFind", "layoutHide", "layoutShow", "layoutOnPage", "layoutReconcile",
         "layoutSizeCard", "layoutMove", "layoutLoad"].map(fn).join("\n") + "\n" + line("termNote")
@@ -365,15 +365,15 @@ const heads = i => head(i).children.map(n => n.className);
 show(s(5));
 // Open: the arrow and the name are one button; no sign, as the rows show who is down.
 assert.deepEqual([btn(0).tag, btn(0).children.map(n => n.textContent), btn(0).attrs["aria-expanded"], heads(0)],
-  ["button", ["▾", "t"], "true", ["tfold", "tcount", "taddbtn"]]);
+  ["button", ["▾", "t"], "true", ["tfold", "tcount", "mfree", "taddbtn"]]);
 assert.equal(team(0).children.length, 2);
 const ada = T.term.cards.get("term:t/ada"), kept = btn(0), rowsBefore = names();
 entry(item("T:Ada")).on.click();
 ada.chatInput = { value: "a draft" };
 // Folded: the heading alone, with its counts and what needs a look; the other team is as it was.
 kept.on.click(); show(s(6));
-assert.deepEqual([team(0).children.length, btn(0).children[0].textContent, btn(0).attrs["aria-expanded"], heads(0)], [1, "▸", "false", ["tfold", "tneeds", "tcount", "taddbtn"]]);
-assert.equal(head(0).children[2].textContent, "3 members · 2 free");
+assert.deepEqual([team(0).children.length, btn(0).children[0].textContent, btn(0).attrs["aria-expanded"], heads(0)], [1, "▸", "false", ["tfold", "tneeds", "tcount", "mfree", "taddbtn"]]);
+assert.equal(head(0).children[2].textContent, "3 members");
 assert.deepEqual(head(0).children[1].children.map(n => [n.className, n.textContent, n.title]), [["state is-down", "2", "2 down"]]);
 assert.deepEqual([team(1).children.length, heads(1)], [2, ["tfold", "tcount"]]);
 assert.equal(texts.rcount, "5");
@@ -386,7 +386,7 @@ assert.ok(T.term.cards.get("term:t/ada") === ada && ada.open);
 assert.equal(ada.chatInput.value, "a draft");
 // Open again: every row is back, the shells too.
 ada.chatWaiting = false; kept.on.click(); show(s(8));
-assert.deepEqual([names(), heads(0), btn(0) === kept], [rowsBefore, ["tfold", "tcount", "taddbtn"], true]);
+assert.deepEqual([names(), heads(0), btn(0) === kept], [rowsBefore, ["tfold", "tcount", "mfree", "taddbtn"], true]);
 assert.equal(team(0).children[1].children.at(-1).children[0].className, "tshells");
 """, str(PAGE)], check=True)
 
