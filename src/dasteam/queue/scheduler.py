@@ -3794,7 +3794,9 @@ class _Plan:
         sets it. None: its one `est`, which no worker changes."""
         as_is = not self._cpu_cap_factors and not c.spec.get("apply")
         # A kill at its cap is not its failure, so only a shard that may run again is a doubt run.
-        doubts = bool(self._doubt_hosts) and c.spec.get("mem_gib") is None and runs_again(c.spec)
+        # Only a young key can be one: every other keeps the one estimate, without a call per worker.
+        doubts = (bool(self._doubt_hosts) and c.spec.get("mem_gib") is None and runs_again(c.spec)
+                  and self.history.doubt_size_gib(c.spec) is not None)
         reached = self.reached.of(c.job_id, c.shard_id, c.spec)
         whole: Callable[[str | None], PlanEstimate]
         if self.estimate is None:
