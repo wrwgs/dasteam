@@ -30,7 +30,7 @@ DEFAULT_LEVELS: dict[int, tuple[str, ...]] = {
     8: ("fable",),
     7: ("astra",),
     6: ("opus", "neon", "carbon"),
-    5: ("kimi", "sol", "grok-4.7"),
+    5: ("kimi", "sol", "grok-4.7", "helium"),
     4: ("sonnet", "terra"),
 }
 
