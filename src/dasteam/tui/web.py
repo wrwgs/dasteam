@@ -280,6 +280,7 @@ class Dashboard:
         self.config.web = web
         self.config.managed = current.managed
         self.config.prices = current.prices
+        self.config.levels = current.levels
         self.ui, self.ui_errors = ui_settings(web)
         for err in self.ui_errors:
             print(f"dasteam top --http: {err}", file=sys.stderr, flush=True)
@@ -288,6 +289,8 @@ class Dashboard:
 
     def refresh(self) -> None:
         self.reload_settings()
+        if isinstance(self.store, LocalStore):
+            self.store.reload_config()  # the store's `[levels]` count the free slots `who` reports
         try:
             snap = collect(self.store, self.config, self.sampler, queue_name=self.queue_name, job_limit=500,
                            alert_limit=200, msg_limit=self.msg_limit, tasks=True, bodies=True,
