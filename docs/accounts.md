@@ -51,7 +51,8 @@ The difference comes from how each CLI renews a login. Claude Code writes a new 
 - **A new Claude account** takes over the theme, the MCP servers and, for a member's working directory, the trust given in the home's `.claude.json`, so that its first session does not stop at a question.
 - **Codex's `state_5.sqlite`** is linked, because Codex resumes a thread only through that database. SQLite follows the link and keeps the `-wal` and `-shm` files beside the real file. The database names the account that made each thread (ids, no token); it stays on the machine.
 - **The path of a Codex thread** is recorded as the account directory it started in. `dasteam managed run` makes that directory again where it is missing; do not delete the directory of an account that has started threads.
-- **A file where a link belongs** is left alone, since a session may have it open. `create` names it. A start is refused only when it is a transcript directory or the thread database.
+- **A file where a link belongs** is left alone, since a session may have it open. `create` names it, and each start says in one line which files the account has of its own. A start is refused only when it is a transcript directory or the thread database.
+- **A link to another place** is refused, not replaced: another container made it, whose home has another path. All containers that share a root need the same home path.
 
 ## Codex servers
 
@@ -69,6 +70,20 @@ A server keeps a thread open for 60 s after the last terminal on it is gone, the
 
 Signing the account in again with `create` needs none of this: it is a login of its own, and the home's stays.
 
-## Limits
+## Limits and the Accounts card
 
-The [account limits](managed.md#account-limits) on the dashboard are those of the login a host's CLI finds by itself. A member on a named account shows none yet.
+Each container's bridge publishes which accounts the container has and reads the [limits](managed.md#account-limits) of every one that is signed in, every 5 minutes, also of those no member uses. An account has one reading for all machines: a bridge skips it while another's is under 5 minutes old. Two logins are the same account when a hash of the provider's own ids is the same; the store holds that hash, and no email, id or token. A login that does not tell its ids has a reading per container.
+
+The dashboard's **Accounts** card is there while a container has an account, with a row for each:
+
+| Column | Content |
+|---|---|
+| account | Its name. In red, the hosts where the same label is another account; in yellow, the other labels of the same account |
+| limits | As on a member's card; all windows are the tooltip |
+| logged in on | The containers that have it, which of them has it as the default, and what is wrong there: `signed out`, or why the limits could not be read |
+| used by | The members on it, by team, with those that run on it by their container's default |
+
+A member on an account shows the account's name in its terminal card's header, which opens the card, in place of the limits. The `account_limit` alert names the account, the members on it, and the accounts of that provider that have room.
+
+- **Not shown:** that a login has expired. The CLIs do not say so without a request of their own; the limits then are not readable. While another machine reads the account, this one does not ask, and shows nothing wrong.
+- **An execution host without a bridge** publishes no accounts. A member's account there is read over ssh, for that host, and the other accounts it has are not listed.

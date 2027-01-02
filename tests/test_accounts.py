@@ -131,7 +131,11 @@ class TestDirectories(AccountsCase):
         (d / "config.toml").write_text("mine")
         self.assertEqual(len(self.acc.build("codex/work")), 1)
         self.assertEqual((d / "config.toml").read_text(), "mine")
-        self.acc.prepare("codex/work")  # a setting of its own stops nothing
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.acc.prepare("codex/work")  # a setting of its own stops nothing, and is said
+        self.assertEqual(err.getvalue().count("\n"), 1)
+        self.assertIn("codex/work has its own copy of config.toml", err.getvalue())
         (d / "state_6.sqlite").write_text("")  # what a newer Codex made there
         with self.assertRaisesRegex(UsageError, "state_6.sqlite"):
             self.acc.prepare("codex/work")
@@ -199,7 +203,12 @@ class TestLogins(AccountsCase):
         self.assertEqual(set(json.loads((self.root / "claude" / "work" / ".claude.json").read_text())), {"oauthAccount"})
 
         # Another container of the machine, signed in to the same account, then to another one.
-        other = Accounts(self.config, home=self.tmp / "home2", container=True)
+        elsewhere = Accounts(self.config, home=self.tmp / "home2", container=True)
+        (elsewhere.home / ".claude").mkdir(parents=True)
+        with self.assertRaisesRegex(UsageError, "one home path"):  # its links would take the first one's place
+            elsewhere.build("claude/work")
+        self.home.rename(self.tmp / "first")  # the second container's home has the same path
+        other = Accounts(self.config, home=self.home, container=True)
         (other.home / ".claude").mkdir(parents=True)
         (other.home / ".claude" / ".credentials.json").write_text(claude_login("second"))
         (other.home / ".claude.json").write_text(json.dumps({"oauthAccount": {"accountUuid": "a", "organizationUuid": "o"}}))
@@ -330,6 +339,19 @@ class TestMember(AccountsCase):
         self.assertIsNone(self.mg.restart("Ada", account="none")["account"])
         self.assertIsNone(self.stored())
 
+    def test_a_member_that_does_not_start_again_says_which_account_it_is_on(self) -> None:
+        self.member()
+        self.sign_in("claude/work")
+        with mock.patch.object(self.mg, "start", side_effect=UsageError("no server")), \
+                self.assertRaisesRegex(UsageError, "no server.*on account claude/work now.*managed start Ada"):
+            self.mg.restart("Ada", account="work")
+        self.assertEqual(self.stored(), "claude/work")
+        with mock.patch.object(self.mg, "start", side_effect=UsageError("no server")), \
+                mock.patch.object(self.mg, "_move_to_host", return_value={"host": "box"}), \
+                self.assertRaisesRegex(UsageError, "its host's own login now"):
+            self.mg.restart("Ada", account="none", host="box")
+        self.assertIsNone(self.stored())
+
     def test_a_remote_members_account_is_checked_on_its_host(self) -> None:
         self.member(host="box")
         with mock.patch.object(Managed, "run_bounded", return_value=(1, b"", "dasteam accounts: claude/work is not signed in")), \
@@ -402,7 +424,23 @@ class TestMember(AccountsCase):
 
     def test_the_hosts_limits_are_not_an_accounts(self) -> None:
         self.assertEqual(account_of("local", {"cli": "claude", "account": None}), ("local", "claude"))
-        self.assertIsNone(account_of("local", {"cli": "claude", "account": "claude/work"}))
+        self.assertEqual(account_of("local", {"cli": "claude", "account": "claude/work"}), ("local", "claude/work"))
+
+
+class TestState(AccountsCase):
+    def test_what_the_bridge_publishes_has_no_login(self) -> None:
+        self.sign_in("codex/work", "secret-id")
+        self.sign_in("claude/work", "secret-token")  # a login that does not tell whose it is
+        self.acc.build("claude/new")
+        state = self.acc.state()
+        rows = {r["account"]: r for r in state["accounts"]}
+        self.assertEqual([rows[a]["signed_in"] for a in ("claude/new", "claude/work", "codex/work")], [False, True, True])
+        self.assertRegex(rows["codex/work"]["who"], "^[0-9a-f]{16}$")
+        self.assertIsNone(rows["claude/work"]["who"])
+        self.assertNotIn("secret", json.dumps(state))
+        self.assertEqual(self.acc.reading_env("codex/work"), self.acc.env("codex/work"))
+        with self.assertRaisesRegex(UsageError, "^not signed in$"):
+            self.acc.reading_env("claude/new")
 
 
 if __name__ == "__main__":

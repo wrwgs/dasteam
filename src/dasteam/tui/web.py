@@ -38,7 +38,7 @@ from ..daemon import storewatch
 from ..file_links import MACHINE_RE
 from ..managed import websocket
 from ..managed.bridge import FILE_BODY_MAX, FILE_MAX, PROMPT_BODY_MAX, RAW_CSP, RAW_TYPES
-from ..managed.limits import account_limit_readings, account_of, reset_text
+from ..managed.limits import account_limit_readings, account_of, account_table, holders, is_named, reset_text
 from ..managed.team import CONTROLS, DEFAULT_PROMPT, MOVE_WAIT_S, SSH_HOST_RE, Managed, record_offers
 from ..platform.metrics import HostSampler
 from ..queue.cli import change_prio
@@ -69,7 +69,7 @@ FILE_MACHINE_RE = re.compile(r"/(file|raw|list)/([A-Za-z0-9][A-Za-z0-9._-]{0,63}
 # terminal and `.../shells/<N>/close` ends it; relayed to the bridge's `/shells` routes.
 SHELLS_RE = re.compile(r"/term/([A-Za-z0-9][A-Za-z0-9._-]{0,119})/shells")
 SHELL_RE = re.compile(SHELLS_RE.pattern + r"/([1-9][0-9]{0,5})")
-SECTIONS = ("queue", "machines", "prs", "alerts", "tasks", "team", "messages", "tokens")
+SECTIONS = ("queue", "machines", "prs", "alerts", "tasks", "team", "messages", "tokens", "accounts")
 AREAS = ("top", "left", "right")
 PALETTE_NAMES = ("default", "solarized", "nord", "contrast", "rose-pine", "dracula", "gruvbox", "everforest", "catppuccin", "tokyo-night")
 DEFAULT_UI: dict[str, Any] = {
@@ -82,7 +82,7 @@ DEFAULT_UI: dict[str, Any] = {
     "terminal_night_tint": "#0e0803",  # terminal mix target at night: #rgb or #rrggbb
     "terminal_day_tint": "#fff3e0",    # terminal mix target by day: #rgb or #rrggbb
     "pr_links": "github",    # github | graphite: where a PR badge opens; or per repository, see ui_settings
-    "layout": {"left": ["team", "prs", "tasks"], "right": ["queue", "machines", "alerts", "messages", "tokens"]},
+    "layout": {"left": ["team", "prs", "tasks"], "right": ["queue", "machines", "alerts", "messages", "tokens", "accounts"]},
     "speech_lang": None,     # BCP 47 tag of the language a terminal's microphone button recognises; None: the browser's
     "as": None,              # the name the person at the page acts as; None: the page only reads
     "allowed_hosts": [],     # extra Host/Origin names allowed (e.g. ["*.ts.net"] for Tailscale)
@@ -304,6 +304,7 @@ class Dashboard:
             snap["token"] = self.token
             snap["can_clear_alerts"] = True
             snap["managed"] = self.managed_teams()
+            snap["accounts"] = self.accounts(snap["managed"])
             snap["store_outage"] = None
             sections = {k: json.dumps(v, default=str, separators=(",", ":")).encode() for k, v in snap.items()}
             payload = _join(sections)
@@ -515,7 +516,7 @@ class Dashboard:
         except UnknownMethod:  # a store daemon from before managed teams has none
             return []
         by_topic = {t["topic"]: t for t in self.store.list_managed_teams()}
-        readings = account_limit_readings(self.store, now_ts())
+        readings, held = account_limit_readings(self.store, now_ts()), holders(self.store)
         for t in teams:
             t["prompt_template"] = (by_topic.get(t["topic"]) or {}).get("prompt_template")
             t["default_prompt_template"] = DEFAULT_PROMPT  # what the host fills in when the team has none
@@ -526,10 +527,11 @@ class Dashboard:
             for m in t["members"]:
                 m.pop("prompt", None)
                 # What the hover card, the terminal card's header and the roster's mark show.
-                reading = readings.get(account_of(t["host"], m))
+                key = account_of(t["host"], m, held)
+                m["account"] = key[1] if key and is_named(key) else m.get("account")  # also its host's default account
+                reading = readings.get(key)
                 if reading:
-                    m["limits"] = [{**w, "resets": reset_text(w["resets_at"], self.config.timezone)}
-                                   for w in reading["limits"]]
+                    m["limits"] = self._with_resets(reading["limits"])
                     m["limits_age_s"] = reading["age_s"]
                     m["limits_stale"] = reading["stale"]
                 else:
@@ -537,6 +539,13 @@ class Dashboard:
                     m["limits_age_s"] = None
                     m["limits_stale"] = False
         return teams
+
+    def _with_resets(self, limits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**w, "resets": reset_text(w["resets_at"], self.config.timezone)} for w in limits]
+
+    def accounts(self, teams: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The provider accounts for the Accounts card (`account_table`); none where no container has any."""
+        return [{**r, "limits": self._with_resets(r["limits"])} for r in account_table(self.store, now_ts(), teams)]
 
     def bridge(self, topic: str) -> tuple[str, str]:
         """Where the bridge of managed team `topic` listens, and its token."""
