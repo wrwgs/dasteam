@@ -261,9 +261,9 @@ def _linux_cgroup_cpu_quota(cores_total: int) -> float:
 def _linux_cgroup_mem(root: Path = Path("/sys/fs/cgroup")) -> dict[str, float] | None:
     """Return the container's cgroup v2 memory view if it has a finite memory.max, else None.
 
-    Keys: `limit`, `free` (memory.max - memory.current), `avail` (`free` plus the inactive file
-    cache that is neither dirty nor under writeback, which the kernel drops on demand; active
-    cache and slab stay counted as used), and, from memory.stat, `cache` (file) and `slab`
+    Keys: `limit`, `free` (memory.max - memory.current), `avail` (`free` plus the file cache the
+    kernel drops on demand, active or not: `file` without shmem, mapped, dirty and writeback pages;
+    slab stays counted as used), and, from memory.stat, `cache` (file) and `slab`
     (slab_reclaimable).
     """
     try:
@@ -279,15 +279,17 @@ def _linux_cgroup_mem(root: Path = Path("/sys/fs/cgroup")) -> dict[str, float] |
     try:
         for line in (root / "memory.stat").read_text(encoding="utf-8").splitlines():
             k, _, v = line.partition(" ")
-            if k in ("inactive_file", "file_dirty", "file_writeback"):
+            if k in ("shmem", "file_mapped", "file_dirty", "file_writeback"):
                 stat[k] = int(v)
             elif k == "file":
+                stat[k] = int(v)
                 out["cache"] = int(v) / GIB
             elif k == "slab_reclaimable":
                 out["slab"] = int(v) / GIB
     except (OSError, ValueError):
         pass
-    back = max(0, stat.get("inactive_file", 0) - stat.get("file_dirty", 0) - stat.get("file_writeback", 0))
+    held = ("shmem", "file_mapped", "file_dirty", "file_writeback")
+    back = max(0, stat.get("file", 0) - sum(stat.get(k, 0) for k in held))
     out["avail"] = min(lim, out["free"] + back / GIB)
     return out
 
@@ -297,7 +299,7 @@ def linux_memory(mi: dict[str, float], cg: dict[str, float] | None) -> dict[str,
 
     `headroom` is MemAvailable without SReclaimable: the kernel counts reclaimable slab as
     available, but under pressure it gives slab back far slower than page cache, so admitting
-    work against it lets free memory reach zero. A cgroup's `avail` counts only its inactive clean
+    work against it lets free memory reach zero. A cgroup's `avail` counts only its clean unmapped
     file cache as available, never its slab, so it caps both `avail` and `headroom` unchanged.
     """
     tot = mi.get("MemTotal", 0.0)
