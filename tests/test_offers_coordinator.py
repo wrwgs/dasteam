@@ -114,10 +114,10 @@ class TestOffersStoreAndMigration(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_schema_version_and_rpc_methods(self) -> None:
-        self.assertEqual(SCHEMA_VERSION, 61)
+        self.assertGreaterEqual(SCHEMA_VERSION, 61)
         self.assertIn("set_managed_member_offers", ALLOWED_RPC_METHODS)
         self.assertIn("member_offers", ALLOWED_RPC_METHODS)
-        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], 61)
+        self.assertEqual(self.store.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
 
     def test_migration_idempotent_from_59_and_60(self) -> None:
         for start_ver in (59, 60):
@@ -156,7 +156,7 @@ class TestOffersStoreAndMigration(unittest.TestCase):
             try:
                 cols = {r["name"] for r in st.query_sql("PRAGMA table_info(managed_members)")}
                 self.assertTrue({"offers", "offers_updated_at", "offers_history"}.issubset(cols))
-                self.assertEqual(st.query_sql("PRAGMA user_version")[0]["user_version"], 61)
+                self.assertEqual(st.query_sql("PRAGMA user_version")[0]["user_version"], SCHEMA_VERSION)
             finally:
                 st.close()
 

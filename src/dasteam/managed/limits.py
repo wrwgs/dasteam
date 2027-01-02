@@ -39,9 +39,12 @@ PREFIX = "limits:"
 
 def account_of(host: str, member: Mapping[str, Any]) -> tuple[str, str] | None:
     """The account (host, CLI) a managed member of a team on `host` uses, on its execution host if it
-    has one. None when it cannot be asked for: another CLI, or a member behind a gateway."""
+    has one. None when it cannot be asked for: another CLI, a member behind a gateway, or one on a
+    provider account (docs/accounts.md): a reading is of the login the CLI finds on the host."""
     cli = str(member.get("cli") or "")
-    return (str(member.get("host") or host), cli) if cli in LIMIT_CLIS and not member.get("proxy") else None
+    if cli not in LIMIT_CLIS or member.get("proxy") or member.get("account"):
+        return None
+    return str(member.get("host") or host), cli
 
 
 def account_limits(store: Any, now: float, *, max_age_s: float = LIMITS_SHOWN_S) -> dict[tuple[str, str], list[dict[str, Any]]]:

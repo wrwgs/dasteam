@@ -33,7 +33,7 @@ from .compactions import CompactionsMixin
 from .fans import FansMixin
 from .team_docs import TeamDocsMixin
 
-SCHEMA_VERSION = 61
+SCHEMA_VERSION = 62
 # The oldest schema version a store opens (`_migrate`), and the dasteam that migrates an older one.
 MIGRATION_FLOOR = 50
 FLOOR_RELEASE = "a dasteam from before the schema floor (wrwgs/dasteam PR #268), which migrates it to 50"
@@ -584,7 +584,8 @@ CREATE TABLE IF NOT EXISTS managed_teams (
 -- without case). `args`: the CLI's extra arguments (JSON list); `prompt`: this member's own first
 -- prompt, replacing the team's template; `cwd`: where its CLI runs, on its execution host; `proxy`:
 -- the LLM gateway its CLI's launcher takes (`prod`, `staging`), or none; `host`: the configured SSH
--- host the CLI runs on, NULL when it runs on the team's host. `start_token`: the credential of the
+-- host the CLI runs on, NULL when it runs on the team's host; `account`: the provider account it runs
+-- on, `<provider>/<label>` (docs/accounts.md; no email, id or token), NULL for the login it finds there. `start_token`: the credential of the
 -- latest pane start, NULL for a registration from before start tokens.
 CREATE TABLE IF NOT EXISTS managed_members (
     topic       TEXT NOT NULL REFERENCES topics(name),
@@ -598,6 +599,7 @@ CREATE TABLE IF NOT EXISTS managed_members (
     created_at  REAL NOT NULL,
     proxy       TEXT,
     host        TEXT,
+    account     TEXT,
     start_token TEXT,
     offers            TEXT,
     offers_updated_at REAL,
@@ -1055,6 +1057,9 @@ class LocalStore(SessionsMixin, MailMixin, QuestionsMixin, TasksMixin, AlertsMix
                     conn.execute("ALTER TABLE managed_members ADD COLUMN offers_updated_at REAL")
                 if "offers_history" not in mmcols:
                     conn.execute("ALTER TABLE managed_members ADD COLUMN offers_history TEXT NOT NULL DEFAULT '[]'")
+            if cur < 62:
+                if "account" not in {r[1] for r in conn.execute("PRAGMA table_info(managed_members)").fetchall()}:
+                    conn.execute("ALTER TABLE managed_members ADD COLUMN account TEXT")
             if cur < SCHEMA_VERSION:
                 conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.execute("COMMIT")

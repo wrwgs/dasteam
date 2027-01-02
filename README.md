@@ -210,6 +210,7 @@ Use distinct agent names across teams. Teams talk through their managers (`msg s
 | [docs/docker-workspace.md](docs/docker-workspace.md) | The same workspace inside a Docker container |
 | [docs/team.md](docs/team.md) | The mailbox: roles, listeners and recovery per CLI, routing, tasks and briefs, owner questions, sub-agents, levels and free slots, takeover, the team channel |
 | [docs/managed.md](docs/managed.md) | Managed teams: a tmux session per member, the commands, the terminal bridge, the terminal cards |
+| [docs/accounts.md](docs/accounts.md) | Several provider accounts on one machine, in containers: their directories, signing in, moving a member to another account |
 | [docs/monitor.md](docs/monitor.md) | Alerts, who gets them, escalation, liveness, GitHub pull request and workflow run watches, the `[monitor]` settings |
 | [docs/dashboard.md](docs/dashboard.md) | The web page and `dasteam top`, cards and layout, `[web]` settings, remote access and owner questions |
 | [docs/queue.md](docs/queue.md) | Jobs, manifests and `queue.toml`, checks, priorities, `after`, `requires`, `pin`, results, logs, the queue settings |

@@ -85,7 +85,7 @@ class CliAdapter:
     # them a client given a model or an effort starts a server of its own, and its thread is then
     # not on the shared server's control socket, where hooks, watchers and recovery reach it.
     # Not for a gateway session (`--proxy`): its launcher runs it without the shared server.
-    connect: Callable[[], list[str]] | None = None
+    connect: Callable[[Mapping[str, str] | None], list[str]] | None = None
     # Options always passed to the CLI on interactive launch, unless already present in `args`.
     default_args: tuple[str, ...] = ()
     # Options added only in a container, where the container is the boundary and no prompt is wanted.
@@ -119,13 +119,15 @@ class CliAdapter:
 
     def launch_argv(
         self, prompt: str | None, resume_id: str | None, *, model: str | None = None, args: list[str] | tuple[str, ...] = (),
-        proxy: str | None = None, tool_env: Mapping[str, str] | None = None,
+        proxy: str | None = None, tool_env: Mapping[str, str] | None = None, env: Mapping[str, str] | None = None,
     ) -> list[str]:
         """The CLI's command line, with the first prompt for the resumed or fresh conversation, and
         `proxy` (a gateway of `PROXIES`) as the launcher's first argument. `tool_env`: variables its
-        tool commands must see, set by the CLI's options when they do not inherit its environment."""
+        tool commands must see, set by the CLI's options when they do not inherit its environment.
+        `env`: the environment it will run in (None: this process's), which says whose shared server it
+        connects to."""
         head = [self.executable, *self.proxy_argv(proxy)]
-        connect = self.connect() if self.connect and proxy is None else []
+        connect = self.connect(env) if self.connect and proxy is None else []
         env_opts = self.tool_env(tool_env) if self.tool_env and tool_env else []
         defaults = [a for a in self.default_args if a not in args]
         if self.container_args and is_container():
@@ -181,7 +183,7 @@ ADAPTERS: dict[str, CliAdapter] = {
                         resume_fields=("thread_id", "session_id"), shared_server="app-server",
                         listener="background `dasteam watch --cli codex --as {name} --topic {team}{manager}`; "
                                  "when it wakes you, run `msg check --status \"...\"{free}`",
-                        connect=lambda: ["--remote", f"unix://{default_codex_socket()}"],
+                        connect=lambda env: ["--remote", f"unix://{default_codex_socket(env)}"],
                         tool_env=codex_tool_env,
                         # The shared server's `model/list`, over its control socket.
                         models_query=lambda timeout_s: list_models(timeout_s=timeout_s),
