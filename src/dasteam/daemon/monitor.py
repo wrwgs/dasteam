@@ -21,7 +21,7 @@ from ..adapters.transcript import session_outage
 from ..config import DasteamConfig
 from ..fans.install import START as FAN_SERVICE_START
 from ..levels import format_free, normalize_free
-from ..managed.limits import LIMITS_KEPT_S, account_limits, account_of, reset_text
+from ..managed.limits import LIMITS_KEPT_S, account_limits, account_name, account_of, holders, is_named, reset_text
 from ..managed.sessions import published_codex_servers, published_sessions
 from ..managed.team import published_state
 from ..platform.metrics import DiskSpace, GIB, HostSampler
@@ -993,13 +993,19 @@ class TeamMonitor:
     def _account_limits(self, fired: list[dict[str, Any]], ts: float) -> set[str]:
         """Alert the managers of the teams whose managed members use a CLI account with a window at
         `LIMIT_ALERT_PERCENT` or more; the account's last reading counts until the window's reset, also
-        while its host is offline. Returns the keys of the windows there now."""
+        while its host is offline. For a provider account the alert also names the members on it and that
+        provider's accounts that have room. Returns the keys of the windows there now."""
         limits = account_limits(self.store, ts, max_age_s=LIMITS_KEPT_S)
         teams: dict[tuple[str, str], list[str]] = {}
+        members: dict[tuple[str, str], list[str]] = {}
+        held = holders(self.store) if limits else {}
         for team in self.store.list_managed_teams() if limits else []:
             for m in self.store.list_managed_members(topic=team["topic"]):
-                account = account_of(str(team["host"]), m)
-                if account in limits and team["topic"] not in teams.setdefault(account, []):
+                account = account_of(str(team["host"]), m, held)
+                if account not in limits:
+                    continue
+                members.setdefault(account, []).append(str(m["name"]))
+                if team["topic"] not in teams.setdefault(account, []):
                     teams[account].append(str(team["topic"]))
         keys: set[str] = set()
         for (host, cli), topics in sorted(teams.items()):
@@ -1008,12 +1014,27 @@ class TeamMonitor:
                     continue
                 key = f"{LIMIT_ALERT_KIND}:{host}:{cli}:{w['window']}:{w.get('scope') or ''}"
                 keys.add(key)
-                name = f"{cli.capitalize() if cli != 'agy' else cli} on {host}"
+                name = account_name((host, cli))
                 scope = f" ({w['scope']})" if w.get("scope") else ""
                 resets = reset_text(w.get("resets_at"), self.config.timezone)
                 detail = f"{name}: {w['window']}{scope} {w['used_percent']:.0f}%" + (f", resets {resets}" if resets else "")
+                if is_named((host, cli)):
+                    on, room = members[host, cli], self._accounts_with_room(cli, ts)
+                    detail += f"; used by {', '.join(on[:8])}" + (f" and {len(on) - 8} more" if len(on) > 8 else "") + \
+                        (f"; room on {', '.join(room[:5])}" if room else f"; no other {cli.split('/')[0]} account known to have room")
                 fired.append(self._emit_alert(kind=LIMIT_ALERT_KIND, dedup_key=key, teams=topics, detail=detail))
         return keys
+
+    def _accounts_with_room(self, account: str, ts: float) -> list[str]:
+        """The other accounts of `account`'s provider whose recent reading is below `LIMIT_ALERT_PERCENT` in
+        every window, the one with most room first, with its most used window."""
+        found = []
+        for key, windows in account_limits(self.store, ts).items():
+            if is_named(key) and key[1] != account and key[1].split("/")[0] == account.split("/")[0] and windows:
+                top = max(windows, key=lambda w: float(w["used_percent"]))
+                if top["used_percent"] < LIMIT_ALERT_PERCENT:
+                    found.append((float(top["used_percent"]), f"{account_name(key)} ({top['window']} {top['used_percent']:.0f}%)"))
+        return [text for _, text in sorted(found)]
 
     def _session_memory(self, fired: list[dict[str, Any]], ts: float) -> tuple[set[str], set[str]]:
         """Alert a managed member whose session has held more than `ALERT_SHARE` of its memory limit for

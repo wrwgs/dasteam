@@ -25,7 +25,8 @@ from dasteam.adapters.limits import SpentTokens, parse_reply, parse_reply_detail
 from dasteam.cli import run_cli
 from dasteam.config import load_config
 from dasteam.daemon.monitor import LIMIT_ALERT_KIND, TeamMonitor
-from dasteam.managed.limits import LimitPoller, account_limits, account_of, reset_text
+from dasteam.managed.limits import (ERROR_CODES, LimitPoller, _error_code, account_limits, account_name, account_of,
+                                    account_table, holders, reset_text)
 from dasteam.managed.team import Managed, NoLimitsCommand
 from dasteam.store.db import LocalStore
 from dasteam.tui.web import Dashboard
@@ -285,6 +286,162 @@ class TestAccount(unittest.TestCase):
                          [("h1", "claude"), ("box", "claude"), None, None, None])
 
 
+class FakeAccounts:
+    """`Accounts` as the poller uses it."""
+
+    enabled = True
+
+    def __init__(self, rows: list[dict[str, Any]], default: dict[str, str] | None = None) -> None:
+        self.rows, self.default = rows, default or {}
+
+    def state(self) -> dict[str, Any]:
+        return {"accounts": [dict(r) for r in self.rows], "default": self.default}
+
+    def reading_env(self, account: str) -> dict[str, str]:
+        return {"CLAUDE_CONFIG_DIR": f"/accounts/{account}"}
+
+
+def held_account(account: str, who: str | None = "aa", signed_in: bool = True) -> dict[str, Any]:
+    return {"account": account, "who": who, "signed_in": signed_in}
+
+
+class TestAccounts(StoreCase):
+    """Readings per provider account (docs/accounts.md)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.now = time.time()
+        clock = mock.patch("dasteam.managed.limits.now_ts", side_effect=lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.read: list[str] = []
+        self.answers: dict[str, Any] = {}
+
+    def poller(self, host: str, accounts: FakeAccounts | None, **more: Any) -> LimitPoller:
+        def detail(cli: str, cwd: Path, env: dict[str, str] | None = None) -> tuple[Any, str | None]:
+            name = env["CLAUDE_CONFIG_DIR"].removeprefix("/accounts/") if env else cli
+            self.read.append(f"{host}:{name}")
+            answer = self.answers.get(name, [row("week", 50.0)])
+            if isinstance(answer, Exception):
+                raise answer
+            return (None, answer) if isinstance(answer, str) else (answer, None)
+
+        return LimitPoller(self.store, host, self.home, read_detail=detail, accounts=accounts, **more)  # type: ignore[arg-type]
+
+    def polled(self, *pollers: LimitPoller) -> list[str]:
+        self.read.clear()
+        with mock.patch("sys.stderr", new_callable=io.StringIO):
+            for p in pollers:
+                p.poll_once()
+        return list(self.read)
+
+    def test_one_reading_serves_every_host_with_the_same_login(self) -> None:
+        self.add("Bea", "claude", account="claude/work")
+        one = self.poller("h1", FakeAccounts([held_account("claude/work"), held_account("claude/idle", "bb"),
+                                              held_account("claude/out", None, signed_in=False)]))
+        two = self.poller("h2", FakeAccounts([held_account("claude/work")]))
+        # Ada has no account: the login of h1. An account no member uses is read too, a signed-out one is not.
+        self.assertEqual(self.polled(one, two), ["h1:claude/work", "h1:claude/idle", "h1:claude"])
+        self.now += 300
+        self.assertEqual(self.polled(two, one)[0], "h2:claude/work")
+        self.assertNotIn("h1:claude/work", self.read)
+        self.assertEqual(account_limits(self.store, self.now), {
+            ("h1", "claude"): [row("week", 50.0)], ("=aa", "claude/work"): [row("week", 50.0)],
+            ("=bb", "claude/idle"): [row("week", 50.0)]})
+        members = {m["name"]: account_of("h1", m, holders(self.store)) for m in self.store.list_managed_members(topic="t")}
+        self.assertEqual(members, {"Ada": ("h1", "claude"), "Bea": ("=aa", "claude/work")})
+
+    def test_one_label_that_is_two_accounts_has_two_readings(self) -> None:
+        self.answers["claude/work"] = [row("week", 10.0)]
+        self.polled(self.poller("h1", FakeAccounts([held_account("claude/work", "aa")])))
+        self.answers["claude/work"] = [row("week", 95.0)]
+        self.polled(self.poller("h2", FakeAccounts([held_account("claude/work", "bb")])))
+        limits = account_limits(self.store, self.now)
+        self.assertEqual([limits["=aa", "claude/work"][0]["used_percent"], limits["=bb", "claude/work"][0]["used_percent"]], [10.0, 95.0])
+        self.assertEqual([(r["hosts"][0]["host"], r["clash"]) for r in account_table(self.store, self.now, [])],
+                         [("h1", ["h2"]), ("h2", ["h1"])])
+
+    def test_a_login_that_does_not_tell_whose_it_is_has_a_reading_per_host(self) -> None:
+        pollers = [self.poller(h, FakeAccounts([held_account("claude/work", None)])) for h in ("h1", "h2")]
+        self.assertEqual(self.polled(*pollers), ["h1:claude", "h1:claude/work", "h2:claude/work"])
+        self.assertLessEqual({("h1", "claude/work"), ("h2", "claude/work")}, set(account_limits(self.store, self.now)))
+        self.assertEqual([r["clash"] for r in account_table(self.store, self.now, [])], [[], []])
+
+    def test_members_without_an_account_count_on_their_hosts_default(self) -> None:
+        self.assertEqual(self.polled(self.poller("h1", FakeAccounts([held_account("claude/work")], {"claude": "claude/work"}))),
+                         ["h1:claude/work"])
+        self.assertEqual(account_of("h1", {"cli": "claude"}, holders(self.store)), ("=aa", "claude/work"))
+        self.assertEqual(account_of("h2", {"cli": "claude"}, holders(self.store)), ("h2", "claude"))
+
+    def test_an_execution_host_is_asked_for_the_members_account(self) -> None:
+        self.add("Bea", "claude", host="box", account="claude/far")
+        asked: list[tuple[str, ...]] = []
+
+        def ask(*args: str) -> tuple[Any, None]:
+            asked.append(args)
+            return [row("week", 70.0)], None
+
+        self.polled(self.poller("h1", None, ask_detail=ask))
+        self.assertEqual(asked, [("t", "box", "claude", "claude/far")])
+        self.assertEqual(account_limits(self.store, self.now)["box", "claude/far"], [row("week", 70.0)])
+
+    def test_only_codes_are_published_for_a_failure(self) -> None:
+        fake = FakeAccounts([held_account("claude/work"), held_account("claude/out", None, signed_in=False)])
+        poller = self.poller("h1", fake)
+        self.answers["claude/work"] = "exit 1: somebody@example.invalid"
+        self.polled(poller)
+        errors = {r["account"]: r["error"] for r in holders(self.store)["h1"]["accounts"]}
+        self.assertEqual(errors, {"claude/work": "unreadable", "claude/out": "not_signed_in"})
+        self.assertNotIn("somebody", json.dumps(self.store.current_services(prefix="acc")))
+        self.answers["claude/work"] = [row("week", 1.0)]
+        self.now += 60
+        self.polled(poller)
+        self.assertIsNone(holders(self.store)["h1"]["accounts"][0]["error"])
+        self.now += 300
+        self.answers["claude/work"] = SpentTokens()
+        self.polled(poller)
+        self.assertEqual(holders(self.store)["h1"]["accounts"][0]["error"], "no_report")
+        codes = [_error_code(r) for r in ("not signed in", "timeout after 20 s", "ssh exit 255", "cannot run ssh: x", "exit 1")]
+        self.assertEqual(codes, ["not_signed_in", "timeout", "unreachable", "unreachable", "unreadable"])
+        self.assertLessEqual(set(codes), set(ERROR_CODES))
+
+    def test_a_host_publishes_nothing_without_accounts_and_withdraws_what_it_had(self) -> None:
+        self.polled(self.poller("h1", None))
+        self.assertEqual(holders(self.store), {})
+        self.polled(self.poller("h1", FakeAccounts([held_account("claude/work")])))
+        self.assertEqual(len(holders(self.store)["h1"]["accounts"]), 1)
+        self.polled(self.poller("h1", FakeAccounts([])))
+        self.assertEqual(account_table(self.store, self.now, []), [])
+
+    def test_the_cards_rows(self) -> None:
+        self.add("Bea", "claude", account="claude/work")
+        self.polled(self.poller("h1", FakeAccounts([held_account("claude/work"), held_account("claude/again")],
+                                                   {"claude": "claude/work"})),
+                    self.poller("h2", FakeAccounts([held_account("claude/work", None, signed_in=False)])))
+        dash = Dashboard(self.store, self.cfg)
+        teams = dash.managed_teams()
+        again, work = dash.accounts(teams)
+        self.assertEqual([again["same_as"], work["same_as"], work["clash"]], [["claude/work"], ["claude/again"], []])
+        self.assertEqual([(h["host"], h["signed_in"], h["default"]) for h in work["hosts"]], [("h1", True, True), ("h2", False, False)])
+        self.assertEqual([m["name"] for m in work["members"]], ["Ada", "Bea"])  # Ada by the default
+        self.assertEqual(work["limits"], [{**row("week", 50.0), "resets": "Tue Jan 1 09:00"}])
+        self.assertNotIn("who", json.dumps([again, work]))
+        self.assertEqual({m["name"]: m["account"] for m in teams[0]["members"]}, {"Ada": "claude/work", "Bea": "claude/work"})
+
+    def test_the_alert_names_the_members_and_the_accounts_with_room(self) -> None:
+        self.add("Bea", "claude", account="claude/work")
+        fake = FakeAccounts([held_account("claude/work"), held_account("claude/spare", "bb"), held_account("claude/full", "cc")])
+        self.answers.update({"claude/work": [row("week", 92.0)], "claude/spare": [row("week", 12.0)], "claude/full": [row("week", 99.0)]})
+        self.polled(self.poller("h1", fake))
+        TeamMonitor(self.store, self.cfg, mem_alert_gib=0.0, listener_grace_s=1e9).check_once()
+        self.assertEqual([a["detail"] for a in self.store.list_alerts(open_only=True) if a["kind"] == LIMIT_ALERT_KIND],
+                         ["claude/work: week 92%, resets Tue Jan 1 09:00; used by Bea; room on claude/spare (week 12%)"])
+
+    def test_names(self) -> None:
+        self.assertEqual([account_name(k) for k in (("h1", "claude"), ("h1", "agy"), ("=aa", "claude/work"), ("h1", "claude/work"))],
+                         ["Claude on h1", "agy on h1", "claude/work", "claude/work on h1"])
+
+
 class TestCommand(unittest.TestCase):
     """`dasteam managed limits`, what another host's bridge runs here."""
 
@@ -460,6 +617,25 @@ class TestAlert(StoreCase):
 
 @unittest.skipUnless(shutil.which("node"), "requires Node to exercise the dashboard JavaScript")
 class TestFigure(unittest.TestCase):
+    def test_a_row_of_the_accounts_card(self) -> None:
+        script = """
+const page = require("fs").readFileSync(process.argv[1], "utf8"), assert = require("assert");
+const fn = name => page.match(new RegExp("^function " + name + "\\\\(.*?^}", "ms"))[0];
+const text = x => x == null ? "" : Array.isArray(x) ? x.map(text).join("") : typeof x === "string" ? x : (x.attrs.text || "") + x.kids.map(text).join("");
+const el = (tag, attrs, ...kids) => ({ tag, attrs, kids: kids.flat() }), nameToken = t => el("span", { text: t });
+eval(page.match(/^const ACCOUNT_ERRORS = [^;]*;/m)[0].replace("const ", "globalThis.") + ["age", "limitClass", "limitName", "limitText", "limitTop", "limitFigure",
+  "accountHost", "accountMembers", "accountRow"].map(fn).join("\\n") + "\\nglobalThis.row = accountRow;");
+const a = { account: "claude/work", clash: ["h3"], same_as: ["claude/again"], limits: [{ window: "week", used_percent: 82 }], limits_age_s: 1, limits_stale: false,
+  hosts: [{ host: "h1", signed_in: true, error: null, default: true }, { host: "h2", signed_in: false, error: null }, { host: "h4", signed_in: true, error: "timeout" },
+    { host: "h5", signed_in: true, error: "<new code>" }],
+  members: [{ topic: "t", name: "Ada" }, { topic: "u", name: "Cy" }, { topic: "t", name: "Bea" }] };
+assert.deepEqual(row(a).kids.map(text), ["claude/workanother account on h3same account as claude/again", "82%",
+  "h1 defaulth2 signed outh4 limits: no answer in timeh5 limits not readable", "t: Ada, Beau: Cy"]);
+assert.deepEqual(row({ account: "codex/x", clash: [], same_as: [], limits: [], hosts: [], members: [] }).kids.map(text), ["codex/x", "not known", "not known", "nobody"]);
+"""
+        done = subprocess.run(["node", "-e", script, str(PAGE)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_figure_and_mark(self) -> None:
         script = """
 const page = require("fs").readFileSync(process.argv[1], "utf8"), assert = require("assert");

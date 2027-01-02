@@ -305,20 +305,22 @@ def parse_limits(result: Any) -> list[dict[str, Any]] | None:
     return kept(found)
 
 
-def limits_detail(cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> tuple[list[dict[str, Any]] | None, str | None]:
+def limits_detail(cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S,
+                  env: Mapping[str, str] | None = None) -> tuple[list[dict[str, Any]] | None, str | None]:
     """The account's limits, from the host's shared Codex server or, without one, a short-lived one;
-    also returns a sanitized failure reason when no limits could be read."""
+    also returns a sanitized failure reason when no limits could be read. `env`: the variables of a
+    provider account, which has a server of its own."""
     method = "account/rateLimits/read"
     deadline = time.monotonic() + timeout_s
     try:
-        with _shared_server("dasteam-limits", None, timeout_s / 4) as call:
+        with _shared_server("dasteam-limits", default_codex_socket(env) if env else None, timeout_s / 4) as call:
             if (found := parse_limits(call(2, method, {}))) is not None:
                 return found, None
     except (OSError, EOFError, RuntimeError, ValueError):
         pass
     left = max(1.0, deadline - time.monotonic())
     try:
-        reply = _app_server_call(method, {}, cwd=cwd, timeout_s=left, env=cli_env())
+        reply = _app_server_call(method, {}, cwd=cwd, timeout_s=left, env=cli_env(env))
     except OSError as e:
         return None, f"cannot run codex: {e.strerror or type(e).__name__}"
     except (ValueError, AttributeError):

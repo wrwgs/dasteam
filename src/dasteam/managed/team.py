@@ -51,7 +51,7 @@ from ..util import (
 )
 from .models import can_list, live_models, remote_live_models, resolve_model
 from .sessions import published_sessions, session_limits
-from .tmux import SOCKET, Tmux, team_socket
+from .tmux import SOCKET, Tmux, TmuxError, team_socket
 
 # Set by `dasteam managed run` for the CLI of a member: `<topic>/<name>`.
 MANAGED_ENV = "DASTEAM_MANAGED"
@@ -691,10 +691,11 @@ class Managed:
         options = [opt for value in SSH_CHAT_OPTIONS for opt in ("-o", value)]
         return ["ssh", *options, host, shlex.join(["exec", "dasteam", "managed", "chat", name, "--team", topic])]
 
-    def remote_limits_detail(self, topic: str, host: str, cli: str) -> tuple[list[dict[str, Any]] | None, str | None]:
+    def remote_limits_detail(self, topic: str, host: str, cli: str,
+                             account: str | None = None) -> tuple[list[dict[str, Any]] | None, str | None]:
         """Like `remote_limits`, also returning a sanitized failure reason when limits are not known."""
         host = self.remote_host(topic, host)
-        command = shlex.join(["dasteam", "managed", "limits", "--cli", cli])
+        command = shlex.join(["dasteam", "managed", "limits", "--cli", cli, *(["--account", account] if account else [])])
         options = [opt for value in SSH_DIRS_OPTIONS for opt in ("-o", value)]
         try:
             rc, out, _ = self.run_bounded(["ssh", *options, host, command], SSH_LIMITS_TIMEOUT_S, SSH_DIRS_MAX_BYTES)
@@ -1280,10 +1281,11 @@ class Managed:
         if host is None:
             self.stop(name)
             return self.start(name, fresh=fresh, start_server=start_server)
-        return self._restart_on_host(name, host, fresh=fresh, start_server=start_server)
+        moved = self._move_to_host(name, host, fresh=fresh)
+        return {**self.start(name, fresh=fresh, start_server=start_server), **moved}
 
-    def _restart_on_host(self, name: str, host: str, *, fresh: bool, start_server: bool) -> dict[str, Any]:
-        """`restart` with `host`."""
+    def _move_to_host(self, name: str, host: str, *, fresh: bool) -> dict[str, Any]:
+        """`restart` with `host`, up to the start: the member is stopped and registered there."""
         topic = self.team()["topic"]
         m = self.member(name)
         to = None if host == self.host else self.remote_host(topic, host)  # None: registered as local
@@ -1311,30 +1313,39 @@ class Managed:
         except BaseException:
             self.store.set_managed_member_host(topic=topic, name=m["name"], host=old)
             raise
-        return {**self.start(m["name"], fresh=fresh, start_server=start_server), "host": host,
-                **({"old_cli_unchecked": f"{old}: {unchecked}"} if unchecked else {})}
+        return {"host": host, **({"old_cli_unchecked": f"{old}: {unchecked}"} if unchecked else {})}
 
     def _restart_on_account(self, name: str, account: str, *, fresh: bool, host: str | None,
                             start_server: bool) -> dict[str, Any]:
         """`restart` with `account`: registered before the CLI ends, as its host is, and taken back when
-        the member could not be stopped or moved."""
+        the member could not be stopped or moved. Once it is stopped it stays on the new account, also
+        when it does not start: the error says so."""
         topic, m = self.team()["topic"], self.member(name)
         to = account_for(m["cli"], account) if account != NO_ACCOUNT else None
         if to and m.get("proxy"):
             raise UsageError(f"{m['name']} runs through the LLM gateway ({m['proxy']}), not on an account")
-        if to and host is None:  # with a host, `_restart_on_host` checks it there
+        if to and host is None:  # with a host, `_move_to_host` checks it there
             self._check_account(topic, m.get("host"), to, m["cwd"])
         old = m.get("account")
         self.store.set_managed_member_account(topic=topic, name=m["name"], account=to)
         try:
+            moved: dict[str, Any] = {}
             if host is None:
                 self._stop(m)
             else:
-                return {**self._restart_on_host(name, host, fresh=fresh, start_server=start_server), "account": to}
+                moved = self._move_to_host(name, host, fresh=fresh)
         except BaseException:
             self.store.set_managed_member_account(topic=topic, name=m["name"], account=old)
             raise
-        return {**self.start(m["name"], fresh=fresh, start_server=start_server), "account": to}
+        try:
+            return {**self.start(m["name"], fresh=fresh, start_server=start_server), **moved, "account": to}
+        except (UsageError, NotFound, Conflict, TmuxError, OSError) as e:
+            raise UsageError(f"{m['name']} is stopped and did not start: {e}. {self._stands_on(m['name'], to)}") from e
+
+    @staticmethod
+    def _stands_on(name: str, account: str | None) -> str:
+        where = f"on account {account}" if account else "on its host's own login"
+        return f"It is registered {where} now: `dasteam managed start {name}` tries again there"
 
     def reset(self, name: str, *, start_server: bool = True) -> dict[str, Any]:
         """Stop the member's CLI when it runs (as `stop`: a hung CLI ends on SIGTERM), then start a
@@ -1549,7 +1560,8 @@ class Managed:
         try:
             self._enter_account(m, account, env, resume, last)
         except (UsageError, OSError) as e:
-            print(f"dasteam managed: {m['name']}: {e}", file=sys.stderr, flush=True)
+            print(f"dasteam managed: {m['name']}: {e}. {self._stands_on(m['name'], m.get('account'))}",
+                  file=sys.stderr, flush=True)
             return 1
         # The member's tool commands (its `msg join` first) are in its session as its CLI is. The start
         # token only for a member with an execution host, the one `join_refusal` checks it for: an

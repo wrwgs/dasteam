@@ -105,6 +105,7 @@ def add_parser(sub: Any) -> None:
     pli = ms.add_parser("limits", help="the limits of the account a CLI is signed in to on this host, as JSON "
                                        "(what another host's bridge asks)")
     pli.add_argument("--cli", required=True, choices=LIMIT_CLIS)
+    pli.add_argument("--account", metavar="LABEL", help="of this provider account of the host (docs/accounts.md)")
     pmo = ms.add_parser("models", help="the models a CLI or an LLM gateway offers on this host, as a JSON list "
                                        "(what the add-member form suggests live)")
     pmo.add_argument("--cli", required=True, choices=MANAGED_CLIS)

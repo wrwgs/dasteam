@@ -217,11 +217,13 @@ class Accounts:
 
     @staticmethod
     def _link(link: Path, target: Path) -> bool:
-        """Make `link` point at `target`; False when something else than a link is there."""
+        """Make `link` point at `target`; False when something else than a link is there. A link to
+        another place is another container's, whose home has another path: replacing it would break it there."""
         if link.is_symlink():
-            if os.readlink(link) == str(target):
+            if (there := os.readlink(link)) == str(target):
                 return True
-            link.unlink()
+            raise UsageError(f"{link} points at {there}, not at {target}: the containers that share an accounts root need "
+                             f"one home path (remove the link if no container uses it)")
         elif link.exists():
             return False
         try:
@@ -249,7 +251,9 @@ class Accounts:
 
     def prepare(self, account: str, cwd: str | None = None) -> dict[str, str]:
         """Make `account` ready for a session in `cwd` here; the variables its CLI needs. Refused when
-        it is not signed in, or a file its conversations depend on is not the shared one."""
+        it is not signed in, or a file its conversations depend on is not the shared one. Another
+        file that is no longer the shared one, as a program that writes by renaming leaves it, is a
+        warning on stderr."""
         provider, _ = parse_account(account)
         if not self.signed_in(account):
             raise UsageError(f"{account} is not signed in on this machine: {self.login_command(account)}")
@@ -258,9 +262,31 @@ class Accounts:
         if broken := [w for w in wrong if Path(w.split(" ", 1)[0]).name.startswith(needed)]:
             raise UsageError(f"{account}: {broken[0]}: its conversations would not be the shared ones; end its "
                              f"sessions, move that away, and try again")
+        if wrong:
+            names = ", ".join(Path(w.split(" ", 1)[0]).name for w in wrong)
+            print(f"dasteam accounts: {account} has its own copy of {names}, not the one in the home "
+                  f"(`dasteam accounts create {account}` says where)", file=sys.stderr, flush=True)
         if provider == "claude":
             self._share_claude_settings(account, cwd)
         return self.env(account)
+
+    def reading_env(self, account: str) -> dict[str, str]:
+        """The variables that point a CLI at `account` to ask for its limits, its directory made."""
+        if not self.signed_in(account):
+            raise UsageError("not signed in")
+        self.build(account)
+        return self.env(account)
+
+    def state(self) -> dict[str, Any]:
+        """What this container's bridge publishes of its accounts (`managed/limits.py`): each with whether
+        it has a login, and `who`, the same for two logins of one account (`_identity`: a hash of the
+        provider's ids; None when the login does not tell); and the default accounts."""
+        rows = []
+        for a in self.names():
+            provider = a.split("/")[0]
+            who = self._identity(provider, self.login_file(a), self.login_dir(a) / ".claude.json")
+            rows.append({"account": a, "signed_in": self.signed_in(a), "who": who[:16] if who else None})
+        return {"accounts": rows, "default": {p: a for p in HOME_ENV if (a := self.default(p))}}
 
     def build_for(self, transcript: str | None) -> None:
         """Codex records a thread's file by the path of the directory it started in: make that

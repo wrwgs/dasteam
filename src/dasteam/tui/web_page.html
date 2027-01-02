@@ -466,6 +466,15 @@ table.mtable td:nth-child(2) .wchip { max-width: 100%; }
 .member .mfree, .teamhead .mfree { font-size: 11.5px; white-space: nowrap; color: var(--muted); }
 .member .mfree .tbtn-ico, .teamhead .mfree .tbtn-ico { display: inline-block; width: 9px; height: 9px; margin-right: 3px; }
 .tree:has(.topen) span.mopen { width: 26px; }
+table.accounts { border-collapse: collapse; width: 100%; }
+table.accounts :is(th, td) { padding: 4px 10px 4px 0; white-space: normal; text-align: left; vertical-align: top; font-weight: 400; }
+table.accounts :is(th, td):first-child { padding-left: 12px; }
+table.accounts th { font-size: 11px; color: var(--faint); }
+table.accounts tbody tr { border-top: 1px solid var(--line); }
+table.accounts td, table.accounts td * { overflow-wrap: break-word; white-space: normal; }
+table.accounts tr.hit { background: var(--chip); }
+.acctlink { border: 0; background: none; padding: 0; font: inherit; color: var(--accent); cursor: pointer; }
+.acctlink:hover { text-decoration: underline; }
 .limit.stale { color: var(--muted); opacity: 0.7; }
 .limitmark { margin-left: 3px; font-size: 9px; }
 .limitmark.stale { color: var(--muted); opacity: 0.7; }
@@ -891,23 +900,24 @@ table.mtab tr.mread td { padding: 1px 0 6px; font-size: 12px; color: var(--muted
   .err { padding: 6px 12px 0; font-size: 14px; }
 
   /* Popup sheets (Queue, PRs, Tasks, Messages, Alerts). */
-  #sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, #sec-tokens { display: none; }
+  #sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, #sec-tokens, #sec-accounts { display: none; }
   body[data-popup="queue"] #sec-queue,
   body[data-popup="machines"] #sec-machines,
   body[data-popup="prs"] #sec-prs,
   body[data-popup="tasks"] #sec-tasks,
   body[data-popup="messages"] #sec-messages,
   body[data-popup="alerts"] #sec-alerts,
-  body[data-popup="tokens"] #sec-tokens {
+  body[data-popup="tokens"] #sec-tokens,
+  body[data-popup="accounts"] #sec-accounts {
     display: flex; flex-direction: column; position: fixed; z-index: 4;
     left: 0; right: 0; bottom: 0; top: max(48px, env(safe-area-inset-top, 0px));
     border-radius: 16px 16px 0 0; border-bottom: 0; margin: 0; overflow: hidden;
     box-shadow: 0 -8px 32px rgb(0 0 0 / .28); padding-bottom: env(safe-area-inset-bottom, 0px); }
   body[data-popup="machines"] #sec-machines {
     top: auto; max-height: calc(100dvh - max(48px, env(safe-area-inset-top, 0px))); }
-  #sec-queue > h2, #sec-machines > h2, #sec-prs > h2, #sec-tasks > h2, #sec-messages > h2, #sec-alerts > h2, #sec-tokens > h2 { flex: 0 0 auto; }
+  #sec-queue > h2, #sec-machines > h2, #sec-prs > h2, #sec-tasks > h2, #sec-messages > h2, #sec-alerts > h2, #sec-tokens > h2, #sec-accounts > h2 { flex: 0 0 auto; }
   #sec-queue > h2 .extra { margin-left: 0; }
-  :is(#sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, #sec-tokens, .fcard) > .cbody {
+  :is(#sec-queue, #sec-machines, #sec-prs, #sec-tasks, #sec-messages, #sec-alerts, #sec-tokens, #sec-accounts, .fcard) > .cbody {
     flex: 1 1 auto; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
   .wchip { font-size: 13.5px; padding: 5px 9px; line-height: 1.35; white-space: normal; }
   .wtag { font-size: 12.5px; padding: 1px 6px; margin-left: 6px; }
@@ -1721,6 +1731,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
   <button type="button" class="mobpill" id="tasksbtn" data-open-popup="tasks">Tasks <span class="pilln" id="tasksbtn-n"></span></button>
   <button type="button" class="mobpill" id="msgsbtn" data-open-popup="messages">Messages <span class="pilln" id="msgsbtn-n"></span></button>
   <button type="button" class="mobpill" id="tokensbtn" data-open-popup="tokens" hidden>Tokens</button>
+  <button type="button" class="mobpill" id="accountsbtn" data-open-popup="accounts" hidden>Accounts</button>
 </nav>
 <div class="err" id="err"></div>
 <div class="store-outage" id="store-outage" role="alert" hidden></div>
@@ -1739,6 +1750,7 @@ button.btn-fail::after { content: " ✗"; font-weight: 700; }
 <section id="sec-alerts"><h2>Alerts <span class="count" id="acount"></span><button type="button" class="cardclose" data-close-card="alerts" title="Close the card" aria-label="Close the Alerts card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="alerts"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-messages"><h2>Messages <span class="count" id="mcount"></span><button type="button" class="cardclose" data-close-card="messages" title="Close the card" aria-label="Close the Messages card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody"><div id="messages"></div></div><div class="hgrip" title="drag to size the card"></div></section>
 <section id="sec-tokens"><h2>Tokens <span class="mwin extra" id="tokenspan"><button type="button" data-span="hour">last hour</button><button type="button" data-span="today">today</button></span><button type="button" class="cardclose" data-close-card="tokens" title="Close the card" aria-label="Close the Tokens card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody" id="tokenbody"></div><div class="hgrip" title="drag to size the card"></div></section>
+<section id="sec-accounts"><h2>Accounts <span class="count" id="accountcount"></span><button type="button" class="cardclose" data-close-card="accounts" title="Close the card" aria-label="Close the Accounts card">×</button><button type="button" class="sheet-close" title="close (Esc)">×</button></h2><div class="cbody" id="accountbody"></div><div class="hgrip" title="drag to size the card"></div></section>
 </div>
 <div id="layoutline" hidden></div>
 <div id="dragchip" hidden></div>
@@ -1905,7 +1917,7 @@ function applySettings(cfg) {
 // its height); and the open terminal cards (`open`). A terminal card is `term:<team>/<member key>`.
 // These functions take a record and return a new one, with no empty column but a kept one.
 // Each card's minimum [width, height] in px, by kind; a new column's width; `main`'s gap and padding.
-const CARD_MIN = { queue: [390, 200], machines: [390, 80], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], tokens: [340, 80], prs: [340, 120], term: [660, 240], file: [480, 240], prompt: [480, 240] };
+const CARD_MIN = { queue: [390, 200], machines: [390, 80], team: [255, 160], messages: [340, 200], tasks: [340, 160], alerts: [255, 120], tokens: [340, 80], accounts: [340, 80], prs: [340, 120], term: [660, 240], file: [480, 240], prompt: [480, 240] };
 const cardMin = id => CARD_MIN[String(id).startsWith("term:") ? "term" : String(id).startsWith("file:") ? "file" : String(id).startsWith("prompt:") ? "prompt" : id];
 // A card whose body fills its height (a terminal, a file view, a prompt.md editor) has no content height of its own.
 const cardFills = id => String(id).startsWith("term:") || id === "file" || String(id).startsWith("file:") || String(id).startsWith("prompt:");
@@ -1915,7 +1927,7 @@ const cardOwn = id => id === "file" || String(id).startsWith("file:") || String(
 const LAYOUT_COL_W = 340, LAYOUT_GAP = 14, LAYOUT_PAD = 32;
 // The cards `[web] layout` can name, in the order the page lists them (layoutShown), and the columns of
 // a page without the Team card, whose palette would add the others.
-const LAYOUT_DEFAULT = [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts", "tokens"]];
+const LAYOUT_DEFAULT = [["team", "queue", "machines", "prs"], ["messages", "tasks", "alerts", "tokens", "accounts"]];
 // What the default arrangement places (owner, 12-27): the Team card; its palette adds the others.
 const LAYOUT_PLACED = [["team"]];
 const termId = (topic, key) => `term:${topic}/${key}`;
@@ -2026,12 +2038,12 @@ function layoutShow(rec, id, height, opener, onPage = () => true) {
 // of card not shown stay where they are, in the arrangement, off the page (layoutOnPage): an open
 // terminal card (its team not shown, a shell's host offline, a reload before its team's first
 // snapshot), and a tab's own card (cardOwn), which only the tab that shows it takes out
-// (layoutLeave), so that tabs sharing the record agree on it whatever each shows; and the Tokens card,
-// which goes and comes with the tokens (renderTokens).
+// (layoutLeave), so that tabs sharing the record agree on it whatever each shows; and the Tokens and
+// Accounts cards, which go and come with what they show (renderTokens, renderAccounts).
 function layoutReconcile(rec, shown, height, openers = {}) {
   rec = layoutCopy(rec);
   const want = new Set(shown), open = new Set(rec.open);
-  for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id) && !open.has(id) && !cardOwn(id) && id !== "tokens") layoutHide(rec, id);
+  for (const id of rec.cols.flatMap(c => c.cards.map(x => x.id))) if (!want.has(id) && !open.has(id) && !cardOwn(id) && id !== "tokens" && id !== "accounts") layoutHide(rec, id);
   layoutTidy(rec, false);
   const onPage = col => layoutOnPage(rec.cols.find(c => c.id === col), want);
   for (const id of shown) if (!layoutFind(rec, id)) layoutShow(rec, id, height, openers[id], onPage);
@@ -2143,7 +2155,7 @@ function layoutForget(rec, ids) {
 }
 // The palette's cards (docs/dashboard.md, "The palette"): every card but Team, which a user closes and adds; each
 // is on the page once. In the palette's order, with the name its button says.
-const CARD_PALETTE = [["queue", "Queue"], ["machines", "Machines"], ["prs", "Pull requests"], ["messages", "Messages"], ["tasks", "Tasks"], ["alerts", "Alerts"], ["tokens", "Tokens"]];
+const CARD_PALETTE = [["queue", "Queue"], ["machines", "Machines"], ["prs", "Pull requests"], ["messages", "Messages"], ["tasks", "Tasks"], ["alerts", "Alerts"], ["tokens", "Tokens"], ["accounts", "Accounts"]];
 // The palette's cards a user closed (`closed`, their ids; no such field while there is none, so a record
 // saved before the palette reads and saves as it was).
 const layoutClosed = rec => rec.closed || [];
@@ -2832,6 +2844,54 @@ function renderTokens(s) {
       : el("div", { class: "empty", text: "no tokens in the last hour" }),
     el("div", { class: "tokennote", text: "Approximate: API list prices, not a bill." }));
 }
+// The provider accounts (docs/accounts.md; `accounts`, a row per account): its limits, the hosts that have
+// it with what is wrong there, and the members on it. Like Tokens, the card is on the page only while there is one.
+const ACCOUNT_ERRORS = { not_signed_in: "signed out", timeout: "limits: no answer in time", unreachable: "host not reachable",
+  no_report: "its CLI has no limit report", unreadable: "limits not readable" };
+function accountHost(h) {
+  const wrong = h.error || (h.signed_in ? null : "not_signed_in");
+  return el("div", {}, nameToken(h.host), h.default ? el("span", { class: "muted", title: "its members without an account run on this one", text: " default" }) : null,
+    wrong ? el("span", { class: wrong === "not_signed_in" ? "red" : "yellow", text: " " + (ACCOUNT_ERRORS[wrong] || "limits not readable") }) : null);
+}
+function accountMembers(members) {
+  const teams = new Map();
+  for (const m of members) teams.set(m.topic, [...(teams.get(m.topic) || []), m.name]);
+  return [...teams].map(([topic, names]) => el("div", {}, el("span", { class: "muted", text: topic + ": " }), names.join(", ")));
+}
+function accountRow(a) {
+  return el("tr", { "data-account": a.account },
+    el("td", {}, el("div", {}, nameToken(a.account)),
+      a.clash.length ? el("div", { class: "red", text: `another account on ${a.clash.join(", ")}` }) : null,
+      a.same_as.length ? el("div", { class: "yellow", text: `same account as ${a.same_as.join(", ")}` }) : null),
+    el("td", {}, limitFigure(a.limits, a.limits_age_s, a.limits_stale) || el("span", { class: "faint", text: "not known" })),
+    el("td", {}, a.hosts.length ? a.hosts.map(accountHost) : el("span", { class: "faint", text: "not known" })),
+    el("td", {}, a.members.length ? accountMembers(a.members) : el("span", { class: "faint", text: "nobody" })));
+}
+function renderAccounts(s) {
+  const rows = s.accounts || [], has = Object.values(s.ui?.layout || {}).flat().includes("accounts") && rows.length > 0;
+  layoutHas[has ? "add" : "delete"]("accounts");
+  document.getElementById("accountsbtn").hidden = !has;
+  if (!has && activePopup === "accounts") setPopup(null);
+  setText("accountcount", rows.length || "");
+  replace("accountbody", el("table", { class: "accounts" },
+    el("thead", {}, el("tr", {}, ["account", "limits", "logged in on", "used by"].map(t => el("th", { scope: "col", text: t })))),
+    el("tbody", {}, rows.map(accountRow))));
+}
+// Shows the Accounts card, added to the page when it was closed, with `account`'s row in view and marked.
+function accountShow(account) {
+  if (narrowLayout()) setPopup("accounts");
+  else paletteAdd("accounts");
+  for (const tr of document.querySelectorAll("#accountbody tr[data-account]")) {
+    const hit = tr.dataset.account === account;
+    tr.classList.toggle("hit", hit);
+    if (hit) tr.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+}
+// A member's account as a button that leads to its row.
+function accountLink(account) {
+  return el("button", { type: "button", class: "acctlink", title: "Show it in the Accounts card", text: account,
+    onclick: ev => { ev.stopPropagation(); accountShow(account); } });
+}
 document.getElementById("tokenspan").addEventListener("click", ev => { if (ev.target.dataset.span) { ui.tokenSpan = ev.target.dataset.span; render(); } });
 
 function renderFilters(s) {
@@ -2856,7 +2916,7 @@ function renderFilters(s) {
   document.getElementById("filterbtn").classList.toggle("on", active || activePopup === "filter");
   setText("filterbadge", ui.topic || "");
 }
-let activePopup = null;  // "filter" | "appearance" | "queue" | "machines" | "prs" | "tasks" | "messages" | "alerts" | "model" | "addmember" | null
+let activePopup = null;  // "filter" | "appearance" | "queue" | "machines" | "prs" | "tasks" | "messages" | "alerts" | "accounts" | "model" | "addmember" | null
 function setPopup(kind) {
   activePopup = kind;
   document.body.dataset.popup = kind || "";
@@ -3856,7 +3916,8 @@ function memberHover(r, c, s) {
   return [
     el("div", { class: "mh-head" }, nameToken(r.agent, {}, "b"), r.role && r.role !== "member" ? el("span", { class: "mh-role", text: r.role }) : null),
     el("div", { class: "mh-cli", text: [r.cli, r.model_label || r.model, r.level != null ? "L" + r.level : ""].filter(Boolean).join(" · ") }),
-    c && limitTop(c.limits) ? el("div", { class: "mh-cli" }, limitFigure(c.limits, c.limitsAgeS, c.limitsStale)) : null,
+    c && (c.account || limitTop(c.limits)) ? el("div", { class: "mh-cli" }, c.account ? nameToken(c.account) : null,
+      c.account && limitTop(c.limits) ? " · " : null, limitFigure(c.limits, c.limitsAgeS, c.limitsStale)) : null,
     el("div", { class: "mh-state" }, el("span", { class: memberDotClass(r, needsYou) }, el("i"), el("span", { class: color, text: words })),
       r.age_s != null ? el("span", { class: "muted", text: "seen " + age(r.age_s) + " ago" }) : null),
     r.down_text ? el("div", { class: "mh-line red", text: r.down_text }) : null,
@@ -4037,16 +4098,17 @@ function memberEntry(r, fold, s, parent) {
     el("div", { class: "line" }, memberParts(r, false, null, parent, null)), memberUnder(r, fold, Boolean(parent)));
 }
 // A terminal card's header: name, status dot (termDot), then the member's role and its CLI, model and
-// level as three small words, and its account's limit (limitFigure). No state word, no timer and no status text: the status is in the member's
+// level as three small words, and its provider account (accountLink), or the limit of the login it runs on
+// when it has none (limitFigure). No state word, no timer and no status text: the status is in the member's
 // hover card in the team card.
 function termHeaderLine(c, r) {
   if (!c.fields || !c.fields.cli) return;
-  const key = JSON.stringify([r.role, r.cli, r.model, r.level, c.limits, c.limitsAgeS, c.limitsStale]);
+  const key = JSON.stringify([r.role, r.cli, r.model, r.level, c.account, c.limits, c.limitsAgeS, c.limitsStale]);
   if (c.headKey !== key) {
     c.headKey = key;
     c.fields.role.textContent = r.role && r.role !== "member" ? r.role : "";
     const words = [r.cli || "", r.model ? shortModel(r.model) : "", r.level != null ? "L" + r.level : ""].filter(Boolean);
-    c.fields.cli.replaceChildren(...words.map(w => el("span", { text: w })), ...[limitFigure(c.limits, c.limitsAgeS, c.limitsStale)].filter(Boolean));
+    c.fields.cli.replaceChildren(...words.map(w => el("span", { text: w })), ...[c.account ? accountLink(c.account) : limitFigure(c.limits, c.limitsAgeS, c.limitsStale)].filter(Boolean));
     c.fields.cli.title = [r.cli, r.model_label || r.model, r.level != null ? "level " + r.level : ""].filter(Boolean).join(" · ");
   }
   c.row = r;
@@ -5762,6 +5824,11 @@ function cardGlyph(name) {
     tokens: [  // a dollar sign
       ["line", { x1: "8", y1: "2", x2: "8", y2: "14" }],
       ["path", { d: "M11.25 4.75C11.25 3.65 9.8 3 8 3S4.75 3.85 4.75 5.45c0 1.6 1.4 2.1 3.25 2.55s3.25.95 3.25 2.55c0 1.6-1.45 2.45-3.25 2.45s-3.25-.65-3.25-1.75" }],
+    ],
+    accounts: [  // a badge with a person
+      ["rect", { x: "2.75", y: "1.75", width: "10.5", height: "12.5", rx: "1.5" }],
+      ["circle", { cx: "8", cy: "6.5", r: "1.75" }],
+      ["path", { d: "M5 11.75c.3-1.6 1.4-2.4 3-2.4s2.7.8 3 2.4" }],
     ],
     rendered: [  // an eye
       ["path", { d: "M1.25 8S3.75 3.5 8 3.5 14.75 8 14.75 8 12.25 12.5 8 12.5 1.25 8 1.25 8Z" }],
@@ -11851,6 +11918,7 @@ function termSync(s) {
       if (!term.cards.has(id)) term.cards.set(id, termCard(t.topic, m.name));
       const c = term.cards.get(id), f = c.fields;
       c.cli = m.cli || null;
+      c.account = m.account || null;
       c.limits = m.limits || [];
       c.offers = m.offers || null;
       c.proxy = m.proxy || null;
@@ -11961,7 +12029,7 @@ function render() {
   section("prs", s.prs, () => renderPRs(s));
   termSync(s);  // before the roster, whose managed members' entries lead to their terminal cards
   // A managed member's entry shows its session state, whether it is asleep and whether its terminal card is open.
-  const managed = term.teams.map(t => [t.topic, t.members.map(m => [m.name, m.role, m.cli, m.model, m.host, m.limits, sessionText(m), memberAsleep(m),
+  const managed = term.teams.map(t => [t.topic, t.members.map(m => [m.name, m.role, m.cli, m.model, m.host, m.account, m.limits, sessionText(m), memberAsleep(m),
     !!term.cards.get(termId(t.topic, m.name.toLowerCase()))?.open]),
     (t.shells || []).map(x => x.name).filter(n => term.cards.has(termId(t.topic, "_" + n)))]);  // the shells with a card (none closed here)
   section("roster", [s.roster, [...ui.openKids], [...ui.openAsleep], [...ui.foldedTeams], managed], () => renderRoster(s));
@@ -11969,6 +12037,7 @@ function render() {
   section("tasks", [s.tasks, Math.floor(s.t / 60)], () => renderTasks(s));
   section("messages", s.messages, () => renderMessages(s));
   section("tokens", [s.tokens, s.active_models, ui.tokenSpan], () => renderTokens(s));
+  section("accounts", [s.accounts, s.ui?.layout], () => renderAccounts(s));
   section("questions", [s.questions, s.tasks, Math.floor(s.t / 60)], () => renderQuestions(s));
   layoutUpdate();  // after the settings, the terminals and the questions: the cards shown follow them
   const mp = s.queue.model && s.queue.model.panel;

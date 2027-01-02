@@ -83,10 +83,10 @@ def _number(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def reply_line(cli: str, cwd: Path) -> str:
+def reply_line(cli: str, cwd: Path, *, env: Mapping[str, str] | None = None) -> str:
     """What `dasteam managed limits` prints: this host's answer for `cli`, as one JSON line."""
     try:
-        found, err = read_limits_detail(cli, cwd)
+        found, err = read_limits_detail(cli, cwd, env=env)
     except SpentTokens:
         return json.dumps({"spent": True})
     if found is None and err:
@@ -155,11 +155,12 @@ def check_free(record: Mapping[str, Any]) -> None:
         raise SpentTokens
 
 
-def cli_env() -> dict[str, str]:
-    """The environment of a usage request: no agent's identity, and no Stop hook."""
+def cli_env(more: Mapping[str, str] | None = None) -> dict[str, str]:
+    """The environment of a usage request: no agent's identity, no Stop hook, and `more`, the variables
+    of a provider account (docs/accounts.md)."""
     env = without_agent_identity(os.environ)
     env.pop("CLAUDECODE", None)
-    return {**env, "DASTEAM_STOP_HOOK": "off"}
+    return {**env, **(more or {}), "DASTEAM_STOP_HOOK": "off"}
 
 
 def kill_group(proc: subprocess.Popen[Any]) -> None:
@@ -170,11 +171,12 @@ def kill_group(proc: subprocess.Popen[Any]) -> None:
         pass
 
 
-def run_cli_detail(argv: list[str], cwd: Path, timeout_s: float) -> tuple[list[dict[str, Any]], str | None]:
+def run_cli_detail(argv: list[str], cwd: Path, timeout_s: float, *,
+                   env: Mapping[str, str] | None = None) -> tuple[list[dict[str, Any]], str | None]:
     """The JSON objects `argv` prints, one per line or one in all, and a sanitized reason when none
     could be read (cannot run, non-zero exit, timeout after `timeout_s`, or unparsable output)."""
     try:
-        proc = subprocess.Popen(argv, cwd=cwd, env=cli_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(argv, cwd=cwd, env=cli_env(env), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError as e:
         return [], _error_text(f"cannot run {argv[0]}: {e.strerror or type(e).__name__}")
@@ -207,14 +209,16 @@ def run_cli(argv: list[str], cwd: Path, timeout_s: float) -> list[dict[str, Any]
     return run_cli_detail(argv, cwd, timeout_s)[0]
 
 
-def read_limits_detail(cli: str, cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> tuple[list[dict[str, Any]] | None, str | None]:
-    """Like `read_limits`, also returning a sanitized failure reason when limits are not known."""
+def read_limits_detail(cli: str, cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S,
+                       env: Mapping[str, str] | None = None) -> tuple[list[dict[str, Any]] | None, str | None]:
+    """Like `read_limits`, also returning a sanitized failure reason when limits are not known. `env`: the
+    variables that point the CLI at a provider account, None for the login it finds."""
     from . import agy, claude, codex
 
     read = {"claude": claude.limits_detail, "codex": codex.limits_detail, "agy": agy.limits_detail}.get(cli)
     if read is None:
         return None, f"unsupported cli {cli}"
-    return read(cwd, timeout_s=timeout_s)
+    return read(cwd, timeout_s=timeout_s, **({"env": env} if env else {}))  # agy has no accounts
 
 
 def read_limits(cli: str, cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> list[dict[str, Any]] | None:

@@ -411,7 +411,14 @@ def _run(args: argparse.Namespace) -> int:
         return accounts.run(args, config)
 
     if args.cmd == "managed" and args.managed_cmd == "limits":  # no store: another host's bridge asks over ssh
-        print(reply_line(args.cli, config.home))
+        env = None
+        if args.account:
+            try:
+                env = accounts.Accounts(config).reading_env(accounts.account_for(args.cli, args.account))
+            except (UsageError, OSError) as e:
+                print(json.dumps({"limits": None, "error": str(e)}))
+                return 0
+        print(reply_line(args.cli, config.home, env=env))
         return 0
 
     store = open_store(config)

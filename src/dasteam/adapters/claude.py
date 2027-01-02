@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -28,8 +29,9 @@ def parse_limits(record: dict[str, Any]) -> list[dict[str, Any]] | None:
     return kept(found)
 
 
-def limits_detail(cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S) -> tuple[list[dict[str, Any]] | None, str | None]:
-    records, err = run_cli_detail(USAGE_ARGV, cwd, timeout_s)
+def limits_detail(cwd: Path, *, timeout_s: float = LIMITS_TIMEOUT_S,
+                  env: Mapping[str, str] | None = None) -> tuple[list[dict[str, Any]] | None, str | None]:
+    records, err = run_cli_detail(USAGE_ARGV, cwd, timeout_s, env=env)
     if err is not None:
         return None, err
     found = None
