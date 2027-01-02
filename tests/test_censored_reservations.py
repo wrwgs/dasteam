@@ -258,5 +258,139 @@ class CensoredReservationTests(unittest.TestCase):
             history = History(reopened.load_shard_history(queue_name='default'), cfg=QueueConfig(name='default'))
             self.assertEqual(history.censored_floor_gib(_spec('/tmp')), 9.75)
 
+    def test_family_private_p99_small_homogeneous_no_two_gib_floor(self):
+        """A small homogeneous family has no universal 2.0 GiB minimum."""
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        rows = _prior() + [
+            _row(f'small|{i}', 'small|f', anon=0.6, private=0.35, mapped=0.25, source='rss_adjusted')
+            for i in range(6)
+        ]
+        history = History(_stamp(rows), cfg=cfg)
+        spec = {**_spec('/tmp', key='small|new'), 'key_family': 'small|f', 'workspace': '/tmp'}
+        profile = history.private_admission_profile(spec)
+        self.assertIsNotNone(profile)
+        typical, upper, source, mapped = profile
+        self.assertEqual((typical, source, mapped), (0.35, 'family(6)', 0.25))
+        self.assertGreaterEqual(upper, 0.35)
+        self.assertLess(upper, 2.0)
+
+    def test_family_private_p99_mixed_tail_and_window_and_uncensored(self):
+        """Family-only admission floors at nearest-rank p99 of the latest W_FAM raw valid
+        uncensored private peaks; older spikes outside W_FAM and censored peaks are excluded."""
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        old_spike = [_row('mix|old', 'mix|f', anon=15.0, private=14.0, mapped=1.0, source='rss_adjusted')]
+        recent = (
+            [_row(f'mix|low{i}', 'mix|f', anon=0.4, private=0.15, mapped=0.25, source='rss_adjusted')
+             for i in range(197)]
+            + [_row(f'mix|mid{i}', 'mix|f', anon=6.0, private=5.25, mapped=0.75, source='rss_adjusted')
+               for i in range(2)]
+            + [_row('mix|hi', 'mix|f', anon=9.0, private=8.0, mapped=1.0, source='rss_adjusted')]
+        )
+        censored = [_killed('mix|oom', 'mix|f', anon=13.0, private=12.0, mapped=1.0, source='rss_adjusted')]
+        history = History(_stamp(old_spike + recent + censored), cfg=cfg)
+        spec = {**_spec('/tmp', key='mix|new'), 'key_family': 'mix|f', 'workspace': '/tmp'}
+        self.assertEqual(history.family_private_p99_gib(spec), 5.25)
+        profile = history.private_admission_profile(spec)
+        self.assertIsNotNone(profile)
+        typical, upper, source, mapped = profile
+        self.assertEqual((typical, source, mapped), (0.25, 'family(20)', 1.0))
+        self.assertGreaterEqual(upper, 5.25)
+
+    def test_family_private_p99_cap_declaration_and_censored_floor(self):
+        """The family p99 floor is bounded by shard cap and mem_gib declaration, while a
+        censored private floor for the command is preserved above both."""
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        rows = _prior() + (
+            [_row(f'fam|low{i}', 'fam|f', anon=0.4, private=0.15, mapped=0.25, source='rss_adjusted')
+             for i in range(98)]
+            + [_row('fam|mid', 'fam|f', anon=6.0, private=5.25, mapped=0.75, source='rss_adjusted')]
+            + [_row('fam|hi', 'fam|f', anon=9.0, private=8.0, mapped=1.0, source='rss_adjusted')]
+        )
+        history = History(_stamp(rows), cfg=cfg)
+        spec = {**_spec('/tmp', key='fam|new'), 'key_family': 'fam|f', 'workspace': '/tmp'}
+        capped = history.private_admission_profile({**spec, 'mem_cap_gib': 3.0})
+        self.assertIsNotNone(capped)
+        self.assertEqual(capped[1], 3.0)
+
+        declared = private_plan_memory(history, {**spec, 'mem_gib': 2.0}, combined_bound_gib=1.1)
+        self.assertIsNotNone(declared)
+        self.assertEqual(declared[1], 2.0)
+
+        killed = _killed('fam|new', 'fam|f', anon=10.0, private=9.0, mapped=1.0, source='rss_adjusted')
+        history_killed = History(_stamp(rows + [killed]), cfg=cfg)
+        floored_profile = history_killed.private_admission_profile({**spec, 'mem_cap_gib': 3.0})
+        self.assertIsNotNone(floored_profile)
+        self.assertEqual(floored_profile[1], 9.0)
+        floored_plan = private_plan_memory(history_killed, {**spec, 'mem_gib': 2.0}, combined_bound_gib=1.1)
+        self.assertIsNotNone(floored_plan)
+        self.assertEqual(floored_plan[1], 9.0)
+
+    def test_family_private_p99_returns_none_without_spread_fit(self):
+        """Without a global private spread fit, family-only admission still returns None."""
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        rows = [
+            _row(f'only|{i}', 'only|f', anon=4.0, private=peak, mapped=1.0, source='rss_adjusted')
+            for i, peak in enumerate((1.0, 2.0, 4.0, 6.0, 8.0))
+        ]
+        history = History(_stamp(rows), cfg=cfg)
+        spec = {**_spec('/tmp', key='only|new'), 'key_family': 'only|f', 'workspace': '/tmp'}
+        self.assertIsNone(history.private_admission_profile(spec))
+
+    def test_family_private_p99_cache_expires_on_family_history_change(self):
+        """family_private_p99_gib is cached by family history version and updates when a
+        new row of that family is appended."""
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        rows = _stamp(_prior() + [
+            _row(f'c|{i}', 'c|f', anon=0.5, private=0.25, mapped=0.25, source='rss_adjusted')
+            for i in range(5)
+        ])
+        history = History(rows, cfg=cfg)
+        spec = {**_spec('/tmp', key='c|new'), 'key_family': 'c|f', 'workspace': '/tmp'}
+        self.assertEqual(history.family_private_p99_gib(spec), 0.25)
+
+        calls = 0
+        orig = history._family_private_p99
+
+        def counting(fam_rows):
+            nonlocal calls
+            calls += 1
+            return orig(fam_rows)
+
+        history._family_private_p99 = counting
+        # Unchanged version hits cache.
+        self.assertEqual(history.family_private_p99_gib(spec), 0.25)
+        self.assertEqual(calls, 0)
+
+        # Appending a row of this family expires the cache.
+        new_row = _row('c|big', 'c|f', anon=8.0, private=7.0, mapped=1.0, source='rss_adjusted')
+        new_row['recorded_at'] = rows[-1]['recorded_at'] + 1.0
+        new_row['id'] = len(rows) + 1
+        self.assertTrue(history.advance([new_row], 0.0))
+        self.assertEqual(history.family_private_p99_gib(spec), 7.0)
+        self.assertEqual(calls, 1)
+
+    def test_family_private_p99_survives_smaller_combined_bound(self):
+        """For family(n), the W_FAM p99 floor survives a smaller combined_bound_gib, while a
+        higher spread estimate is still clipped down to max(combined_bound_gib, floor). Exact
+        commands remain clipped by combined_bound_gib."""
+        cfg = QueueConfig(name='q', private_memory_admission=True)
+        rows = _prior() + (
+            [_row(f'clip|low{i}', 'clip|f', anon=0.4, private=0.15, mapped=0.25, source='rss_adjusted')
+             for i in range(98)]
+            + [_row('clip|mid', 'clip|f', anon=6.0, private=5.25, mapped=0.75, source='rss_adjusted')]
+            + [_row('clip|hi', 'clip|f', anon=9.0, private=8.0, mapped=1.0, source='rss_adjusted')]
+        )
+        history = History(_stamp(rows), cfg=cfg)
+        fam_spec = {**_spec('/tmp', key='clip|new'), 'key_family': 'clip|f', 'workspace': '/tmp'}
+        self.assertEqual(history.family_private_p99_gib(fam_spec), 5.25)
+        fam_plan = private_plan_memory(history, fam_spec, combined_bound_gib=1.1)
+        self.assertIsNotNone(fam_plan)
+        self.assertEqual(fam_plan[1], 5.25)
+
+        exact_spec = {**_spec('/tmp', key='clip|mid'), 'key_family': 'clip|f', 'workspace': '/tmp'}
+        exact_plan = private_plan_memory(history, exact_spec, combined_bound_gib=1.1)
+        self.assertIsNotNone(exact_plan)
+        self.assertEqual(exact_plan[1], 1.1)
+
 if __name__ == '__main__':
     unittest.main()
