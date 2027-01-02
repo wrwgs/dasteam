@@ -86,6 +86,7 @@ prio   = "low"                          # the job's class when the submitter pas
 Two optional conditions select shards by their direct or transitive `after` ancestry for bare commands, ad-hoc manifests and compiled nodes or recipes. An unrelated build elsewhere in the job changes neither condition.
 
 - `no_build_ancestry = true` selects only task shards with no build among their ancestors. A matching build shard is not selected.
+- `require_env = { KEY = "value" }` (`refuse` and `warn` rules) selects only shards that do not set every listed variable to its value, either in their environment (recipe and submit) or as assignment words at the very start of a command string (`KEY=value cmd ...`; `cd x && KEY=value cmd`, `export` and `env KEY=value` do not count). It catches a forgotten variable, not a command that unsets or changes it later. Nothing is injected. A queue without this field refuses a `queue.toml` that uses it.
 - `no_build_ancestry_any_kind = true` makes the same ancestry test, also for a build shard: it ignores the candidate shard's own kind and selects any build or task shard with no build among its ancestors.
 
 ```toml
