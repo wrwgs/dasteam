@@ -33,3 +33,10 @@ msg ask-owner --reply 123 --file /tmp/reply.md
 ## Paragraph limit
 
 `msg ask-owner` and `msg ask-owner --reply` refuse any unbroken prose paragraph over **400 characters** (exit 64) so the owner never gets a wall of text. Short questions (`<= 400` chars), bullet lists, headings, tables, and fenced code blocks are allowed; put long details in a file and reference it.
+
+## After you asked
+
+| When | Do | Never |
+|---|---|---|
+| You asked the owner | Carry on with all work that does not depend on the answer. Your status names what waits for the answer and what runs | Ending the turn to wait; a status that only says "waiting on the owner" |
+| The choice can be undone | Go ahead on your recommendation and say so in the question: "I am doing A; say so if you want B", with how it is undone. Only a choice that cannot be undone, or that could give wrong results silently, waits for the answer | Holding reversible work for a go-ahead |
