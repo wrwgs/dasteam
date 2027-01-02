@@ -11,6 +11,7 @@ import functools
 import math
 import os
 import re
+import shlex
 from collections import deque
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
@@ -21,7 +22,7 @@ from .scheduler import fetched_needed, job_roots, run_host, shard_specs
 
 RULE_ACTIONS = ("refuse", "warn", "prio")
 RULE_KEYS = frozenset({"match", "unless", "label", "action", "prio", "message",
-                       "no_build_ancestry", "no_build_ancestry_any_kind"})
+                       "no_build_ancestry", "no_build_ancestry_any_kind", "require_env"})
 # A rule may lower a job's default class; `high` needs a reason and an architect's approval.
 RULE_PRIOS = ("medium", "low")
 
@@ -55,6 +56,26 @@ class SubmitRule:
     prio: str | None = None
     no_build_ancestry: bool = False
     no_build_ancestry_any_kind: bool = False
+    require_env: tuple[tuple[str, str], ...] = ()
+
+    def env_met(self, shard: dict[str, Any]) -> bool:
+        """Whether the shard sets every `require_env` variable to its value: in its environment
+        (recipe and submit), or in assignment words at the very start of a command string
+        (`KEY=value cmd ...`). It guards against forgetting, not against a command that unsets or
+        changes the variable later."""
+        env = {k: str(v) for k, v in (shard.get("env") or {}).items() if k not in (shard.get("unset_env") or ())}
+        cmd = shard["cmd"]
+        if isinstance(cmd, str):
+            try:
+                words = shlex.split(cmd)
+            except ValueError:
+                words = []
+            for word in words:
+                name, eq, value = word.partition("=")
+                if not eq or not name.isidentifier():
+                    break
+                env[name] = value
+        return all(env.get(k) == v for k, v in self.require_env)
 
     def applies(self, cmd_text: str, job_label: str) -> bool:
         if self.match is not None and not self.match.search(cmd_text):
@@ -114,8 +135,15 @@ def parse_submit_rules(raw: Any, source: str) -> list[SubmitRule]:
             if not isinstance(value, bool):
                 raise UsageError(f"{where}: '{key}' must be a boolean")
             conditions[key] = value
+        require = item.get("require_env", {})
+        if not isinstance(require, dict) or not all(
+                k.isidentifier() and isinstance(v, str) for k, v in require.items()) or ("require_env" in item and not require):
+            raise UsageError(f'{where}: \'require_env\' must be a non-empty table of variable = "value"')
+        if require and action == "prio":
+            raise UsageError(f"{where}: 'require_env' is for actions 'refuse' and 'warn'")
         rules.append(SubmitRule(
             action=action,
+            require_env=tuple(require.items()),
             message=" ".join(str(message or "").split()),
             match=match,
             unless=_compile(where, "unless", item.get("unless")),
@@ -183,6 +211,7 @@ def apply_submit_rules(
     for rule in rules:
         hits = [s["id"] for s in manifest.get("shards", [])
                 if rule.applies(cmd_text(s["cmd"]), label)
+                and not (rule.require_env and rule.env_met(s))
                 and (not rule.no_build_ancestry
                      or (s.get("kind") != "build" and not build_ancestor[s["id"]]))
                 and (not rule.no_build_ancestry_any_kind or not build_ancestor[s["id"]])]

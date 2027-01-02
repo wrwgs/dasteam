@@ -290,6 +290,42 @@ class TestNoBuildAncestryAnyKindRule(_CliCase):
         self.assertIn("'no_build_ancestry_any_kind' must be a boolean", str(cm.exception))
 
 
+class TestRequireEnvRule(_CliCase):
+    def setUp(self) -> None:
+        super().setUp()
+        (self.ws / "queue.toml").write_text(
+            "[[submit.rule]]\nmatch = '\\bcheck\\b'\nrequire_env = { STRICT = \"1\" }\n"
+            "action = \"refuse\"\nmessage = \"run checks with STRICT=1\"\n")
+
+    def manifest(self, cmd: str | list[str], env: dict[str, str] | None = None) -> tuple[int, str, str]:
+        mf = Path(self.tmp.name) / "m.json"
+        mf.write_text(json.dumps({"version": 1, "workspace": str(self.ws), "shards": [
+            {"after": [], "id": "one", "kind": "task", "cmd": cmd, **({"env": env} if env else {})}]}))
+        return self.q("submit", "--who", "Hector", "--manifest", str(mf))
+
+    def test_environment_or_leading_assignment_satisfies_it(self) -> None:
+        for cmd, env in (("echo check", {"STRICT": "1"}), ("STRICT=1 echo check", None),
+                         ("A=2 STRICT=1 echo check", None), ("echo other", None)):
+            with self.subTest(cmd=cmd, env=env):
+                self.assertEqual(self.manifest(cmd, env)[0], 0)
+
+    def test_anything_else_is_refused_with_the_rules_message(self) -> None:
+        for cmd, env in (("echo check", None), ("echo check", {"STRICT": "0"}), ("cd x && STRICT=1 check", None),
+                         ("env STRICT=1 check", None), ("export STRICT=1; check", None),
+                         ("STRICT=0 check", {"STRICT": "1"}), (["bash", "-c", "STRICT=1 check"], None)):
+            with self.subTest(cmd=cmd, env=env):
+                rc, _, err = self.manifest(cmd, env)
+                self.assertEqual(rc, 64)
+                self.assertIn("run checks with STRICT=1", err)
+
+    def test_the_field_is_validated(self) -> None:
+        for body in ("require_env = {}", "require_env = \"STRICT=1\"", "require_env = { STRICT = 1 }"):
+            p = self.ws / "bad.toml"
+            p.write_text(f"[[submit.rule]]\naction = \"warn\"\nmatch = 'x'\nmessage = \"m\"\n{body}\n")
+            with self.assertRaises(UsageError):
+                QueueGraph.load(p)
+
+
 class TestHighPriorityApproval(_CliCase):
     def test_high_needs_a_reason_and_a_team_architect(self) -> None:
         self.assertEqual(self.submit("Hector", "--prio", "high")[0], 64)
