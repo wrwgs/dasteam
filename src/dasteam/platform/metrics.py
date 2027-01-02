@@ -329,39 +329,57 @@ def linux_memory(mi: dict[str, float], cg: dict[str, float] | None) -> dict[str,
     }
 
 
-def _linux_proc_stat() -> tuple[int, int, int]:
-    """Return (busy_ticks, total_ticks, procs_running) from /proc/stat."""
-    busy = 0
-    total = 0
+def _own_cpus() -> set[int] | None:
+    """The CPUs this process may run on (a container's cpuset), read at every call so that a change
+    is followed live. None where it cannot be read."""
+    try:
+        return set(os.sched_getaffinity(0)) or None
+    except (AttributeError, OSError):
+        return None
+
+
+def _linux_proc_stat() -> tuple[dict[int | None, tuple[int, int]], int]:
+    """({cpu: (busy_ticks, total_ticks)}, procs_running) from /proc/stat, of the CPUs this process may
+    run on: in a container /proc/stat lists the whole machine's, and load on CPUs outside its cpuset
+    is not its competition. Without a line for any of them, the aggregate line under the key None."""
+    per_cpu: dict[int | None, tuple[int, int]] = {}
+    aggregate: tuple[int, int] | None = None
     runq = 0
+    own = _own_cpus()
     try:
         for line in Path("/proc/stat").read_text(encoding="utf-8").splitlines():
-            if line.startswith("cpu "):
-                vals = [int(x) for x in line.split()[1:9]]
-                while len(vals) < 8:
-                    vals.append(0)
-                idle = vals[3] + vals[4]
+            if line.startswith("cpu"):
+                name, *fields = line.split()
+                vals = [int(x) for x in fields[:8]]
+                vals += [0] * (8 - len(vals))
                 total = sum(vals)
-                busy = total - idle
+                ticks = (total - vals[3] - vals[4], total)
+                if name == "cpu":
+                    aggregate = ticks
+                elif own is None or int(name[3:]) in own:
+                    per_cpu[int(name[3:])] = ticks
             elif line.startswith("procs_running "):
                 runq = int(line.split()[1])
     except OSError:
         pass
-    return busy, total, runq
+    if not per_cpu and aggregate is not None:
+        per_cpu[None] = aggregate
+    return per_cpu, runq
 
 
 def shared_host_cores() -> int | None:
     """The CPUs whose time the host's busy share (`HostMetrics.cpu_busy_pct`) is of: those `/proc/stat`
-    lists, which in a container are the whole machine's (or VM's), also under a CPU quota of its own.
+    lists that this process may run on (`_own_cpus`), also under a CPU quota of its own.
     None off Linux or where it cannot be read: the load beside this process's cgroup is then unknown."""
     if sys.platform != "linux":
         return None
     try:
         with open("/proc/stat", encoding="utf-8") as f:
-            cpus = sum(1 for line in f if line.startswith("cpu") and line[3:4].isdigit())
+            listed = {int(line.split()[0][3:]) for line in f if line.startswith("cpu") and line[3:4].isdigit()}
     except (OSError, ValueError):
         return None
-    return cpus or None
+    own = _own_cpus()
+    return len(listed & own if own else listed) or len(listed) or None
 
 
 def _linux_meminfo() -> dict[str, float]:
@@ -741,27 +759,26 @@ class HostSampler:
 
     def __init__(self) -> None:
         self._prev_t: float | None = None
-        self._prev_busy: float = 0.0
-        self._prev_total: float = 0.0
+        self._prev_cpu: dict[int | None, tuple[float, float]] = {}  # by CPU; None: all together
         self._prev_sout: float = 0.0
         self._boot_id = boot_id()
         self._container = is_container()
 
-    def _read_cpu_raw(self) -> tuple[float, float, int]:
+    def _read_cpu_raw(self) -> tuple[dict[int | None, tuple[float, float]], int]:
         if sys.platform == "linux":
-            b, t, rq = _linux_proc_stat()
-            if t > 0:
-                return float(b), float(t), rq
+            per_cpu, rq = _linux_proc_stat()
+            if per_cpu:
+                return per_cpu, rq
         rq = _loadavg_runq()
         if psutil is not None:
             try:
                 ct = psutil.cpu_times()
                 idle = float(getattr(ct, "idle", 0.0)) + float(getattr(ct, "iowait", 0.0))
                 tot = sum(float(v) for v in ct)
-                return max(0.0, tot - idle), tot, rq
+                return {None: (max(0.0, tot - idle), tot)}, rq
             except Exception:
                 pass
-        return 0.0, 0.0, rq
+        return {}, rq
 
     def _read_sout_bytes(self) -> float:
         if sys.platform == "linux":
@@ -775,7 +792,7 @@ class HostSampler:
 
     def sample(self, interval_s: float = 0.0) -> HostMetrics:
         if self._prev_t is None or interval_s > 0:
-            self._prev_busy, self._prev_total, _ = self._read_cpu_raw()
+            self._prev_cpu, _ = self._read_cpu_raw()
             self._prev_sout = self._read_sout_bytes()
             self._prev_t = time.monotonic()
             if interval_s > 0:
@@ -783,11 +800,13 @@ class HostSampler:
 
         now = time.monotonic()
         dt = max(0.05, now - (self._prev_t or now))
-        busy, total, runq = self._read_cpu_raw()
+        cpu, runq = self._read_cpu_raw()
         sout = self._read_sout_bytes()
 
-        d_tot = total - self._prev_total
-        d_busy = busy - self._prev_busy
+        # Only CPUs in both samples: a cpuset changed between them gives no spike.
+        both = cpu.keys() & self._prev_cpu.keys()
+        d_busy = sum(cpu[c][0] - self._prev_cpu[c][0] for c in both)
+        d_tot = sum(cpu[c][1] - self._prev_cpu[c][1] for c in both)
         if d_tot > 0:
             busy_pct = max(0.0, min(100.0, 100.0 * d_busy / d_tot))
         elif psutil is not None:
@@ -801,10 +820,14 @@ class HostSampler:
 
         sout_mib_s = max(0.0, (sout - self._prev_sout) / MIB / dt)
 
-        self._prev_busy, self._prev_total, self._prev_sout, self._prev_t = busy, total, sout, now
+        self._prev_cpu, self._prev_sout, self._prev_t = cpu, sout, now
 
         cores_total = os.cpu_count() or 1
-        cores_eff = _linux_cgroup_cpu_quota(cores_total) if sys.platform == "linux" else float(cores_total)
+        if sys.platform == "linux":
+            own = _own_cpus()
+            cores_eff = _linux_cgroup_cpu_quota(min(cores_total, len(own)) if own else cores_total)
+        else:
+            cores_eff = float(cores_total)
 
         mem: dict[str, float | None] = {"free": None, "cache": None, "slab": None, "headroom": None}
         if sys.platform == "linux":

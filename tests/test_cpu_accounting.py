@@ -203,11 +203,27 @@ class TestDynamicCores(unittest.TestCase):
             with self.subTest(bad), self.assertRaises(ValueError):
                 _merge_queue_cfg("q", {"worker": bad})
 
+    def test_busy_share_is_of_the_cpus_this_process_may_run_on(self) -> None:
+        def stat(*busy: int) -> str:  # one line per CPU: `busy` user ticks, 1000 in all
+            lines = [f"cpu{i} {b} 0 0 {1000 - b} 0 0 0 0" for i, b in enumerate(busy)]
+            return "\n".join([f"cpu  {sum(busy)} 0 0 {1000 * len(busy) - sum(busy)} 0 0 0 0", *lines, "procs_running 1"])
+
+        with mock.patch.object(platform_metrics.sys, "platform", "linux"):
+            for own, want in (({0, 1}, {0, 1}), ({1, 2, 3}, {1, 2}), ({7}, {None}), (None, {0, 1, 2})):
+                with self.subTest(own=own), mock.patch.object(platform_metrics, "_own_cpus", return_value=own), \
+                        mock.patch.object(platform_metrics.Path, "read_text", return_value=stat(900, 100, 500)):
+                    per_cpu, runq = platform_metrics._linux_proc_stat()
+                    self.assertEqual((set(per_cpu), runq), (want, 1))
+
     def test_the_machines_cores_are_those_proc_stat_lists(self) -> None:
         stat = "cpu  1 2 3 4\ncpu0 1 2 3 4\ncpu1 1 2 3 4\nintr 5\nprocs_running 1\n"
         with mock.patch.object(platform_metrics.sys, "platform", "linux"):
-            with mock.patch("builtins.open", mock.mock_open(read_data=stat)):
+            with mock.patch("builtins.open", mock.mock_open(read_data=stat)), \
+                    mock.patch.object(platform_metrics, "_own_cpus", return_value=None):
                 self.assertEqual(platform_metrics.shared_host_cores(), 2)
+            with mock.patch("builtins.open", mock.mock_open(read_data=stat)), \
+                    mock.patch.object(platform_metrics, "_own_cpus", return_value={1}):
+                self.assertEqual(platform_metrics.shared_host_cores(), 1)
             with mock.patch("builtins.open", side_effect=PermissionError):
                 self.assertIsNone(platform_metrics.shared_host_cores())
         with mock.patch.object(platform_metrics.sys, "platform", "darwin"):
