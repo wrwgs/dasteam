@@ -305,13 +305,14 @@ class TestRequireEnvRule(_CliCase):
 
     def test_environment_or_leading_assignment_satisfies_it(self) -> None:
         for cmd, env in (("echo check", {"STRICT": "1"}), ("STRICT=1 echo check", None),
-                         ("A=2 STRICT=1 echo check", None), ("echo other", None)):
+                         ("A=2 STRICT=1 echo check", None), ("STRICT=1 \\\necho check", None), ("echo other", None)):
             with self.subTest(cmd=cmd, env=env):
                 self.assertEqual(self.manifest(cmd, env)[0], 0)
 
     def test_anything_else_is_refused_with_the_rules_message(self) -> None:
         for cmd, env in (("echo check", None), ("echo check", {"STRICT": "0"}), ("cd x && STRICT=1 check", None),
                          ("env STRICT=1 check", None), ("export STRICT=1; check", None),
+                         ("STRICT=1 && echo check", None), ("STRICT=1\necho check", None),
                          ("STRICT=0 check", {"STRICT": "1"}), (["bash", "-c", "STRICT=1 check"], None)):
             with self.subTest(cmd=cmd, env=env):
                 rc, _, err = self.manifest(cmd, env)

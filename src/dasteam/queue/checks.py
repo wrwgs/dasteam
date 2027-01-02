@@ -66,15 +66,19 @@ class SubmitRule:
         env = {k: str(v) for k, v in (shard.get("env") or {}).items() if k not in (shard.get("unset_env") or ())}
         cmd = shard["cmd"]
         if isinstance(cmd, str):
+            # The first line only: an assignment reaches just the command written after it.
             try:
-                words = shlex.split(cmd)
+                words = shlex.split(cmd.replace("\\\n", " ").partition("\n")[0])
             except ValueError:
                 words = []
+            leading: dict[str, str] = {}
             for word in words:
                 name, eq, value = word.partition("=")
                 if not eq or not name.isidentifier():
+                    if not word.startswith((";", "&", "|", "<", ">", "(", ")")):
+                        env.update(leading)
                     break
-                env[name] = value
+                leading[name] = value
         return all(env.get(k) == v for k, v in self.require_env)
 
     def applies(self, cmd_text: str, job_label: str) -> bool:
