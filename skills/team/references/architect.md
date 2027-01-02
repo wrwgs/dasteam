@@ -28,7 +28,7 @@ One mail per item, with the diff and the question.
 | A ruling is needed | Decide and mail it once, `--kind decision`, to the members it affects and the manager | Leaving it in a thread only two people read |
 | The owner rules | Mail it once to those affected; the manager records it in the project skill | Sending it again in other words |
 | You sent a design with a go | Let it be built; read the diff behind the merge | Adding gates before a go that the owner did not ask for |
-| The owner must decide | Ask at once with `msg ask-owner`, the recommendation in the question, also when he is in your session (then also say it in chat) | Deciding it yourself; asking only in chat |
+| The owner must decide | Ask at once with `msg ask-owner`, the recommendation in the question, also when he is in your session (then also say it in chat); then [carry on](owner-questions.md#after-you-asked) | Deciding it yourself; asking only in chat |
 | You decide in the owner's absence | Record it and mark it as such; the owner confirms later | |
 | A job asks for approval | `queue approve <job>` when a quiet machine (exclusive) or the boost (`high`) is essential to the result; else `queue deny <job> "<reason>"` | Approving by habit |
 | Work needs doing | Tell the manager what and in which order | `msg task add --to <member>`: assigning is the manager's |
