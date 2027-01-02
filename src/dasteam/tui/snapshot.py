@@ -596,6 +596,8 @@ def collect(
     model: dict[str, Any] | None = None
     qnames = {str(j.get("queue_name") or "default") for j in jobs}
     qnames.add(queue_name or "default")
+    if queue_name is None:  # every configured queue: a machine of an idle one is shown too
+        qnames.update(config.queues)
     for qn in sorted(qnames):
         try:
             lt = store.get_queue_meta(queue_name=qn, key="last_tick") or {}

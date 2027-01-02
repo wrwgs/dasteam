@@ -3042,7 +3042,7 @@ function machineRow(w) {
   const live = (text, attrs = {}) => el("td", { class: "num", ...attrs, text: on && text != null ? text : null });
   return el("tr", { class: "mrow" },
     el("td", {}, stateDot(on)),
-    el("td", {}, workerChip(w)),
+    el("td", {}, workerChip(w), w.queue && w.queue !== "default" ? el("span", { class: "faint", title: "the queue it serves", text: " " + w.queue }) : null),
     live(cpuText, { title: cpuTitle }),
     live(w.mem_avail_gib != null ? gib(w.mem_avail_gib) : null, { title: machineAvailTitle(w) }),
     live(free, { title: freeTitle }),
@@ -3067,6 +3067,7 @@ function machineCard(w) {
   const co = w.checkouts, shards = w.mem ? w.mem.shards : w.queue_priv_gib;
   const rows = kv([
     ["Machine", nameToken("worker" + (w.host && w.host !== w.name ? ` on ${w.host}` : ""))],
+    ["Queue", w.queue && w.queue !== "default" ? nameToken(w.queue) : null],
     [on ? "Heartbeat" : "Last heartbeat", seen ? valueToken(seen) : null],
     ["Containment", w.containment],
     ["Code", w.commit ? nameToken(w.commit) : null],
