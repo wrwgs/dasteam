@@ -235,6 +235,7 @@ eval([
   fn("openPowerMenu"),
   fn("closePowerMenu"),
   fn("togglePowerMenu"),
+  fn("powerMenuScrolled"),
   fn("termControl"),
   fn("cardGlyph"),
   fn("termChatIcon"), fn("termChatSetIcon"), fn("termChatCaps"), fn("termChatPrimaryMode"), fn("termChatComposerSync"), fn("speechShow"), fn("termChatMount"),
@@ -247,6 +248,17 @@ eval([
   // 1. Header has single power-glyph button + inline SVG glyphs for Files and .md; no separate Start/Stop/Restart/Reset buttons or fresh checkbox.
   const c = termCard("teamA", "Ada");
   c.sess = ["running", "running"];
+  // A scroll that leaves the trigger where it is (a terminal's own output) keeps the menu; one that moves it closes it.
+  const rect = c.powerBtn.getBoundingClientRect;
+  let top = 100;
+  c.powerBtn.getBoundingClientRect = () => ({ top, left: 50, right: 70, bottom: top + 20, width: 20, height: 20 });
+  openPowerMenu(c);
+  powerMenuScrolled({ target: new Node("div") });
+  assert.equal(powerMenu.card, c);
+  top = 60;
+  powerMenuScrolled({ target: new Node("div") });
+  assert.equal(powerMenu.card, null);
+  c.powerBtn.getBoundingClientRect = rect;
   const headerNodes = c.box.children[0].all();
   assert.ok(c.powerBtn, "card has powerBtn");
   assert.ok(headerNodes.includes(c.powerBtn), "powerBtn sits in .tcard header");
