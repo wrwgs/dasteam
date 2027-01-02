@@ -1599,16 +1599,11 @@ class TestBridge(unittest.TestCase):
         self.assertIn("does not run", res["error"])
         self.assertFalse(self.h.tmux.running())
 
-    def test_bridge_remove_keeps_the_active_refusal_and_removes_asleep(self) -> None:
+    def test_bridge_remove_retires_the_member(self) -> None:
         self.h.store.join_session(session_id="S-Hermes", agent="Hermes", topics=["alpha"], cli="claude", host="h1")
-        code, res = http_json(self.url, "POST", "/control/hermes", {"action": "remove"}, token=self.token)
-        self.assertEqual(code, 400)
-        self.assertIn("Hermes has not retired (`msg retire --as Hermes`, or `remove --force`)", res["error"])
-        self.assertIsNotNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
-        self.h.store.leave_session(session_id="S-Hermes", done_status="DONE")
-        self.mg.stop("Hermes")
         code, res = http_json(self.url, "POST", "/control/hermes", {"action": "remove", "fresh": False}, token=self.token)
         self.assertEqual((code, res["name"]), (200, "Hermes"), res)
+        self.assertIsNone(self.h.store.get_session(agent="Hermes"))
         self.assertIsNone(self.h.store.managed_member(topic="alpha", name="Hermes"))
         self.assertNotIn("Hermes", self.h.tmux.panes())
 
