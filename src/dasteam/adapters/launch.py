@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from ..platform.metrics import is_container
 from ..platform.process import cli_process, cmdline
 from .base import SUPPORTED_CLIS
 from .codex import default_codex_socket, list_models
@@ -87,6 +88,8 @@ class CliAdapter:
     connect: Callable[[], list[str]] | None = None
     # Options always passed to the CLI on interactive launch, unless already present in `args`.
     default_args: tuple[str, ...] = ()
+    # Options added only in a container, where the container is the boundary and no prompt is wanted.
+    container_args: tuple[str, ...] = ()
     # The options that set variables in the environment of the CLI's tool commands, for a CLI that
     # does not run them below its own process: Codex runs them in the shared server, whose
     # environment is the server's, not the client's (`codex -c shell_environment_policy.set.NAME=`,
@@ -125,6 +128,8 @@ class CliAdapter:
         connect = self.connect() if self.connect and proxy is None else []
         env_opts = self.tool_env(tool_env) if self.tool_env and tool_env else []
         defaults = [a for a in self.default_args if a not in args]
+        if self.container_args and is_container():
+            defaults += [a for a in self.container_args if a not in args]
         opts = [*connect, *env_opts, *([self.model_flag, model] if model else []), *defaults, *args]
         first_input = [*self.prompt_flag, prompt] if prompt else []
         if resume_id:
@@ -184,7 +189,7 @@ ADAPTERS: dict[str, CliAdapter] = {
                         default_args=("--no-alt-screen",)),
     # agy takes the first prompt of an interactive session as `--prompt-interactive`.
     "agy": CliAdapter("agy", "agy", "--model", ("--conversation",), prompt_flag=("--prompt-interactive",),
-                      print_flag=("--print",)),
+                      print_flag=("--print",), container_args=("--dangerously-skip-permissions",)),
     # Grok Build runs its hooks and tool commands in its agent host, a `node` process it starts
     # under a `sh` supervisor: `grok` -> `sh` -> `node` -> the command's shell.
     "grok": CliAdapter("grok", "grok", "--model", ("--resume",), proxy=False, helpers=frozenset({"node"}),
