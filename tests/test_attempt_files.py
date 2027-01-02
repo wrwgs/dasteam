@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from dasteam.config import DasteamConfig, load_config
@@ -84,6 +85,27 @@ class AttemptFilesCase(TempDirCase):
                       team="default", prio="medium", label="j")
         [job] = self.c.run("j")
         return job
+
+
+class TestDeliveryBeats(unittest.TestCase):
+    def test_a_long_delivery_beats_between_files(self) -> None:
+        class Store:
+            def put_attempt_file(self, *a: object, **k: object) -> dict[str, bool]:
+                return {"stored": True}
+
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "a.out"
+            out.mkdir()
+            for i in range(4):
+                (out / str(i)).write_text("x")
+            (Path(d) / "a.log").write_text("l")
+            clock = iter(range(0, 1000, 3))  # 3 s for each look at the clock
+            beats: list[None] = []
+            with unittest.mock.patch.object(attempt_files.time, "monotonic", lambda: next(clock)):
+                got = attempt_files.deliver(Store(), "j", "s", 1, Path(d) / "a.log", out, file_cap=1 << 20,
+                                            beat=lambda: beats.append(None))
+            self.assertEqual(got["kept"], 5)
+            self.assertGreaterEqual(len(beats), 2)
 
 
 class TestDelivered(AttemptFilesCase):

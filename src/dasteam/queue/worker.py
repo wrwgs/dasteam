@@ -237,6 +237,7 @@ class QueueWorker:
         self._receipts: dict[str, dict[str, Any]] = {}
         # the receipts a state write carried: the first such write is their `worker_publish_at`
         self._receipts_published: set[str] = set()
+        self._last_state: dict[str, Any] | None = None  # as last published (`_beat`)
         # The receipt tokens whose post-state-write arrival notification succeeded. A failed
         # notification is retried without changing the first-publish timestamps.
         self._receipts_notified: set[str] = set()
@@ -621,7 +622,19 @@ class QueueWorker:
         the receipt (`delivered`)."""
         rec["delivered"] = attempt_files.deliver(
             self.store, job_id, shard_id, attempt, log_p, log_p.with_suffix(".out"),
-            file_cap=int(self.qcfg.attempt_file_cap_mib * attempt_files.MIB))
+            file_cap=int(self.qcfg.attempt_file_cap_mib * attempt_files.MIB), beat=self._beat)
+
+    def _beat(self) -> None:
+        """Publish the last state again with the time now: the heartbeat while a tick is held up
+        delivering files. Nothing else happens here; a store that cannot be reached is left to the
+        tick."""
+        if self._last_state is None:
+            return
+        try:
+            self.store.set_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name),
+                                      value={**self._last_state, "t": now_ts()})
+        except Exception:  # noqa: BLE001 - the delivery goes on
+            pass
 
     def _runner_env(self) -> dict[str, str]:
         """The environment a runner process starts with: the worker's own (the runner gives the
@@ -1216,6 +1229,7 @@ class QueueWorker:
             if tok not in self._receipts_published:
                 note_time(rec, "worker_publish_at", publish_at)
         self.store.set_queue_meta(queue_name=self.queue_name, key=worker_state_key(self.name), value=state)
+        self._last_state = state
         self._receipts_published.update(self._receipts)
         self._receipts_notified.intersection_update(self._receipts)
         notify = set(self._receipts) - self._receipts_notified
