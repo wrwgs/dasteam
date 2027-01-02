@@ -425,6 +425,14 @@ assert.ok(page.includes(':root[data-palette="contrast"] .topen.on { box-shadow: 
         self.assertEqual([(w["name"], w.get("backpressure_glyph"), w.get("backpressure_words")) for w in workers],
                          [("moderato", *BLOCKED["reclaim"]), ("presto", *BLOCKED["cpu_throttled"]), ("vivace", None, None)])
 
+    def test_an_idle_configured_queue_shows_its_machines(self) -> None:
+        self.cfg.queues["other"] = self.cfg.queue_config("other")
+        self.store.set_queue_meta("other", "last_tick", {
+            "t": time.time(), "workers": {"spare": {"running": 0, "cpu_meas": 0.0, "cpu_budget": 8.0}},
+        })
+        workers = collect(self.store, self.cfg, HostSampler())["queue"]["workers"]
+        self.assertEqual([(w["name"], w["queue"]) for w in workers], [("spare", "other")])
+
     def test_pr_links_in_chains_and_trees(self) -> None:
         from dasteam.tui.snapshot import pr_groups
 
