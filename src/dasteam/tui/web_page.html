@@ -5296,6 +5296,7 @@ function openPowerMenu(c, opts = {}) {
     ...[typeof compactEntry === "function" ? compactEntry(c) : null].filter(Boolean),
   );
   powerMenu.card = c;
+  powerMenu.at = c.powerBtn ? c.powerBtn.getBoundingClientRect() : null;
   b.setAttribute("aria-label", `Power controls for ${c.name}`);
   b.classList.add("on");
   if (c.powerBtn) {
@@ -5372,7 +5373,14 @@ powerMenu.box.addEventListener("keydown", ev => {
   }
 });
 document.addEventListener("click", () => closePowerMenu(false));
-window.addEventListener("scroll", ev => { if (powerMenu.card && ev.target !== powerMenu.box && !powerMenu.box.contains(ev.target)) closePowerMenu(false); }, true);
+// A scroll closes the menu only when it moved the trigger: terminals and chats scroll by themselves as output arrives.
+function powerMenuScrolled(ev) {
+  if (!powerMenu.card || ev.target === powerMenu.box || powerMenu.box.contains(ev.target)) return;
+  const at = powerMenu.at, now = at && powerMenu.card.powerBtn.getBoundingClientRect();
+  if (now && Math.abs(now.top - at.top) < 2 && Math.abs(now.left - at.left) < 2) return;
+  closePowerMenu(false);
+}
+window.addEventListener("scroll", powerMenuScrolled, true);
 window.addEventListener("resize", () => closePowerMenu(false));
 // What a control asks of the server, and what the card says once it is done (`res`, the answer).
 function termControlBody(action) {
